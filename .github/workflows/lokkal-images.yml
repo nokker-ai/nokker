@@ -99,6 +99,7 @@ jobs:
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.v.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.licenses=Apache-2.0
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac   # v3.9.1
       - name: Signer (cosign, sans clé)
@@ -165,6 +166,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      packages: read          # lire les index publiés (images.lock) même si le paquet ghcr est encore privé
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
       - id: v
@@ -173,7 +175,25 @@ jobs:
           V="$INPUT_VERSION"; [ -n "$V" ] || V="${GITHUB_REF_NAME#lokkal-v}"
           [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "version invalide : $V"; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
-      - run: deploy/lokkal/bundle.sh "${{ steps.v.outputs.version }}" dist
+      # Images du paquet référencées par empreinte : images.lock = index publiés par ce workflow pour les images du projet (lus dans le registre)
+      # + images tierces figées (deploy/lokkal/images.third-party.lock). Un lock incomplet ou une étiquette mobile restante fait échouer la
+      # release (bundle.sh avec NOKKER_REQUIRE_PINNED=1, pin-images.py). Seules exemptées, et listées : les images construites en local
+      # (pull_policy: never).
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f   # v3.12.0
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9   # v3.7.0
+        with: {registry: "${{ env.REGISTRY }}", username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}"}
+      - name: images.lock (index publiés + tierces épinglées)
+        run: |
+          V="${{ steps.v.outputs.version }}"; : > images.lock
+          cat deploy/lokkal/images.third-party.lock >> images.lock
+          for spec in "nokker:-lokkal" "nokker-web:" "sandbox:" "sandboxd:" "home-bridge:" "nokker-desktop:"; do
+            n="${spec%%:*}"; s="${spec#*:}"; ref="${REGISTRY}/${ORG}/${n}:${V}${s}"
+            d="sha256:$(docker buildx imagetools inspect --raw "$ref" | sha256sum | cut -d' ' -f1)"
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "empreinte illisible pour $ref"; exit 1; }
+            echo "${REGISTRY}/${ORG}/${n} ${d}   # ${ref}" >> images.lock
+          done
+          cat images.lock
+      - run: NOKKER_REQUIRE_PINNED=1 NOKKER_IMAGES_LOCK="$PWD/images.lock" deploy/lokkal/bundle.sh "${{ steps.v.outputs.version }}" dist
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0
         with: {name: cli, path: dist}
       - uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac   # v3.9.1
@@ -184,5 +204,6 @@ jobs:
       - name: Release
         env: {GH_TOKEN: "${{ github.token }}"}
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --prerelease \
+          # --draft : la release reste invisible jusqu'à sa publication explicite.
+          gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --prerelease --draft \
             --title "Nokker Lokkal ${{ steps.v.outputs.version }}" --notes "Images : ghcr.io/nokker-ai (signées cosign)."

@@ -51,6 +51,9 @@ DEFAULT_EFFECTS: dict[str, Effect] = {
     "send_bulk_email": Effect.SEND_BULK,
     "send_message": Effect.SEND_EXTERNAL,
     "send_telegram_message": Effect.SEND_EXTERNAL,
+    # Un programme du bac à sable avec des secrets du coffre dans son environnement (nokker/tools/secret_env.py) : on ne
+    # sait pas ce que le programme fera de la clé, donc destructif ; carte forte à chaque appel (plancher).
+    "terminal_secret_env": Effect.DESTRUCTIVE,
     # infra_* (actions à effet sur l'hôte — invariant 4 du préfixe)
     "infra_disk_usage": Effect.READ,
     "infra_gpu_info": Effect.READ,  # inventaire matériel réel (clinfo -l, nvidia-smi -L) : lecture, avant tout plan GPU

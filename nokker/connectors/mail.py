@@ -181,7 +181,25 @@ class _PinnedSMTP(smtplib.SMTP):
         return open_pinned(self._hop, tls=self._tls, timeout_s=timeout)
 
 
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"), None)
+
+
+def clean_secret(secret: str, preset: str | None = None) -> str:
+    """Mot de passe d'application tel que collé depuis la page du fournisseur : Google l'affiche en quatre groupes séparés
+    par des espaces INSÉCABLES (U+00A0), que imaplib/smtplib ne savent pas encoder (UnicodeEncodeError → 424 en bêta, le
+    06.12). Caractères invisibles retirés, espaces Unicode ramenés à l'espace ASCII ; pour un préréglage (mot de passe
+    d'application, jamais d'espace) TOUS les espaces sont retirés, pour un serveur perso seuls les bords."""
+    s = str(secret or "").translate(_INVISIBLE)
+    s = "".join(" " if ch.isspace() else ch for ch in s).strip()
+    if preset and preset != "custom":
+        s = "".join(s.split())
+    return s
+
+
 def _auth_or_protocol(exc: Exception, secret: str) -> ConnectorError:
+    if isinstance(exc, UnicodeEncodeError):  # secret non ASCII : refus d'identifiants (422), pas une panne du fournisseur
+        return ConnectorError("auth_failed", "le mot de passe contient des caractères que le serveur de courrier n'accepte pas "
+                                             "(espace insécable collé depuis la page du fournisseur ?) : recopie-le sans espaces")
     text = scrub(str(exc), secret)
     low = text.lower()
     if isinstance(exc, smtplib.SMTPAuthenticationError) or "authenticationfailed" in low or "invalid credentials" in low \
@@ -848,5 +866,5 @@ class MailConnector:
         return f"IMAP et SMTP ok ({count} messages dans la boîte de réception)"
 
 
-__all__ = ["MailConnector", "PRESETS", "PRESET_HELP", "ZOHO_REGIONS", "xoauth2", "WATCH_FOLDER", "connect_imap", "connect_smtp", "normalize_settings",
+__all__ = ["MailConnector", "PRESETS", "clean_secret", "PRESET_HELP", "ZOHO_REGIONS", "xoauth2", "WATCH_FOLDER", "connect_imap", "connect_smtp", "normalize_settings",
            "translate_query"]

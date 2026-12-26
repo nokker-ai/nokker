@@ -282,7 +282,7 @@ class HouseholdQuota:
         s = tier.settings
         cap, source = row.cap(s) if tier.active else (None, "none")
         mine = u["by_account"].get(acc.account_id, {"today": 0, "week": 0})
-        return {"id": p.id, "mode": s.mode, "state": tier.state,
+        return {"id": p.id, "mode": s.mode, "state": tier.state, "plan": tier.plan,
                 "today": {"used": u["today"]["used"], "cap": s.turns_per_day if tier.active else None,
                           "resets_at": u["today"]["resets_at"]},
                 "week": {"used": u["week"]["used"], "cap": s.turns_per_week if tier.active else None,

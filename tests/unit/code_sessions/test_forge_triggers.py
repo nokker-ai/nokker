@@ -278,7 +278,7 @@ def test_push_tool_only_on_pr_thread_branch_from_pr(ft):
     ft.pusher = lambda root, url, token, ref: calls.append((url, ref)) or "ok"
     with tenant_scope(TA):
         tools = ft.tools()
-        assert tools.specs()[0].effect.value == "write"
+        assert tools.specs()[0].effect.value == "destructive"  # carte forte (24.12.2026)
         r = tools.call(PUSH_TOOL, {"branch": "main"}, ToolContext(thread_id=opened["thread_id"], turn_index=0,
                                                                    channel="forge"))
         assert r.is_error and calls == []  # aucun argument : la branche est celle de la PR
@@ -378,3 +378,13 @@ def test_forgejo_comment_only_from_the_repository_owner(ft):
     raw = json.dumps(no_owner).encode()
     assert ft.receive(h["id"], headers("forgejo", h["secret"], raw, "issue_comment", "f-9"), raw)[1]["status"] == \
         "ignored"
+
+
+def test_forge_push_is_a_strong_card_whatever_the_mode():
+    """24.12.2026 : forge_push pousse l'espace de travail (contenu choisi par le modèle) vers le dépôt de la PR : jamais un WRITE sans carte
+    en accept_edits ; DESTRUCTIVE = carte forte dans tous les modes."""
+    from nokker.code_sessions.forge_triggers import ForgePushTools
+    from nokker.core.turn import Effect
+
+    [spec] = ForgePushTools(None).specs()
+    assert spec.name == "forge_push" and spec.effect is Effect.DESTRUCTIVE

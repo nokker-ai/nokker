@@ -115,6 +115,9 @@ def build_channels(config: Any, tenancy: Any, kernel: Any, hub: Any, *, resolver
     scrub = kernel.invariants.scrub_output
     known = getattr(kernel.invariants, "known", None)
     run_turn = _run_turn(kernel, hub)
+    from nokker.voice.class_gate import for_kernel
+
+    class_gate = for_kernel(kernel)  # inerte tant que `kernel.data_class` est None
     out_slack = out_wa = None
     cards: list[tuple[str, Callable[..., None]]] = []
 
@@ -132,7 +135,7 @@ def build_channels(config: Any, tenancy: Any, kernel: Any, hub: Any, *, resolver
                                run_turn=run_turn, scrub=scrub,
                                limiter=RateLimiter(float(sb.get("rate_per_minute", 20)), int(sb.get("rate_burst", 10))),
                                transcriber=transcriber if transcriber is not None else _transcriber(sb, "slack"),
-                               default_lang="en" if sb.get("lang") == "en" else "fr")
+                               default_lang="en" if sb.get("lang") == "en" else "fr", class_gate=class_gate)
             adapter = SlackAdapter(core=core, api=slack_api or SlackApi(token=sec["bot_token"]), team_id=team_id,
                                    app_id=str(sb.get("app_id") or ""), bot_user_id=str(sb.get("bot_user_id") or ""),
                                    channel_mentions=bool(sb.get("channel_mentions", True)),
@@ -160,7 +163,7 @@ def build_channels(config: Any, tenancy: Any, kernel: Any, hub: Any, *, resolver
                                run_turn=run_turn, scrub=scrub,
                                limiter=RateLimiter(float(wb.get("rate_per_minute", 20)), int(wb.get("rate_burst", 10))),
                                transcriber=transcriber if transcriber is not None else _transcriber(wb, "whatsapp"),
-                               default_lang="en" if wb.get("lang") == "en" else "fr")
+                               default_lang="en" if wb.get("lang") == "en" else "fr", class_gate=class_gate)
             api = whatsapp_api or WhatsAppApi(phone_number_id=phone_id, token=sec["access_token"],
                                               version=str(wb.get("graph_version") or "v21.0"))
             adapter = WhatsAppAdapter(core=core, api=api, phone_number_id=phone_id,

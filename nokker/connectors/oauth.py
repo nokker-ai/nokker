@@ -39,6 +39,13 @@ IDENTITY_ALIASES = {"openid", "email", "profile", "offline_access", "https://www
 REFRESH_MARGIN_S = 60
 SERVICES = ("mail", "calendar", "contacts", "files", "tasks", "pages")
 REDIRECT_URI = "https://app.nokker.ai/v1/connectors/oauth/callback"
+# Projet Google en mode « Test » (bêta) : le refresh token expire au bout de 7 jours (invalid_grant). Message affiché par l'app.
+GOOGLE_WEEKLY = "Google demande de relier ton compte chaque semaine pendant la bêta"
+RECONNECT_GENERIC = "compte à reconnecter par son propriétaire"
+
+
+def reconnect_message(provider: str) -> str:
+    return GOOGLE_WEEKLY if provider == "google" else RECONNECT_GENERIC
 WEB_RETURN = "https://app.nokker.ai/account/connectors"
 
 # Défauts connus ; la config remplace ou complète (client_id, client_secret, URL, scopes).
@@ -64,6 +71,9 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "identity_scopes": ["openid", "email"],
         "extra": {"access_type": "offline", "prompt": "consent"},
         "services": {
+            # Mail : IMAP/SMTP en XOAUTH2, comme le mail Microsoft. `https://mail.google.com/` est le SEUL scope que IMAP et
+            # SMTP acceptent ; c'est un scope RESTREINT chez Google (vérification + audit de sécurité pour une appli publiée).
+            "mail": ["https://mail.google.com/"],
             "calendar": ["https://www.googleapis.com/auth/calendar"],
             "contacts": ["https://www.googleapis.com/auth/contacts"],
             "files": ["https://www.googleapis.com/auth/drive.file"],
@@ -177,6 +187,9 @@ class OAuthAccount:
                 "services": list(self.services)}
 
 
+RETURNS = ("first_steps",)  # écrans où le callback peut renvoyer le navigateur (liste fermée, docs/GUIDE.md §10)
+
+
 @dataclass(frozen=True)
 class Flow:
     state_sha256: str
@@ -191,6 +204,7 @@ class Flow:
     household_id: str = ""
     label: str = ""
     oauth_account: str = ""
+    return_to: str = ""  # écran du web où revenir (liste fermée `RETURNS`, docs/GUIDE.md §10)
 
 
 class MemoryOAuthStore:
@@ -247,7 +261,7 @@ class MemoryOAuthStore:
 
 class PgOAuthStore:
     COLS = "id, account_id, provider, subject, email, scopes, services, grant_name, state, tenant_id"
-    F_COLS = ("state_sha256, tenant_id, account_id, provider, services, code_verifier, created_at, expires_at, "
+    F_COLS = ("state_sha256, tenant_id, account_id, provider, services, code_verifier, created_at, expires_at, return_to, "
               "grant_name, household_id, label, oauth_account")
 
     def __init__(self, dsn: str, box: SecretBox) -> None:
@@ -267,9 +281,9 @@ class PgOAuthStore:
     def put_flow(self, f: Flow) -> None:
         with self._conn() as c:
             c.execute("DELETE FROM oauth_flows WHERE expires_at < %s", (f.created_at - 3600,))
-            c.execute(f"INSERT INTO oauth_flows ({self.F_COLS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            c.execute(f"INSERT INTO oauth_flows ({self.F_COLS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                       (f.state_sha256, f.tenant_id, f.account_id, f.provider, list(f.services), f.code_verifier,
-                       f.created_at, f.expires_at, f.grant_name, f.household_id, f.label, f.oauth_account))
+                       f.created_at, f.expires_at, f.return_to, f.grant_name, f.household_id, f.label, f.oauth_account))
 
     def take_flow(self, state_sha256: str) -> Flow | None:
         from psycopg.rows import dict_row
@@ -408,7 +422,7 @@ class OAuth:
         return out
 
     def start(self, *, tenant_id: str, account_id: str, provider: str, services: list[str], label: str = "",
-              household_id: str = "", oauth_account: str = "", login_hint: str = "") -> dict[str, Any]:
+              household_id: str = "", oauth_account: str = "", login_hint: str = "", return_to: str = "") -> dict[str, Any]:
         p = self.provider(provider)
         services = list(dict.fromkeys(str(s) for s in services or []))
         offered = [s for s in p.services if s in self.available]
@@ -430,7 +444,8 @@ class OAuth:
         self.store.put_flow(Flow(state_sha256=_sha(raw), tenant_id=tenant_id, account_id=account_id, provider=provider,
                                  services=tuple(services), code_verifier=verifier, created_at=now,
                                  expires_at=now + FLOW_TTL_S, grant_name=grant, household_id=household_id,
-                                 label=label[:40], oauth_account=oauth_account))
+                                 label=label[:40], oauth_account=oauth_account,
+                                 return_to=return_to if return_to in RETURNS else ""))
         # consentement pour tous les services d'emblée (Microsoft : toutes les ressources ; le premier jeton vaut pour
         # la ressource du premier service, les autres viennent du jeton de rafraîchissement)
         q = {"client_id": p.client_id, "response_type": "code", "redirect_uri": self.redirect_uri,
@@ -454,7 +469,9 @@ class OAuth:
             raise ConnectorError("invalid_grant" if err == "invalid_grant" else "provider_error", err[:60])
         return d
 
-    def _redirect(self, **q: str) -> str:
+    def _redirect(self, return_to: str = "", **q: str) -> str:
+        if return_to in RETURNS:
+            q["return"] = return_to  # `?…&return=first_steps` : le web revient sur l'écran qui a lancé la connexion
         return f"{self.web_return}?{urllib.parse.urlencode({k: v for k, v in q.items() if v})}"
 
     def callback(self, params: dict[str, str]) -> str:
@@ -466,9 +483,9 @@ class OAuth:
         if flow is None:
             return self._redirect(oauth="error", code="expired")
         if flow.expires_at < self.clock():
-            return self._redirect(oauth="error", code="expired", provider=flow.provider)
+            return self._redirect(return_to=flow.return_to, oauth="error", code="expired", provider=flow.provider)
         if params.get("error"):
-            return self._redirect(oauth="error", code="denied" if params["error"] == "access_denied" else "provider_error",
+            return self._redirect(return_to=flow.return_to, oauth="error", code="denied" if params["error"] == "access_denied" else "provider_error",
                                   provider=flow.provider)
         try:
             p = self.provider(flow.provider)
@@ -491,7 +508,7 @@ class OAuth:
             ok = [s for s in flow.services if p.audiences or all(sc in granted for sc in p.services.get(s, []))]
             missing = [s for s in flow.services if s not in ok]
             if not ok:
-                return self._redirect(oauth="error", code="scope_missing", provider=flow.provider,
+                return self._redirect(return_to=flow.return_to, oauth="error", code="scope_missing", provider=flow.provider,
                                       missing=",".join(missing))
             now = self.clock()
             tokens = {"refresh_token": d.get("refresh_token") or "",
@@ -501,7 +518,7 @@ class OAuth:
                 prior = self.store.get(flow.oauth_account) if flow.oauth_account else None
                 found = prior[0] if prior else self.store.find(flow.account_id, flow.provider, flow.grant_name, subject)
                 if found is not None and found.subject != subject:
-                    return self._redirect(oauth="error", code="already_linked_elsewhere", provider=flow.provider)
+                    return self._redirect(return_to=flow.return_to, oauth="error", code="already_linked_elsewhere", provider=flow.provider)
                 if found is not None and not tokens["refresh_token"]:
                     old = self.store.get(found.id)
                     tokens["refresh_token"] = old[1].get("refresh_token", "") if old else ""
@@ -514,9 +531,9 @@ class OAuth:
                     self.on_linked(flow.account_id, acc, ok, flow.label)
         except ConnectorError as e:
             logger.warning("oauth %s : callback refusé (%s)", flow.provider, e.code)
-            return self._redirect(oauth="error", code=e.code if e.code in ("too_many",) else "provider_error",
+            return self._redirect(return_to=flow.return_to, oauth="error", code=e.code if e.code in ("too_many",) else "provider_error",
                                   provider=flow.provider)
-        return self._redirect(oauth="done", provider=flow.provider, account=acc.id, missing=",".join(missing))
+        return self._redirect(return_to=flow.return_to, oauth="done", provider=flow.provider, account=acc.id, missing=",".join(missing))
 
     # ── jetons ──
     def access_token(self, oa_id: str, service: str) -> str:
@@ -526,7 +543,7 @@ class OAuth:
             raise ConnectorError("not_configured", "compte relié retiré")
         acc, tokens = hit
         if acc.state != "ok":
-            raise ConnectorError("account_reconnect", "compte à reconnecter par son propriétaire")
+            raise ConnectorError("account_reconnect", reconnect_message(acc.provider))
         p = self.provider(acc.provider)
         aud = p.audience(service) if p.audiences else "default"
         cur = (tokens.get("access") or {}).get(aud) or {}
@@ -539,7 +556,7 @@ class OAuth:
                 return str(cur["token"])
             if not tokens.get("refresh_token"):
                 self.store.set_state(oa_id, "reconnect")
-                raise ConnectorError("account_reconnect", "compte à reconnecter par son propriétaire")
+                raise ConnectorError("account_reconnect", reconnect_message(acc.provider))
             svcs = [s for s in acc.services if (p.audience(s) if p.audiences else "default") == aud] or [service]
             data = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
             if p.audiences:
@@ -549,8 +566,8 @@ class OAuth:
             except ConnectorError as e:
                 if e.code == "invalid_grant":
                     self.store.set_state(oa_id, "reconnect")
-                    logger.warning("oauth %s : jeton révoqué, compte %s à reconnecter", acc.provider, oa_id)
-                    raise ConnectorError("account_reconnect", "compte à reconnecter par son propriétaire") from None
+                    logger.warning("oauth %s : jeton révoqué (invalid_grant), compte %s à reconnecter", acc.provider, oa_id)
+                    raise ConnectorError("account_reconnect", reconnect_message(acc.provider)) from None
                 raise
             access = dict(tokens.get("access") or {})
             access[aud] = {"token": d["access_token"], "exp": self.clock() + float(d.get("expires_in") or 3600)}
@@ -594,5 +611,5 @@ def tokens_expire_soon(exp: float, now: float) -> bool:
     return exp - REFRESH_MARGIN_S <= now
 
 
-__all__ = ["DEFAULTS", "FLOW_TTL_S", "Flow", "HttpxHttp", "MemoryOAuthStore", "OAuth", "OAuthAccount", "PgOAuthStore",
+__all__ = ["DEFAULTS", "FLOW_TTL_S", "Flow", "GOOGLE_WEEKLY", "HttpxHttp", "MemoryOAuthStore", "OAuth", "OAuthAccount", "PgOAuthStore",
            "Provider", "REDIRECT_URI", "SERVICES", "WEB_RETURN", "new_oauth_id", "providers_from_config", "timedelta"]

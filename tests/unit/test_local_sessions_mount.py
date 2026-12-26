@@ -2,8 +2,16 @@
 à sable de la session, `null` quand l'exécution est locale (chemin de l'hôte)."""
 from __future__ import annotations
 
+import pytest
+
 from nokker.local.api import LocalApi
 from nokker.tools.code import WORKSPACE_MOUNT, CodeToolSource
+
+
+@pytest.fixture(autouse=True)
+def _daemon_answers(monkeypatch):
+    """Le montage ne dépend pas du démon : sa sonde (`docker version`) est simulée, le test tourne sans docker."""
+    monkeypatch.setattr("nokker.local.api.check_sandbox", lambda *a, **kw: None)
 
 
 def _api_backend(tmp_path, backend):

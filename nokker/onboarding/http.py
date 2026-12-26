@@ -191,8 +191,11 @@ def _terms_state(account: Any, accepted: list[dict]) -> dict[str, Any]:
     last = accepted[-1] if accepted else None
     lang = (last or {}).get("lang") or getattr(account, "lang", None) or "fr"
     cur = terms.load(lang)
-    outdated = bool(last) and terms.lang_of_version(str(last["terms_version_sha256"])) is None
-    return {"terms_current": {"version": cur.sha256, "lang": cur.lang}, "terms_outdated": outdated}
+    outdated = bool(last) and not terms.still_accepted(str(last["terms_version_sha256"]))
+    out: dict[str, Any] = {"terms_current": {"version": cur.sha256, "lang": cur.lang}, "terms_outdated": outdated}
+    if outdated:  # « qu'est-ce qui a changé » : sections et résumé, dans la langue du compte (bannière du web, sans bloquer l'usage)
+        out["terms_changes"] = terms.changes_since(str(last["terms_version_sha256"]), lang)
+    return out
 
 
 def terms_outdated_for(account_id: str | None) -> bool:
@@ -203,7 +206,7 @@ def terms_outdated_for(account_id: str | None) -> bool:
     if ob is None or not account_id:
         return False
     accepted = ob.acceptances.for_account(account_id)
-    return bool(accepted) and terms.lang_of_version(str(accepted[-1]["terms_version_sha256"])) is None
+    return bool(accepted) and not terms.still_accepted(str(accepted[-1]["terms_version_sha256"]))
 
 
 def terms_route(handler: Any, method: str, path: str) -> bool:

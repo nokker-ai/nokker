@@ -9,13 +9,35 @@
     "linux-x86_64": {
       "url": "https://github.com/vercel-labs/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-x86_64-unknown-linux-gnu.tar.gz",
       "sha256": "591ae7f4a38479dc045df97e27447c0c8b530441730ab6b990e27c813162af44"
+    },
+    "darwin-aarch64": {
+      "url": "https://github.com/vercel-labs/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-aarch64-apple-darwin.tar.gz",
+      "sha256": "219813428bb1ad8decae172faed05c5964a2415170df402e2786ccfa6452ba82"
+    },
+    "darwin-x86_64": {
+      "url": "https://github.com/vercel-labs/agent-desktop/releases/download/v1.2.0/agent-desktop-v1.2.0-x86_64-apple-darwin.tar.gz",
+      "sha256": "d9dc50226f28d7fc86a2f5b0945f0c206dff6c31e418907749f493b6f9e773e6"
     }
   },
   "binaries": {
     "linux-x86_64": {
       "agent-desktop": "da52a1eb2152cdc21b756ab20e6208d242da8062c73cd20bc8a8ae2a0384392c",
       "agent-desktop-linux-clipboard-owner": "3e96f92b805c0d1f9de309935d62f4189b8e11e1385ad022bb878487bb3942ec"
+    },
+    "darwin-aarch64": {
+      "agent-desktop": "dec75e0bba0d1f9b589bdb88188770ad1a199cde9e02cf0a5b94175491f738e9",
+      "agent-desktop-macos-helper": "4a795a40ba7fc93b726b0834342f0225779c30d83e28f1f219db479860c38a78"
+    },
+    "darwin-x86_64": {
+      "agent-desktop": "5dae755fee4af37d1a245f058139b262d358352cce15aeb49d0100ff46b12156",
+      "agent-desktop-macos-helper": "bdf060658b93f326efa06ac24d521e88025bf88109cecc257fa7fa40e65801cd"
     }
   },
-  "never": ["npm postinstall", "skills (agent-desktop skills, npx skills add)", "scripts/jev (TypeSafe, OpenRouter)", "agent-desktop mcp"]
+  "never": [
+    "npm postinstall",
+    "skills (agent-desktop skills, npx skills add)",
+    "scripts/jev (TypeSafe, OpenRouter)",
+    "agent-desktop mcp"
+  ],
+  "verified_darwin": "2026-12-16 : tarballs relevés dans la release publique v1.2.0 (API GitHub = checksums.txt = sha256 recalculé) ; binaires hachés après extraction SANS les exécuter (Linux). À rejouer sur le Mac au spike : signature, exécution, aucune connexion réseau."
 }

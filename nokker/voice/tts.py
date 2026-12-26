@@ -359,6 +359,9 @@ class VoiceReplies:
     # Lexique du foyer + normalisation fr-CH (`speak_lexicon.SpeakLexicon.prepare`, docs/VOICE.md §6), appliqués au
     # texte déjà nettoyé, juste avant le fournisseur. None (défaut, drapeau `speak_lexicon` éteint) : texte inchangé.
     prepare: Callable[..., str] | None = None
+    # Garde de classe (`voice/class_gate.py`) : None (politique inerte, défaut) = comportement d'avant. Armée : pas de synthèse
+    # pour un fil non `standard` ni pour un texte confidentiel (le texte ne part pas chez le fournisseur).
+    class_gate: Any = None
     # Réglage « réponses vocales » par chat (`/voix on|off`) : en mémoire du processus (docs/VOICE.md, limites).
     _chat_pref: dict[str, bool] = field(default_factory=dict, repr=False)
 
@@ -382,9 +385,11 @@ class VoiceReplies:
             return None
         return spoken
 
-    def render(self, reply: str, lang: str, scope: Any = None) -> bytes | None:
+    def render(self, reply: str, lang: str, scope: Any = None, thread_id: str | None = None) -> bytes | None:
         if not self.enabled or self.provider is None:
             return None
+        if self.class_gate is not None and not self.class_gate.speech_ok(thread_id, reply or ""):
+            return None  # le texte ne part pas chez le fournisseur de voix
         spoken = self.speech_text(reply, lang)
         if spoken is None:
             return None

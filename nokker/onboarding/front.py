@@ -34,6 +34,9 @@ class Front(Protocol):
     def release(self, invitation_id: int) -> None: ...
     def send_code(self, email: str, code: str, lang: str) -> None: ...
     def voucher_invite(self, email: str, lang: str, code: str) -> dict[str, Any]: ...
+    def household_invite(self, email: str, lang: str, inviter_first_name: str, household_name: str,
+                         invite_id: str, invitee_account: str = "") -> dict[str, Any]: ...
+    def send_device_notice(self, email: str, lang: str, kind: str, info: dict[str, Any]) -> None: ...
 
 
 Transport = Callable[[str, dict[str, Any], dict[str, str], float], tuple[int, dict[str, Any]]]
@@ -100,7 +103,11 @@ class FrontInvitations:
 
     def redeem(self, token: str) -> dict[str, Any]:
         r = self._call("redeem", {"token": token})
-        return {**{k: r[k] for k in ("invitation_id", "email", "lang", "prenom")}, "beta_coupon": r.get("beta_coupon") is True}
+        out = {**{k: r[k] for k in ("invitation_id", "email", "lang", "prenom")}, "beta_coupon": r.get("beta_coupon") is True}
+        hid = r.get("household_invite_id")
+        if isinstance(hid, str) and hid:  # jeton d'une invitation AU FOYER : l'inscription y fait entrer (Onboarding._create). Perdu ici (liste de clés fixe) = qa 07.12
+            out["household_invite_id"] = hid
+        return out
 
     def release(self, invitation_id: int) -> None:
         self._call("release", {"invitation_id": invitation_id})
@@ -114,6 +121,29 @@ class FrontInvitations:
         adresse et l'envoie (lien d'invitation avec `code=` pour le Checkout). Le noyau a déjà refusé ou réservé."""
         r = self._internal("voucher/invite", {"email": email, "lang": lang, "code": code})
         return {k: r[k] for k in ("invitation_id", "expires_at") if k in r}
+
+    def household_invite(self, email: str, lang: str, inviter_first_name: str, household_name: str,
+                         invite_id: str, invitee_account: str = "") -> dict[str, Any]:
+        """Mail d'invitation à un foyer (contrat proposé le 06.12, à valider avec onboarding : route
+        `POST /internal/household/invite`). front1 envoie le mail « {prénom} t'invite à rejoindre le foyer « {foyer} » » avec
+        UN bouton, crée au besoin l'invitation bêta de cette adresse (elle peut alors recevoir son code de connexion) et rend
+        `{kind: "new", invitation_id, expires_at, link, lang}` ; si `invitee_account` est non vide (le compte existe), front1 choisit la
+        variante « compte existant » : `{kind: "existing", link, lang}` (lien `?household=<invite_id>`, ni jeton ni candidature,
+        donc pas d'`invitation_id`). Le lien porte `?household=<invite_id>` : l'acceptation exige déjà d'être l'adresse
+        invitée connectée, l'id n'est pas un secret. Rien d'autre que ces champs ne part chez front1."""
+        body = {"email": email, "lang": lang, "household_name": household_name, "invite_id": invite_id,
+                "invitee_account": invitee_account, "kind": "household"}
+        first = " ".join(str(inviter_first_name or "").split())[:40]
+        if first:  # un prénom VIDE est refusé par la validation de front1 (400 « invalid », prod 06.12) : le champ est ABSENT sans prénom
+            body["inviter_first_name"] = first
+        r = self._internal("household/invite", body)
+        return {k: r[k] for k in ("kind", "invitation_id", "expires_at", "link", "lang") if k in r}
+
+    def send_device_notice(self, email: str, lang: str, kind: str, info: dict[str, Any]) -> None:
+        """Mail de la récupération différée d'un appareil fort (`kind` : recovery_opened | recovery_cancelled | recovery_done ;
+        `info` : recovery_id, device_name, code, ip, effective_at, cancel_url). Route à créer côté front1 (onboarding) :
+        `POST /internal/device/notice`, gabarit gelé FR/EN. Le lien `cancel_url` annule, il n'ouvre aucune session."""
+        self._internal("device/notice", {"email": email, "lang": lang, "kind": kind, **info})
 
     def send_trial_reminder(self, email: str, lang: str, kind: str, info: dict[str, Any]) -> None:
         """Rappel de fin d'essai (voucher) : `kind` = `trial_7d` | `trial_2d`, `info` = {plan, first_charge_at, price}.
@@ -130,6 +160,8 @@ class MemoryFront:
         self.sent: list[dict[str, Any]] = []
         self.codes: list[tuple[str, str, str]] = []  # (adresse, code, langue) envoyés par send_code
         self.fail_send = False
+        self.household_mails: list[dict[str, Any]] = []  # envoyés par household_invite
+        self.device_notices: list[dict[str, Any]] = []  # envoyés par send_device_notice
 
     def send(self, candidature_id: int, lang: str | None, actor: str, beta_coupon: bool = False) -> dict[str, Any]:
         cand = self.candidates.get(candidature_id)
@@ -176,8 +208,11 @@ class MemoryFront:
         if t is None:
             raise FrontError("invalid_token", 410)
         t["redeemed"] = True
-        return {"invitation_id": t["id"], "email": t["email"], "lang": t["lang"], "prenom": t["prenom"],
-                "beta_coupon": bool(t.get("beta_coupon"))}
+        out = {"invitation_id": t["id"], "email": t["email"], "lang": t["lang"], "prenom": t["prenom"],
+               "beta_coupon": bool(t.get("beta_coupon"))}
+        if t.get("household_invite_id"):
+            out["household_invite_id"] = t["household_invite_id"]
+        return out
 
     def release(self, invitation_id: int) -> None:
         for t in self.tokens.values():
@@ -200,3 +235,24 @@ class MemoryFront:
                               "redeemed": False, "superseded": False, "voucher": code}
         self.sent.append({"invitation_id": inv_id, "to": email, "lang": lang, "voucher": code, "actor": "voucher"})
         return {"invitation_id": inv_id, "expires_at": "2026-10-29T09:00:00Z"}
+
+    def send_device_notice(self, email: str, lang: str, kind: str, info: dict[str, Any]) -> None:
+        if self.fail_send:
+            raise FrontError("send_failed", 502)
+        self.device_notices.append({"to": email, "lang": lang, "kind": kind, **info})
+
+    def household_invite(self, email: str, lang: str, inviter_first_name: str, household_name: str,
+                         invite_id: str, invitee_account: str = "") -> dict[str, Any]:
+        if self.fail_send:
+            raise FrontError("send_failed", 502)
+        self.household_mails.append({"to": email, "lang": lang, "inviter_first_name": inviter_first_name,
+                                    "household_name": household_name, "invite_id": invite_id,
+                                    "invitee_account": invitee_account})
+        link = f"https://app.nokker.ai/?household={invite_id}"
+        if invitee_account:
+            return {"kind": "existing", "link": link, "lang": lang}
+        inv_id = len(self.tokens) + 1000  # front1 crée l'invitation bêta de cette adresse : un jeton qui porte l'id de l'invitation au foyer
+        token = secrets.token_urlsafe(16)
+        self.tokens[token] = {"id": inv_id, "candidature_id": None, "email": email, "lang": lang, "prenom": "", "redeemed": False,
+                              "superseded": False, "household_invite_id": invite_id}
+        return {"kind": "new", "invitation_id": inv_id, "expires_at": "2026-12-20T09:00:00Z", "link": link, "lang": lang}

@@ -81,16 +81,19 @@ from typing import Any
 
 import httpx
 
+from nokker.core import turn_key
 from nokker.core.model_served import clean_served, is_router_url, served_from_headers
 from nokker.core.ports import Completion, StreamInterrupted
 from nokker.core.quota_error import QUOTA_STATUSES, quota_body, tag_error
 from nokker.core.turn import Message, ToolCall, Usage, new_call_id, strip_thinking
+from nokker.providers.sse import report_dropped, sse_lines
 from nokker.providers.gate import headers_for as gate_headers
 
 logger = logging.getLogger("nokker.providers.sokkan")
 
 CALL_ID_HEADER = "X-Nokker-Call-Id"
 CLIENT_HEADER = "X-Nokker-Client"
+GATE_CLASS_HEADER = "X-Gate-Class"
 _client_tag = "nokker"  # `route.client_tag` (config.py::client_tag_of), posé au chargement de la config
 _client_tag_fixed = False
 
@@ -164,6 +167,7 @@ class SokkanProvider:
     timeout_s: float = 180.0
     # Délai de connexion, poignée de main TLS comprise (D5) : court et distinct du délai de lecture.
     connect_timeout_s: float = 10.0
+    dropped_chunks: int = field(default=0, init=False, repr=False, compare=False)  # chunks SSE illisibles jetés (cumul du client)
     max_retries: int = 2  # tentatives SUPPLÉMENTAIRES après l'échec initial (3 appels au total)
     retry_backoff_s: float = 1.0
     # Budget total (tous essais confondus) avant d'abandonner — voir docstring du module. 80 s laisse
@@ -328,7 +332,8 @@ class SokkanProvider:
                  session_key: str, max_tokens: int | None = None,
                  on_delta: Callable[[str], None] | None = None,
                  on_tool_delta: Callable[[int, str, str, str], None] | None = None,
-                 on_reasoning_delta: Callable[[str], None] | None = None) -> Completion:
+                 on_reasoning_delta: Callable[[str], None] | None = None,
+                 gate_class: str | None = None) -> Completion:
         body: dict[str, Any] = {
             "model": self.model,
             "messages": strip_thinking(messages),  # les blocs de réflexion d'un fournisseur Anthropic ne vont qu'à lui
@@ -343,6 +348,10 @@ class SokkanProvider:
         headers = {"Content-Type": "application/json"}
         if self.session_header and self.behind_router:  # affinité : le Router seulement, jamais BYOK ni un autre amont
             headers["X-Session-Id"] = session_affinity_id(session_key)
+            if turn_key.current():  # le cloud compte UN tour par identifiant nouveau (nokker/core/turn_key.py)
+                headers[turn_key.HEADER] = turn_key.current()
+            if turn_key.current_origin():  # le cloud ne peut que durcir (nokker/tenancy/origin.py) ; une personne : rien
+                headers[turn_key.ORIGIN_HEADER] = turn_key.current_origin()
         if self.api_key:  # un amont sans auth (ex. llama.cpp local) refuse un Bearer vide
             headers["Authorization"] = f"Bearer {self.api_key}"
         headers.update(self.extra_headers)
@@ -350,6 +359,10 @@ class SokkanProvider:
         if self.send_call_id:
             headers[CALL_ID_HEADER] = call_id
         headers.update(gate_headers(self.gate, session_key))
+        if gate_class is not None:
+            # Palier RESTREINT (docs/DATA-CLASS.md) : la classe CALCULÉE par le noyau pour cet appel, jamais un défaut. Elle prime sur un
+            # `X-Gate-Class` d'hôte (même en-tête) : le Router retient la plus stricte entre elle et le plancher de la clé.
+            headers[GATE_CLASS_HEADER] = gate_class
         if self.behind_router and self.client_factory is None:  # le Router de Nokker seulement : jamais un amont tiers/BYOK
             headers[CLIENT_HEADER] = _client_tag
 
@@ -538,7 +551,8 @@ class SokkanProvider:
                 raise _UpstreamStatus(resp.status_code, resp.text, resp.headers)
             if meta is not None:
                 meta["headers"] = resp.headers  # arrivent avec la réponse, avant le premier morceau
-            for line in resp.iter_lines():
+            dropped = dropped_bytes = 0
+            for line in sse_lines(resp):  # coupe sur `\n` seulement (providers/sse.py : pas U+2028/2029/0085)
                 line = line.strip()
                 if not line.startswith("data:"):
                     continue  # commentaires (`: ping`), `event:`, lignes vides
@@ -549,6 +563,8 @@ class SokkanProvider:
                 try:
                     chunk = json.loads(payload)
                 except json.JSONDecodeError:
+                    dropped += 1  # jamais en silence : compté et journalisé (le texte de cet appel peut être incomplet)
+                    dropped_bytes += len(payload.encode("utf-8", "replace"))
                     continue
                 if not isinstance(chunk, dict):
                     continue
@@ -563,6 +579,8 @@ class SokkanProvider:
                         on_reasoning_delta(think)
                 if piece:
                     on_delta(piece)
+        self.dropped_chunks += dropped
+        report_dropped(f"sokkan provider ({self.model})", dropped, dropped_bytes)
         if not acc.done and acc.finish_reason is None:
             raise _StreamError("flux amont terminé sans [DONE] ni finish_reason")
         return acc.as_response()

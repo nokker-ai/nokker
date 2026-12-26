@@ -19,6 +19,7 @@ import secrets
 import logging
 import random
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -91,6 +92,22 @@ class _Inbound:
         self.refused.discard(rid)
 
 
+REVOKE_CONFIRM_S = 60.0  # délai minimal entre deux révocations explicites avant d'effacer le lien (tests : 0)
+REVOKED_CODES = frozenset({"machine_revoked", "machine_unknown"})
+
+
+def revocation_code(body: Any) -> str:
+    """Le code de révocation du JSON du noyau (`{"error": {"code": …}}`) dans un corps de réponse, ou "" (HTML, JSON sans code
+    reconnu, corps absent ou illisible : jamais une révocation)."""
+    try:
+        data = json.loads(body.decode("utf-8") if isinstance(body, bytes | bytearray) else body)
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    err = data.get("error") if isinstance(data, dict) else None
+    code = err.get("code") if isinstance(err, dict) else None
+    return code if isinstance(code, str) and code in REVOKED_CODES else ""
+
+
 @dataclass
 class Tunnel:
     url: str
@@ -99,6 +116,9 @@ class Tunnel:
     web_base: str | None = None  # ex. http://web:8080 (fichiers de l'interface, hors /v1)
     on_up: Callable[[], None] | None = None
     on_down: Callable[[], None] | None = None
+    # Appelé (sans argument) quand le relais dit que la machine est RÉVOQUÉE (fermeture 4003 ou refus 401/403 à la connexion) : le lien local doit
+    # passer à « délié » ; le tunnel s'arrête (inutile de retenter avec un jeton révoqué).
+    on_revoked: Callable[[], None] | None = None
     state: str = "down"
     # Preuve qu'une requête arrive par CE tunnel (et non d'un processus local qui imiterait les en-têtes du relais) :
     # ajoutée à chaque requête rejouée, vérifiée par le serveur avant de croire `X-Nokker-Account` (pages, §10.3).
@@ -109,6 +129,7 @@ class Tunnel:
     _loop: Any = field(default=None, init=False, repr=False)
     _ws: Any = field(default=None, init=False, repr=False)
     _wsq: dict[int, asyncio.Queue] = field(default_factory=dict, init=False, repr=False)  # flux d'écran ouverts
+    _revoke_seen: float | None = field(default=None, init=False, repr=False)  # 1ʳᵉ révocation explicite (monotonic)
 
     # ── cycle de vie ──
     def start(self) -> None:
@@ -157,12 +178,39 @@ class Tunnel:
                     if self._stop.is_set():  # arrêté pendant la connexion
                         return
                     self._set("up")
+                    self._revoke_seen = None  # connecté : toute révocation annoncée avant est caduque
                     delay = 1.0
                     await self._serve(ws)
                     if self._stop.is_set():
                         return
             except Exception as e:  # noqa: BLE001 — réseau, relais redémarré : on retente
                 code = getattr(getattr(e, "rcvd", None), "code", None)
+                refused = getattr(getattr(e, "response", None), "status_code", None)
+                explicit = (code == 4003 and getattr(getattr(e, "rcvd", None), "reason", "") != "") or (
+                    refused in (401, 403, 404) and revocation_code(getattr(getattr(e, "response", None), "body", None)))
+                if explicit:
+                    # Un refus ISOLÉ n'efface jamais le lien : il faut un signal EXPLICITE (code du noyau dans le corps, ou
+                    # fermeture 4003 motivée) confirmé une seconde fois, après au moins REVOKE_CONFIRM_S. Entre les deux, le lien
+                    # est gardé et le tunnel retente. Tout autre refus (401/403 nu, HTML d'ingress, 5xx) = coupure ordinaire.
+                    now = time.monotonic()
+                    if self._revoke_seen is None or now - self._revoke_seen < REVOKE_CONFIRM_S:
+                        if self._revoke_seen is None:
+                            self._revoke_seen = now
+                            logger.warning("révocation annoncée (%s) : à confirmer dans %.0f s, lien gardé", code or refused,
+                                           REVOKE_CONFIRM_S)
+                        explicit = False
+                else:
+                    self._revoke_seen = None
+                if explicit:
+                    logger.info("machine révoquée côté nokker.ai (%s), confirmée : lien local retiré, arrêt du tunnel", code or refused)
+                    self._set("down")
+                    self._stop.set()
+                    if self.on_revoked is not None:
+                        try:
+                            self.on_revoked()
+                        except Exception:  # noqa: BLE001
+                            logger.exception("rappel de révocation en échec")
+                    return
                 if code == 4001:
                     logger.info("tunnel remplacé par un plus récent (4001) : arrêt")
                     self._set("down")

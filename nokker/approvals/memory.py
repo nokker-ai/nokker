@@ -18,6 +18,8 @@ class InMemoryApprovals(BaseApprovals):
     _approvals: dict[str, Approval] = field(default_factory=dict)
     _events: list[tuple[str, str, dict]] = field(default_factory=list)
     _nonces: dict[str, dict] = field(default_factory=dict)  # nonce -> {scope_id, exp, used}
+    _device_event_rows: list[dict] = field(default_factory=list)  # journal des appareils (co-signature, récupération)
+    _recovery_rows: dict[str, dict] = field(default_factory=dict)  # récupérations différées (docs/APPROVALS.md §3.1ter)
     _devices: dict[str, Device] = field(default_factory=dict)
     _devices_by_code: dict[str, str] = field(default_factory=dict)  # code -> device_id
     _totp: dict[str, tuple[str, int | None]] = field(default_factory=dict)  # user -> (secret, last_step)
@@ -72,6 +74,31 @@ class InMemoryApprovals(BaseApprovals):
         with self._lock:
             return [(t, dict(d)) for a, t, d in self._events if a == approval_id]
 
+    def _store_recovery(self, rec: dict) -> None:
+        with self._lock:
+            self._recovery_rows[rec["id"]] = dict(rec)
+
+    def _load_recovery(self, recovery_id: str) -> dict | None:
+        with self._lock:
+            r = self._recovery_rows.get(recovery_id)
+            return dict(r) if r else None
+
+    def _recoveries_of(self, user: str) -> list[dict]:
+        with self._lock:
+            return sorted((dict(r) for r in self._recovery_rows.values() if r["user"] == user), key=lambda r: r["created_at"])
+
+    def _recoveries_due(self, now: float) -> list[dict]:
+        with self._lock:
+            return [dict(r) for r in self._recovery_rows.values() if r["state"] == "pending" and r["effective_at"] <= now]
+
+    def _append_device_event(self, event: dict) -> None:
+        with self._lock:
+            self._device_event_rows.append(dict(event))
+
+    def _device_events(self, user: str, limit: int) -> list[dict]:
+        with self._lock:
+            return [dict(e) for e in self._device_event_rows if e["user"] == user][-limit:]
+
     def _reserve_nonce(self, nonce: str, scope_id: str, exp: float) -> None:
         with self._lock:
             self._nonces[nonce] = {"scope_id": scope_id, "exp": exp, "used": False}
@@ -112,6 +139,9 @@ class InMemoryApprovals(BaseApprovals):
             d = self._devices.pop(device_id, None)
             if d is not None:
                 self._devices_by_code.pop(d.code, None)
+            # RÉVOCATION : les sessions de cet appareil partent avec lui (sous le même verrou) ; celles des autres appareils du compte restent
+            for token in [t for t, s in self._sessions.items() if s.device_id == device_id]:
+                self._sessions.pop(token, None)
         with self._sign_lock:
             self._sign_counts.pop(device_id, None)
 
@@ -127,6 +157,11 @@ class InMemoryApprovals(BaseApprovals):
         with self._lock:
             secret_b32, _ = self._totp.get(user, ("", None))
             self._totp[user] = (secret_b32, step)
+
+    def _last_session_at(self, device_id: str) -> float | None:
+        with self._lock:
+            ts = [s.created_at for s in self._sessions.values() if s.device_id == device_id]
+        return max(ts) if ts else None
 
     def _store_session(self, session: Session) -> None:
         with self._lock:

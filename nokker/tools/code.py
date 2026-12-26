@@ -40,6 +40,7 @@ import dataclasses
 import json
 import logging
 import os
+import posixpath
 import re
 import shlex
 import subprocess
@@ -51,6 +52,7 @@ from typing import Any
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSpec
 from nokker.core.turn import Effect, ToolResult
+from nokker.tools import git_safe, read_deny, terminal_read
 from nokker.tools.lsp import LSP_TOOL, language_of
 from nokker.tools.processes import SANDBOX_LOG_DIR, ProcessError, ProcessTable, reap_processes
 
@@ -60,10 +62,130 @@ WORKSPACE_MOUNT = "/workspace"
 # Python 3.14 + Node 22 : de quoi lancer les tests des dépôts Python et TypeScript du banc de code. Remplacée en L2
 # par notre image publique signée (docs/LOKKAL.md §3).
 DEFAULT_SANDBOX_IMAGE = "nikolaik/python-nodejs:python3.14-nodejs22"
-MAX_OUTPUT_CHARS = 30_000  # sortie de commande gardée (tête + queue) ; le réservoir range le reste hors fenêtre
+MAX_OUTPUT_CHARS = 30_000
+# Lecture SANS carte exécutée par le terminal (23.12.2026) : JAMAIS par le shell persistant de l'exécuteur amont (il
+# garde d'une commande à l'autre les `export`, fonctions et alias posés par une commande APPROUVÉE : un PATH, un
+# LD_PRELOAD, une fonction `cat` y prendraient la main). Processus NEUF lancé par le noyau : `/usr/bin/env -i` +
+# l'environnement FIXE de `terminal_read.exec_env` (PATH sans `.`, HOME, langue, terminal, git neutre : config système et
+# globale coupées, aucun verrou optionnel, crochets/fsmonitor/pager/éditeur neutralisés), puis `/bin/bash --noprofile
+# --norc -c` sur la commande préparée (`terminal_read.prepare`). Local : sous-processus de l'hôte ; docker : `docker exec`
+# direct ; kubernetes : `kubectl exec` direct. La config git du dépôt est vérifiée au classement (`terminal_read`).
+READ_CAPTURE_BYTES = 1024 * 1024  # octets gardés en tête ET en queue de la sortie d'une lecture
 
-# Commandes de lecture pure : aucune écriture, aucun réseau, aucun code du dépôt exécuté. Une commande composée
-# n'est READ que si CHAQUE segment l'est et qu'aucune redirection n'écrit.
+
+def read_argv(command: str, home: str) -> list[str]:
+    """argv d'une lecture sans carte : environnement vidé puis fixé, bash sans fichier de démarrage."""
+    env = terminal_read.exec_env(home)
+    return ["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "--noprofile", "--norc", "-c",
+            command]
+
+
+# Commandes du noyau dans le bac (`run_hook` : crochets, script ssh des outils `ssh_*`, 23.12.2026) : même règle que
+# les lectures (les clés privées passent par l'entrée du script ssh) : processus NEUF, environnement vidé puis fixé, rien
+# de l'instantané du shell de l'exécuteur ; seules variables de plus : `_kept_env`.
+# PATH fixe des commandes du noyau (sans `.`) : les dossiers système D'ABORD, `/usr/local` en dernier (un programme déposé
+# dans /usr/local/bin ne masque pas celui du système).
+# Marqueur « instantanés de shell d'avant écartés » (`CodeToolSource._retire_snapshots`), posé une fois par bac.
+SNAP_MARK = ".nokker-snap-v1"
+SCRIPT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin"
+_SSH_PROXY_RE = re.compile(r"[A-Za-z0-9.:_-]{1,255}")
+_RUNTIME_DIR_RE = re.compile(r"/[A-Za-z0-9._/-]{1,255}")
+
+
+# Variables gardées par `run_hook` : le proxy de sortie (egress ; `NOKKER_SSH_PROXY` pour le client ssh), seulement
+# sous une forme sans identité (une valeur à `@` porterait un jeton, qui serait alors dans la ligne de commande de l'hôte).
+_KEPT_NAMES = ("NOKKER_SSH_PROXY", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
+_KEPT_VALUE_RE = re.compile(r"[A-Za-z0-9.:/_,-]{1,255}")
+
+
+def _kept_env(source: Any, runtime_dir: bool = False) -> dict[str, str]:
+    """Les `_KEPT_NAMES` de `source` (et `XDG_RUNTIME_DIR` en local) dont la valeur a une forme sûre ; rien d'autre."""
+    out = {}
+    for k in _KEPT_NAMES:
+        v = str(source.get(k) or "")
+        if (_SSH_PROXY_RE if k == "NOKKER_SSH_PROXY" else _KEPT_VALUE_RE).fullmatch(v):
+            out[k] = v
+    v = str(source.get("XDG_RUNTIME_DIR") or "") if runtime_dir else ""
+    if _RUNTIME_DIR_RE.fullmatch(v):
+        out["XDG_RUNTIME_DIR"] = v
+    return out
+
+
+def script_argv(script: str, home: str, extra: dict[str, str] | None = None) -> list[str]:
+    """argv d'une commande du noyau (`run_hook`) : `env -i` + PATH fixe sans `.`, HOME, langue, terminal (+ `extra`),
+    bash sans démarrage."""
+    env = {"PATH": SCRIPT_PATH, "HOME": home or "/tmp", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+           "TERM": "dumb", **(extra or {})}
+    return ["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "--noprofile", "--norc", "-c",
+            script]
+
+
+def run_read_process(argv: list[str], *, cwd: str | None, timeout: int, env: dict[str, str] | None,
+                     stdin: str | None = None) -> dict[str, Any]:
+    """Lance `argv` (processus neuf, groupe à lui), sortie et erreurs mêlées, bornée (tête + queue) ; au-delà de
+    `timeout` : groupe tué, code 124. `stdin` : écrit puis fermé (sinon aucune entrée)."""
+    import signal
+
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    except OSError as e:
+        return {"returncode": 127, "output": type(e).__name__}
+    if stdin is not None:
+        def feed() -> None:
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write(stdin.encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()  # type: ignore[union-attr]
+                except OSError:
+                    pass
+
+        threading.Thread(target=feed, daemon=True).start()
+    timed_out = threading.Event()
+
+    def kill() -> None:
+        timed_out.set()
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+
+    timer = threading.Timer(timeout, kill)
+    timer.start()
+    head = bytearray()
+    tail = bytearray()
+    try:
+        assert proc.stdout is not None
+        while True:
+            b = proc.stdout.read(65536)
+            if not b:
+                break
+            room = READ_CAPTURE_BYTES - len(head)
+            if room > 0:
+                head += b[:room]
+                b = b[room:]
+            if b:
+                tail += b
+                if len(tail) > READ_CAPTURE_BYTES:
+                    del tail[:len(tail) - READ_CAPTURE_BYTES]
+        rc = proc.wait()
+    finally:
+        timer.cancel()
+        if proc.poll() is None:
+            kill()
+            proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+    return {"returncode": 124 if timed_out.is_set() else rc, "output": bytes(head + tail).decode("utf-8", "replace")}
+
+
+# ANCIEN classement (`_legacy_read_only`), gardé comme borne de la grammaire d'effet (`nokker/qa/effect_grammar.py`) :
+# commandes de lecture pure, aucune écriture, aucun réseau, aucun code du dépôt exécuté. Une commande composée n'est
+# READ que si CHAQUE segment l'est et qu'aucune redirection n'écrit.
 _READ_ONLY = {"ls", "cat", "head", "tail", "wc", "pwd", "grep", "rg", "file", "stat", "tree", "du", "which",
               "echo", "diff", "sort", "uniq", "cut", "basename", "dirname", "realpath", "env", "printenv",
               "id", "whoami", "groups", "uname", "nproc",
@@ -111,7 +233,9 @@ def _has_option(args: list[str], opt: str) -> bool:
     return any(a.startswith("-") and not a.startswith("--") and opt[1] in a[1:] for a in args)
 
 
-def _read_only(command: str) -> bool:
+def _legacy_read_only(command: str) -> bool:
+    """Ancien classement (motifs sur la chaîne, listes de programmes), gardé comme BORNE : la grammaire d'effet ne rend
+    jamais « lecture » ce qu'il refusait (`_read_only`). À retirer quand l'allègement sera décidé."""
     if re.search(r"[<>`]|\$\(", command):  # redirection, substitution : on ne lit pas ce qui s'exécute
         return False
     for seg in _SEGMENTS.split(command):
@@ -151,6 +275,27 @@ def _read_only(command: str) -> bool:
     return True
 
 
+def _read_only(command: str, where: terminal_read.Where | None = None) -> bool:
+    """Lecture pure ? Décidé par `nokker/tools/terminal_read.py` (table fermée de la grammaire d'effet, chemins
+    littéraux hors liste des secrets, jokers développés par le noyau, recherches récursives sans secret, git de contenu
+    sans nom secret dans l'historique ; `where` = racine et dossier de départ, absent = rien de prouvable sur un chemin),
+    BORNÉ par l'ancien classement : le plus fort des deux l'emporte. Réglage `read_deny_secrets` faux (23.12.2026) :
+    AUCUNE lecture sans carte (sans liste de secrets, rien n'est prouvable sur un chemin : tout passe par une carte).
+    Journal : motif seulement, jamais la commande (elle peut porter un secret)."""
+    if not read_deny.ENABLED:
+        logger.info("grammaire d'effet : read_deny_secrets faux, aucune lecture sans carte")
+        return False
+    verdict = terminal_read.classify(command, where)
+    legacy = _legacy_read_only(command)
+    if verdict.read and not legacy:
+        logger.info("grammaire d'effet : divergence (lecture pour la table, effet pour l'ancien classement), "
+                    "ancien résultat gardé")
+    elif not verdict.read:
+        logger.info("grammaire d'effet : effet (%s)%s", verdict.reason,
+                    " ; durcissement (l'ancien classement lisait)" if legacy else "")
+    return verdict.read and legacy
+
+
 # Règle du NOYAU : ces commandes sont DESTRUCTIVE quoi que dise l'amont (l'amont peut relever l'effet, jamais l'abaisser).
 EXCLUDED_COMMAND = re.compile(
     r"(?:^|[\s;&|(`$])(?:rm|rmdir|shred|unlink|truncate|dd|mkfs(?:\.\w+)?|wipefs|scp|rsync|sftp|ftp|nc|ncat|ssh|"
@@ -164,21 +309,41 @@ _SECRET_READ = re.compile(r"(?:\.ssh\b|id_rsa|id_ed25519|(?:^|[\s/])\.env\b|/etc
 _PIPE_OR_REDIRECT = re.compile(r"[|<>]")
 
 
+# Environnement git du BAC À SABLE, posé APRÈS `sandbox_env` (la config ne le défait pas) : transport https seul, aucune
+# récupération implicite, ssh neutralisé. git par ssh ou par chemin local n'est pas disponible dans le bac.
+GIT_SANDBOX_ENV = {k: v for k, v in git_safe.protect({}, allow=("https",)).items() if k.startswith(("GIT_", "SSH_"))}
+# Réglages de portée COMMANDE (passent avant la config du dépôt) : aucun crochet, aucun fsmonitor, aucun pager, aucune
+# aide d'identifiants, aucune signature lue, aucun dépôt nu implicite.
+_SANDBOX_GIT_CONFIG = (("core.hooksPath", "/dev/null"), ("core.fsmonitor", "false"), ("core.pager", "cat"),
+                       ("credential.helper", ""), ("log.showSignature", "false"), ("safe.bareRepository", "explicit"))
+GIT_SANDBOX_ENV["GIT_CONFIG_COUNT"] = str(len(_SANDBOX_GIT_CONFIG))
+for _i, (_k, _v) in enumerate(_SANDBOX_GIT_CONFIG):
+    GIT_SANDBOX_ENV[f"GIT_CONFIG_KEY_{_i}"], GIT_SANDBOX_ENV[f"GIT_CONFIG_VALUE_{_i}"] = _k, _v
+_GIT_WORD = re.compile(r"(?:^|[\s;&|()`'\"/=])git(?:$|[\s;&|()`'\"])")
+
+
 def _kernel_destructive(command: str) -> bool:
     return bool(EXCLUDED_COMMAND.search(command) or (_SECRET_READ.search(command) and _PIPE_OR_REDIRECT.search(command)))
 
 
-def classify_command(command: str) -> Effect:
+def classify_command(command: str, root: str | None = None, *, cwd: str | None = None, mount: str | None = None,
+                     remote: bool = False) -> Effect:
     """Effet d'une commande `terminal`. Sans la détection de l'amont : WRITE si la commande est de lecture pure
-    (on ne parie pas sur READ sans la détection), DESTRUCTIVE sinon."""
+    (on ne parie pas sur READ sans la détection), DESTRUCTIVE sinon.
+
+    `root` : racine réelle de la session (`cwd` : dossier de départ, défaut `root` ; `mount` : la racine vue du bac
+    docker). Sans racine (défaut) ou `remote` (`ssh_run` : hôte distant) : toute commande qui nomme un chemin, a un
+    joker, cherche récursivement ou sort un contenu git n'est jamais READ (`terminal_read`, règle 6)."""
+    where = terminal_read.Where() if remote or root is None else \
+        terminal_read.Where(root=os.fspath(root), cwd=os.fspath(cwd or root), mount=mount)  # un Path est accepté
     det = _upstream_detection()
     if det is None:
-        return Effect.WRITE if _read_only(command) else Effect.DESTRUCTIVE
+        return Effect.WRITE if _read_only(command, where) else Effect.DESTRUCTIVE
     if _kernel_destructive(command):  # nos motifs priment sur l'amont
         return Effect.DESTRUCTIVE
     if det.detect_hardline_command(command)[0] or det.detect_dangerous_command(command)[0]:
         return Effect.DESTRUCTIVE
-    return Effect.READ if _read_only(command) else Effect.WRITE
+    return Effect.READ if _read_only(command, where) else Effect.WRITE
 
 
 # ── classe d'AFFICHAGE d'une commande (`command_kind`) ──
@@ -367,6 +532,15 @@ class OutsideRoot(PermissionError):
 OUTSIDE_ROOT = "outside_root"
 
 
+class ReadDenied(Exception):
+    """Fichier secret du dossier de travail (`tools/read_deny.py`) : erreur d'outil qui nomme le MOTIF, jamais le contenu
+    ni le chemin réel. Levée AVANT toute lecture."""
+
+    def __init__(self, motif: str) -> None:
+        super().__init__(motif)
+        self.motif = motif
+
+
 # Fils dont l'OUVERTURE de session de code a été refusée parce que le bac à sable est indisponible (docker absent,
 # plafonds non appliqués) : le refus `permissions:no_code_session` le dit au modèle au lieu de demander d'ouvrir une
 # session. Vidé à l'ouverture réussie et à la fin de la session. Borné, en mémoire (un redémarrage l'oublie).
@@ -397,6 +571,8 @@ class SandboxUnavailable(RuntimeError):
     def __init__(self, detail: str = "") -> None:
         super().__init__(mt.pick(mt.SANDBOX_UNAVAILABLE))
         self.detail = detail  # cause technique, pour les journaux (jamais renvoyée au modèle)
+        # Indice pour l'OPÉRATEUR (pas pour le modèle : le texte vu est neutre) : le moteur du bac est-il démarré ?
+        logger.warning("bac à sable indisponible (docker ou kubernetes : le moteur est-il démarré ?) : %s", detail or "-")
 
 
 class SandboxLimitsNotApplied(SandboxUnavailable):
@@ -500,8 +676,12 @@ def reap_sandboxes(instance: str, docker: str = "docker", processes_dir: str | N
 
 # ─────────────────────────────── schémas ───────────────────────────────
 
+# Consigne gelée (HPC, 23.12.2026), après une espace dans la description de `read_file` ; empreinte fe48fdb6… (tests/unit/memory/test_batch_hint.py).
+BATCH_HINT_FILES = ("Si tu as besoin de plusieurs fichiers dont tu connais déjà le chemin, demande-les tous dans une même réponse, "
+                    "au lieu d'un par réponse.")
+
 _SPECS: tuple[tuple[str, str, Effect, dict[str, Any]], ...] = (
-    ("read_file", "Lit un fichier du dossier de travail (lignes numérotées, par pages).", Effect.READ, {
+    ("read_file", "Lit un fichier du dossier de travail (lignes numérotées, par pages). " + BATCH_HINT_FILES, Effect.READ, {
         "type": "object", "required": ["path"], "properties": {
             "path": {"type": "string", "description": "chemin relatif au dossier de travail"},
             "offset": {"type": "integer", "description": "première ligne (1 = début)", "default": 1},
@@ -757,6 +937,15 @@ class CodeToolSource:
     # Injection des secrets à la sortie (docs/EGRESS-SECRETS.md) : variables ajoutées à l'environnement du bac à sable
     # (URL du proxy avec le jeton de session, certificat de l'AC, noms disponibles). Vide = environnement d'origine.
     sandbox_env: dict[str, str] = field(default_factory=dict)
+    # Caviardage OBLIGATOIRE des lectures sans carte (`nokker/tools/read_output_guard.py`, 23.12.2026) : texte → texte
+    # caviardé (coffre + motifs forts ; câblé par le serveur : `tool_scrubber(invariants.redact_result)`). None (non
+    # branché) ou `scrub_enabled` faux : aucune commande n'est une lecture sans carte, et une sortie de lecture
+    # exécutée quand même n'est pas rendue (`tool.output_unverified`).
+    scrubber: Any = None
+    scrub_enabled: bool = True
+    # Garde PARTAGÉ (une `SessionCodeTools` : le même pour ses fils et pour la source qui porte ses schémas) ; None = le
+    # sien, qui lit `scrubber`/`scrub_enabled` de cette source.
+    read_guard: Any = None
     _spaces: dict[str, Workspace] = field(default_factory=dict, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     last_used: float = field(default=0.0, init=False, repr=False)  # dernier appel d'outil (monotone), pour l'expiration
@@ -781,6 +970,10 @@ class CodeToolSource:
         self.memory_mb = parse_memory_limit(f"{self.memory_mb}m") if self.memory_mb else 0
         self.cpus = parse_cpus_limit(self.cpus) if self.cpus else 0.0
         self.last_used = time.monotonic()
+        if self.read_guard is None:
+            from nokker.tools.read_output_guard import ReadOutputGuard
+
+            self.read_guard = ReadOutputGuard(provider=lambda: (self.scrubber, self.scrub_enabled))
         self.subdir = self.subdir.strip("/")
         if self.subdir and (os.path.isabs(self.subdir) or ".." in self.subdir.split("/")):
             raise ValueError(f"sous-dossier invalide : {self.subdir!r}")
@@ -829,7 +1022,7 @@ class CodeToolSource:
     def specs(self) -> list[ToolSpec]:
         specs = (*_SPECS, *_PROCESS_SPECS) if self.background else _SPECS
         out = [ToolSpec(name=n, description=d, parameters=p, effect=e, core=self.core, source="builtin:code",
-                        effect_of=(lambda a: classify_command(str(a.get("command", "")))) if n in _CLASSIFIED
+                        effect_of=(lambda a, n=n: self._call_effect(n, a)) if n in _CLASSIFIED
                         else None, fresh=n in ("process_list", "process_logs"))
                for n, d, e, p in specs]
         if self.lsp is not None:  # hors préfixe stable (index des outils) : seulement drapeau allumé
@@ -837,6 +1030,61 @@ class CodeToolSource:
 
             out.append(SPEC)
         return out
+
+    def _cwd_on_host(self, cur: str) -> str | None:
+        """Dossier courant d'un environnement, vu de l'hôte (None : hors de la racine, ou inconnu)."""
+        root = os.path.realpath(self.root)
+        if self.backend == "local":
+            host = os.path.realpath(cur)
+        else:
+            norm = posixpath.normpath(cur)
+            m = self.mount.rstrip("/")
+            if norm != m and not norm.startswith(m + "/"):
+                return None
+            host = os.path.realpath(os.path.join(root, norm[len(m):].lstrip("/")))
+        return host if host == root or host.startswith(root + os.sep) else None
+
+    def _call_effect(self, name: str, a: dict[str, Any]) -> Effect:
+        eff = self.classify(str(a.get("command", "")))
+        if name == "process_start" and eff is Effect.READ:
+            # Arrière-plan (23.12.2026) : sa sortie revient plus tard par `process_logs`, hors du caviardage obligatoire
+            # d'une lecture : jamais une lecture sans carte.
+            return Effect.WRITE
+        return eff
+
+    def guard(self) -> Any:
+        """Le garde du caviardage obligatoire (`nokker/tools/read_output_guard.py`)."""
+        return self.read_guard
+
+    def classify(self, command: str) -> Effect:
+        """Effet d'une commande `terminal`/`process_start` de cette source : `classify_command` avec la racine, pour
+        CHAQUE dossier courant vivant (le dossier de départ et celui de chaque fil ouvert : `cd` est suivi d'une commande
+        à l'autre, et l'appel ne dit pas de quel fil il vient) ; le plus fort l'emporte. Un dossier courant hors de la
+        racine : classement sans racine (rien de prouvable sur un chemin). Une lecture dont la sortie ne peut pas être
+        caviardée (caviardage absent, coupé, ou en échec sur cette commande : `read_output_guard`) devient une carte."""
+        eff = self._classify(command)
+        if eff is Effect.READ and self.guard().needs_card(command):
+            return Effect.WRITE
+        return eff
+
+    def _classify(self, command: str) -> Effect:
+        root = os.path.realpath(self.root)
+        mount = self.mount if self.backend != "local" else None
+        cwds: set[str | None] = {os.path.realpath(self._base)}
+        with self._lock:
+            spaces = list(self._spaces.values())
+        for ws in spaces:
+            cur = getattr(ws.env, "cwd", None) or ws.cwd
+            cwds.add(self._cwd_on_host(str(cur)) if isinstance(cur, str) else None)
+        rank = {Effect.READ: 0, Effect.WRITE: 1, Effect.DESTRUCTIVE: 2}
+        worst = Effect.READ
+        for c in sorted(cwds, key=lambda x: x or ""):
+            eff = classify_command(command, root if c else None, cwd=c, mount=mount)
+            if rank.get(eff, 2) > rank.get(worst, 2):
+                worst = eff
+            if worst is Effect.DESTRUCTIVE:
+                break
+        return worst
 
     # ── cycle de vie ──
     def workspace(self, thread_id: str) -> Workspace:
@@ -873,6 +1121,8 @@ class CodeToolSource:
             env, cwd = LocalEnvironment(cwd=self._base, timeout=120), self._base
         elif self.backend == "kubernetes":
             cwd = self.mount + ("/" + self.subdir if self.subdir else "")
+            # Kubernetes (code sessions de la bêta, pods jetables) : contrat inchangé, pas d'argument `env` sans
+            # `sandbox_env` (tests/unit/egress/test_kernel_wiring.py). Lokkal tourne en docker (ci-dessous, protégé).
             extra = {"env": dict(self.sandbox_env)} if self.sandbox_env else {}
             env = self.env_factory(cfg=dict(self.k8s), cwd=cwd, sub_path=self.sub_path, labels=dict(self.labels),
                                    timeout=120, **extra)
@@ -908,7 +1158,8 @@ class CodeToolSource:
                                         # --user <uid:gid> du processus : les fichiers créés dans le dépôt
                                         # appartiennent à l'utilisateur, pas à root (compose : le noyau tourne sous
                                         # l'uid de l'hôte).
-                                        run_as_host_user=True, env={"HOME": "/tmp", **self.sandbox_env},
+                                        run_as_host_user=True,
+                                        env={"HOME": "/tmp", **self.sandbox_env, **GIT_SANDBOX_ENV},
                                         extra_args=[*mounts, "--label", f"nokker.sandbox={safe}",
                                                     *(["--label", f"nokker.instance={self.instance}"]
                                                       if self.instance else []),
@@ -926,12 +1177,72 @@ class CodeToolSource:
                 raise
         if self.backend == "docker" and (self.memory_mb or self.cpus):
             self._require_limits(env)
+        self._retire_snapshots(env)
         reader = None
         if self.backend in ("docker", "kubernetes") and self.local_reads:
             from tools.environments.local import LocalEnvironment
 
             reader = ShellFileOperations(LocalEnvironment(cwd=self._base, timeout=60), cwd=self._base)
         return Workspace(env=env, ops=ShellFileOperations(env, cwd=cwd), todos=TodoStore(), cwd=cwd, reader=reader)
+
+    def _retire_snapshots(self, env: Any) -> None:
+        """UNE fois par bac (marqueur `SNAP_MARK` dans le dossier des instantanés) : tout instantané de shell
+        `hermes-snap-*.sh` déjà présent (sauf celui de cet environnement) est renommé `….old-<horodatage>` : gardé à part,
+        jamais plus sourcé. Un instantané altéré par une version d'avant ne survit pas à la mise à jour (container repris
+        avec son /tmp, ou TMPDIR de l'hôte en local). docker/kubernetes : processus neuf par `exec` direct ; local : le
+        système de fichiers de l'hôte. Échec du renommage : bac refusé (`SandboxUnavailable`), environnement fermé. Sans
+        accès direct (environnement sans container ni `kubectl`) : journalisé, rien d'autre."""
+        own = str(getattr(env, "_snapshot_path", "") or "")
+        folder = posixpath.dirname(own) if own else ""
+        if not folder:
+            get = getattr(env, "get_temp_dir", None)
+            folder = str(get() if callable(get) else "/tmp").rstrip("/") or "/"
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        problem = ""
+        if self.backend == "local":
+            import glob
+
+            mark = os.path.join(folder, SNAP_MARK)
+            if os.path.exists(mark):
+                return
+            try:
+                for f in sorted(glob.glob(os.path.join(glob.escape(folder), "hermes-snap-*.sh"))):
+                    if f != own and not os.path.islink(f):
+                        os.replace(f, f"{f}.old-{stamp}")
+                with open(mark, "x", encoding="utf-8"):
+                    pass
+            except FileExistsError:
+                return
+            except OSError as e:
+                # Local : l'environnement ne source QUE son propre instantané, d'identifiant aléatoire neuf à chaque
+                # création (`uuid4().hex[:12]`, amont `tools/environments/base.py`) : un ancien fichier ne peut jamais
+                # porter son nom. Un dossier qu'on ne peut pas écrire ne refuse donc pas le bac : avertissement, on continue.
+                logger.warning("instantanés de shell d'avant non écartés (%s) : jamais sourcés, on continue", type(e).__name__)
+                return
+        else:
+            script = (f"d={shlex.quote(folder)}; m=\"$d/{SNAP_MARK}\"; [ -e \"$m\" ] && exit 0\n"
+                      f"for f in \"$d\"/hermes-snap-*.sh; do [ -e \"$f\" ] || continue; [ \"$f\" = {shlex.quote(own)} ] "
+                      f"&& continue; mv -f -- \"$f\" \"$f.old-{stamp}\" || exit 1; done\n: > \"$m\" || exit 1")
+            argv = script_argv(script, "/tmp")
+            kubectl, container = getattr(env, "kubectl", None), getattr(env, "_container_id", None)
+            if self.backend == "kubernetes" and kubectl is not None:
+                argv = kubectl.exec_argv(env.pod, argv, stdin=False)
+            elif self.backend == "docker" and container:
+                argv = [getattr(env, "_docker_exe", None) or "docker", "exec", container, *argv]
+            else:  # pas d'accès direct au bac : `run_hook` y refusera aussi toute commande du noyau
+                logger.warning("instantanés de shell : pas d'accès direct au bac (%s)", self.backend)
+                return
+            r = run_read_process(argv, cwd=None, timeout=30, env=None)
+            if r.get("returncode") != 0:
+                problem = f"code {r.get('returncode')}"
+        if not problem:
+            return
+        logger.error("bac à sable refusé : instantanés de shell non écartés (%s)", problem)
+        try:
+            env.cleanup()
+        except Exception:  # noqa: BLE001 — fermeture au mieux
+            logger.debug("fermeture du bac en échec", exc_info=True)
+        raise SandboxUnavailable(problem)
 
     @staticmethod
     def _inspect_limits(container_id: str) -> tuple[int, int]:
@@ -1056,6 +1367,102 @@ class CodeToolSource:
             raise OutsideRoot(mt.pick(mt.OUTSIDE_ROOT_DETAIL).format(path=repr(path), base=base))
         return full
 
+    # ── fichiers secrets (tools/read_deny.py, correctif du 22.12.2026) ──
+    def _read_denied(self, ws: Workspace, path: str) -> str | None:
+        """Motif qui rend secret le fichier visé par `path`, ou None. Juge le chemin DEMANDÉ (lexical), puis le chemin
+        RÉEL (liens symboliques résolus par `_inside`/`_host_path`, même confinement : un chemin qui sort lève
+        `OutsideRoot` comme avant), puis un lien DUR vers un secret du dossier. Un chemin système (`/proc`, `/dev`) est
+        refusé avant toute résolution."""
+        import posixpath
+
+        if not read_deny.ENABLED:
+            return None
+        raw = (path or ".").strip()
+        why = read_deny.special_reason(raw)
+        if why is not None:
+            return why
+        root = os.path.realpath(self.root)
+        if self.backend == "local":
+            lex = os.path.normpath(os.path.join(os.path.realpath(self._base), os.path.expanduser(raw)))
+            lex_root = root
+        else:
+            lex, lex_root = posixpath.normpath(posixpath.join(ws.cwd, self._to_mount_view(raw))), self.mount
+        if lex == lex_root or lex.startswith(lex_root.rstrip("/") + "/"):
+            why = read_deny.deny_reason(lex[len(lex_root):])
+            if why is not None:
+                return why
+        full = self._inside(ws, raw)  # sort du dossier : OutsideRoot, comme avant
+        if self.backend != "local":
+            full = self._host_path(ws, raw) or ""  # côté noyau : liens résolus, borné au dossier monté
+            if not full:
+                return None
+        return (read_deny.deny_reason(os.path.relpath(full, root)) or read_deny.hardlink_reason(root, full)
+                or read_deny.content_reason(full))
+
+    def _check_read(self, ws: Workspace, path: str, tool: str) -> None:
+        why = self._read_denied(ws, path)
+        if why is not None:
+            read_deny.note_denied(tool, why, path)
+            raise ReadDenied(why)
+
+    def _hit_denied(self, ws: Workspace, p: str) -> str | None:
+        """Motif d'un fichier TROUVÉ par `search_files` (chemin de l'hôte en local et en lecture directe, vu du bac sinon)."""
+        root = os.path.realpath(self.root)
+        if self.backend != "local" and (p == self.mount or p.startswith(self.mount + "/")):
+            host = os.path.join(root, p[len(self.mount):].lstrip("/"))
+        elif os.path.isabs(p):
+            host = p
+        else:
+            here = os.path.realpath(self._base) if self.backend == "local" else \
+                os.path.join(root, ws.cwd[len(self.mount):].lstrip("/"))
+            host = os.path.join(here, p)
+        lex = os.path.normpath(host)
+        if lex != root and not lex.startswith(root + os.sep):
+            return "hors_racine"
+        why = read_deny.deny_reason(os.path.relpath(lex, root))
+        if why is not None:
+            return why
+        real = os.path.realpath(lex)
+        if real != root and not real.startswith(root + os.sep):
+            return "hors_racine"
+        return (read_deny.deny_reason(os.path.relpath(real, root)) or read_deny.hardlink_reason(root, real)
+                or read_deny.content_reason(real))
+
+    def _drop_denied_hits(self, ws: Workspace, r: dict[str, Any]) -> None:
+        """`search_files` : retire du résultat toute ligne, tout nom et tout compteur d'un fichier secret (l'amont n'a pas
+        d'exclusion réglable : filtre en sortie, avant le modèle). Les totaux baissent d'autant ; rien n'est cité."""
+        if not read_deny.ENABLED:
+            return
+        cache: dict[str, str | None] = {}
+
+        def why(p: Any) -> str | None:
+            key = str(p or "")
+            if key not in cache:
+                cache[key] = self._hit_denied(ws, key)
+                if cache[key] is not None:
+                    read_deny.note_denied("search_files", str(cache[key]), key)
+            return cache[key]
+
+        removed = 0
+        if isinstance(r.get("matches"), list):
+            kept = [m for m in r["matches"] if not (isinstance(m, dict) and why(m.get("path")))]
+            removed += len(r["matches"]) - len(kept)
+            r["matches"] = kept
+        if isinstance(r.get("files"), list):
+            kept_files = [f for f in r["files"] if not why(f)]
+            removed += len(r["files"]) - len(kept_files)
+            r["files"] = kept_files
+        if isinstance(r.get("counts"), dict):
+            gone = {k: v for k, v in r["counts"].items() if why(k)}
+            removed += sum(int(v or 0) for v in gone.values())
+            r["counts"] = {k: v for k, v in r["counts"].items() if k not in gone}
+        if removed:
+            r.pop("matches_text", None)  # forme groupée de l'amont (non demandée ici) : jamais rendue après un filtre
+            r["total_count"] = max(0, int(r.get("total_count") or 0) - removed)
+        for k in ("matches", "files", "counts"):
+            if k in r and not r[k]:
+                r.pop(k)
+
     def idle_seconds(self, now: float | None = None) -> float:
         """Secondes depuis le dernier appel d'outil de cette source (ouverture comprise)."""
         return (time.monotonic() if now is None else now) - self.last_used
@@ -1081,6 +1488,9 @@ class CodeToolSource:
             a = arguments
             # Chemin vérifié AVANT tout appel à l'amont : un refus ne touche jamais l'environnement.
             if name in ("read_file", "search_files"):
+                # Fichiers secrets (correctif du 22.12) : refus AVANT toute lecture, sur le chemin demandé et le chemin
+                # réel (liens résolus) ; `search_files` filtre en plus chaque fichier trouvé (`_drop_denied_hits`).
+                self._check_read(ws, str(a.get("path") or "."), name)
                 # Lectures : directement dans le dossier monté quand c'est possible (0-80 ms au lieu de 0,4-2 s par
                 # `docker exec`, mesuré le 23.10) ; elles n'exécutent aucun code du dépôt. Écritures, patchs (et leur
                 # lint) et commandes restent dans le bac à sable.
@@ -1103,7 +1513,8 @@ class CodeToolSource:
                     r = ops.search(str(a["pattern"]), path=path, target=str(a.get("target") or "content"),
                                    file_glob=a.get("file_glob"), limit=min(int(a.get("limit") or 50), 200),
                                    context=min(int(a.get("context") or 0), 10)).to_dict()
-                    self._empty_search_hint(ops, path, a, r)
+                    self._drop_denied_hits(ws, r)
+                    self._empty_search_hint(ws, path, a, r, host is not None)
                 images = _image_of(r, str(a.get("path") or "")) if name == "read_file" else []
                 text = json.dumps(r, ensure_ascii=False)
                 text = self._to_container(text) if host is not None else text
@@ -1125,13 +1536,15 @@ class CodeToolSource:
             if name == LSP_TOOL:
                 return self._lsp_tool(ws, ctx.thread_id, a, out)
             if name == "terminal":
-                return self._terminal(ws, a, out)
+                return self._terminal(ws, a, out, ctx)
             if name in PROCESS_TOOLS:
                 return self._process(ws, ctx.thread_id, name, a, out)
             from tools.todo_tool import todo_tool
 
             text = todo_tool(a.get("todos"), bool(a.get("merge")), store=ws.todos)
             return out(text, "error" in json.loads(text))
+        except ReadDenied as e:
+            return out(mt.pick(mt.READ_DENIED).format(motif=e.motif), True)
         except SandboxUnavailable as e:
             logger.warning("bac à sable indisponible : %s", e.detail)
             why = (mt.pick(mt.SANDBOX_LIMITS_FOR_MODEL) if isinstance(e, SandboxLimitsNotApplied)
@@ -1154,6 +1567,7 @@ class CodeToolSource:
         if mode == "replace":
             if a.get("old_string") is None or a.get("new_string") is None or not a.get("path"):
                 return out(mt.pick(mt.CODE_REPLACE_ARGS), True)
+            self._check_read(ws, str(a["path"]), "patch")  # le résultat rend un diff : du contenu
             path = self._inside(ws, str(a["path"]))
             r = ws.ops.patch_replace(path, str(a["old_string"]), str(a["new_string"]),
                                      bool(a.get("replace_all"))).to_dict()
@@ -1161,6 +1575,8 @@ class CodeToolSource:
             text = str(a.get("patch") or "")
             if not text:
                 return out(mt.pick(mt.PATCH_REQUIRED), True)
+            for m in re.finditer(r"^\*\*\* (?:(?:Update|Delete) File: (.+)|Move File: (.+?) -> .+)$", text, flags=re.MULTILINE):
+                self._check_read(ws, (m.group(1) or m.group(2)).strip(), "patch")  # diff du fichier existant rendu
             # En-têtes réécrits en chemins absolus (vérifiés en local) : l'amont contrôle chaque écriture contre
             # HERMES_WRITE_SAFE_ROOT, et un chemin relatif s'y lirait depuis le dossier du processus, pas d'ici.
             text = re.sub(r"^(\*\*\* (?:Update|Add|Delete) File: )(.+)$",
@@ -1179,14 +1595,35 @@ class CodeToolSource:
 
     # ── indice de chemins (p2/v-readfile-hint) ──
     def _exists(self, ws: Workspace, inside: str) -> bool:
-        import shlex
-
+        """Le chemin existe-t-il ? JAMAIS par le shell persistant de l'exécuteur (une fonction `test`, un alias, un
+        `PATH` posés par une commande approuvée y prendraient la main ; et l'appel n'y laisse aucun état) : local,
+        `os.path.lexists` (aucun processus) ; docker/kubernetes, `test -e` dans un PROCESSUS NEUF (`fresh_read` :
+        environnement vidé puis fixé, bash sans démarrage). Sans réponse nette (code autre que 0/1), on ne dit rien."""
         try:
-            return int(ws.env.execute(f"test -e {shlex.quote(inside)}", timeout=10).get("returncode", 1)) == 0
+            if self.backend == "local":
+                return os.path.lexists(inside)
+            rc = self.fresh_read(ws, f"test -e {shlex.quote(inside)}", 10).get("returncode")
+            return rc != 1
         except Exception:  # noqa: BLE001 — sans réponse, on ne dit rien de plus
             return True
 
-    def _empty_search_hint(self, ops: Any, path: str, a: dict[str, Any], r: dict[str, Any]) -> None:
+    def path_exists(self, thread_id: str, path: str) -> bool:
+        """`_exists` dans l'espace du fil (chemin tel que le bac le voit) : jamais par le shell persistant. Sonde de
+        `delegate.finalize_worktree` (le worktree d'un enfant reste-t-il ?)."""
+        return self._exists(self.workspace(thread_id), path)
+
+    def fresh_command(self, thread_id: str, command: str, timeout: int = 60) -> tuple[int, str]:
+        """Commande du noyau dans l'espace du fil, JAMAIS par le shell persistant du bac (un `cd`, une fonction ou un
+        alias `git`/`rm`/`test`, un `PATH` posés par une commande approuvée y prendraient la main) : processus NEUF
+        (`fresh_read` : environnement vidé puis fixé, PATH système d'abord, git neutre, bash sans démarrage), lancé depuis
+        « / » (chemins absolus seulement) ; local : sous-processus de l'hôte, docker/kubernetes : exec direct. Sert à
+        `delegate.finalize_worktree` (inspection et retrait du worktree d'un enfant)."""
+        r = self.fresh_read(self.workspace(thread_id), command, timeout, cwd="/")
+        rc = r.get("returncode")
+        return (1 if not isinstance(rc, int) else rc), str(r.get("output") or "")
+
+    def _empty_search_hint(self, ws: Workspace, path: str, a: dict[str, Any], r: dict[str, Any],
+                           host: bool = False) -> None:
         """Une recherche à 0 résultat ne dit pas « dépôt vide » : si le dossier contient des fichiers, le résultat le
         dit (nombre et premiers noms) et rappelle que `target=files` attend un glob (« * »), pas une expression
         régulière (« .* » n'y retient que les noms cachés). Recette rc.9.30 : un 0 a fait conclure « dépôt vide »."""
@@ -1195,7 +1632,8 @@ class CodeToolSource:
         if int(r.get("total_count") or 0) != 0:
             return
         try:
-            names = [n for n in (self._list_dir_env(getattr(ops, "env", None), path) or []) if n != ".git/"]
+            names = [n for n in (self._list_dir_env(ws, path, host) or []) if n != ".git/"
+                     and not (read_deny.ENABLED and read_deny.deny_reason(n))]
         except Exception:  # noqa: BLE001 — l'aide ne casse jamais le résultat d'origine
             return
         if not names:
@@ -1208,29 +1646,32 @@ class CodeToolSource:
 
     def _list_dir(self, ws: Workspace, inside: str) -> list[str] | None:
         """Entrées d'un dossier (« / » final pour un dossier) ; None si le dossier n'existe pas ou n'est pas lisible."""
-        return self._list_dir_env(ws.env, inside)
+        return self._list_dir_env(ws, inside)
 
-    @staticmethod
-    def _list_dir_env(env: Any, inside: str) -> list[str] | None:
-        import shlex
-
-        if env is None:
-            return None
+    def _list_dir_env(self, ws: Workspace, inside: str, host: bool = False) -> list[str] | None:
+        """Entrées d'un dossier, JAMAIS par le shell persistant de l'exécuteur (une fonction `test`/`ls`, un alias, un `cd`
+        ou un `PATH` posés par une commande approuvée y prendraient la main ; et l'appel n'y laisse aucun état) : local, ou
+        chemin de l'hôte (`host`, lecture directe en docker), le dossier est lu sur l'hôte (`_scan_dir`, aucun processus) ;
+        docker/kubernetes, `test -d … && ls` dans un PROCESSUS NEUF (`fresh_read` : environnement vidé puis fixé, bash
+        sans démarrage). None si le dossier n'existe pas (ou sans réponse)."""
+        if host or self.backend == "local":
+            return self._scan_dir(inside) if os.path.isdir(inside) else None
         try:
             q = shlex.quote(inside)
-            r = env.execute(f"test -d {q} && ls -1Ap -- {q} 2>/dev/null | head -400", timeout=10)
+            r = self.fresh_read(ws, f"test -d {q} && ls -1Ap -- {q} 2>/dev/null | head -400", 10)
         except Exception:  # noqa: BLE001
             return None
-        if int(r.get("returncode", 1)) != 0:
+        if r.get("returncode") != 0:
             return None
         return [x for x in str(r.get("output") or "").splitlines() if x]
 
     @staticmethod
     def _scan_dir(path: str) -> list[str]:
-        """Entrées d'un dossier de l'hôte, au format de `_list_dir_env` (« / » final pour un dossier, lien compris)."""
+        """Entrées d'un dossier de l'hôte, au format de `_list_dir_env` (« / » final pour un dossier, lien compris), triées
+        comme `ls` (avant la borne : les 400 premières sont toujours les mêmes)."""
         try:
             with os.scandir(path) as it:
-                return [e.name + ("/" if e.is_dir() else "") for e in it][:400]
+                return [e.name + ("/" if e.is_dir() else "") for e in sorted(it, key=lambda e: e.name)][:400]
         except OSError:
             return []
 
@@ -1243,6 +1684,7 @@ class CodeToolSource:
         from nokker.tools.readfile_hint import visible
 
         shown_path = inline(self._to_mount_view(str(a.get("path") or ".")), 120)
+        names = [n for n in names if not (read_deny.ENABLED and read_deny.deny_reason(n))]
         kept = sorted(visible(names), key=lambda n: (not n.endswith("/"), n.lower(), n))
         if not kept:
             return out(mt.pick(mt.DIR_EMPTY).format(path=shown_path))  # ne cite aucun outil
@@ -1283,6 +1725,7 @@ class CodeToolSource:
             where = directory
             if names is None:  # le dossier demandé n'existe pas : la racine du dossier de travail
                 names, where = self._list_dir(ws, self._inside(ws, ".")) or [], directory
+            names = [n for n in names if not (read_deny.ENABLED and read_deny.deny_reason(n))]
             text = hint_text(visible(names), same_dir=same, where=where)
         except Exception:  # noqa: BLE001 — l'aide ne casse jamais l'erreur d'origine
             return
@@ -1307,6 +1750,8 @@ class CodeToolSource:
                 continue
             host = inside if self.backend == "local" else self._host_path(ws, p)
             if host is None or not os.path.isfile(host) or os.path.getsize(host) > MAX_FILE_BYTES:
+                continue
+            if self._read_denied(ws, p) is not None:  # fichier secret : jamais envoyé au serveur de langage
                 continue
             with open(host, encoding="utf-8", errors="replace") as f:
                 files.append((inside, f.read()))
@@ -1354,11 +1799,48 @@ class CodeToolSource:
         return full
 
     def run_hook(self, thread_id: str, command: str, stdin: str, timeout: int) -> tuple[int | None, str]:
-        """Une commande de hook (nokker/tools/hooks.py) dans l'environnement du fil : le bac à sable en docker (jamais
-        l'hôte), l'hôte en backend local comme `terminal`. Charge utile sur stdin, sortie bornée. Un sous-agent
-        (`<fil>/sa-<id>`) passe par le bac à sable de son fil parent : pas un container de plus pour un hook."""
+        """Une commande du NOYAU dans l'environnement du fil (crochets nokker/tools/hooks.py, script ssh
+        nokker/tools/ssh.py, arrêt des serveurs MCP) : le bac à sable en docker (jamais l'hôte), l'hôte en backend local.
+        Charge utile sur stdin, sortie bornée. Un sous-agent (`<fil>/sa-<id>`) passe par le bac à sable de son fil parent.
+
+        PROCESSUS NEUF (23.12.2026), jamais `ws.env.execute` : l'exécuteur amont source avant chaque commande l'instantané
+        de shell (`hermes-snap-*.sh` : exports, fonctions, alias posés par une commande APPROUVÉE) ; une fonction `ssh`, un
+        `export PATH`/`LD_PRELOAD`/`BASH_ENV` y prendraient la main (le script ssh reçoit les clés privées sur son
+        entrée). `script_argv` (environnement vidé puis fixé, bash sans démarrage) dans le dossier courant du fil ; local :
+        sous-processus de l'hôte ; docker : `docker exec -i` direct ; kubernetes : `kubectl exec -i` direct. Variables de
+        plus : `_kept_env`, lues dans l'environnement du NOYAU (local) ou dans la config du bac (un `env` lancé par
+        `exec`, qui hérite de la config du container, pas de l'instantané). Bac sans container : refus, rien ne part."""
         ws = self.workspace(thread_id.split("/sa-", 1)[0])
-        r = ws.env.execute(command, timeout=max(1, int(timeout)), stdin_data=stdin, bounded_capture=True)
+        env, timeout = ws.env, max(1, int(timeout))
+        cwd = str(getattr(env, "cwd", "") or ws.cwd)
+        if self.backend == "local":
+            if not os.path.isdir(cwd):
+                return 1, ""
+            extra = _kept_env(os.environ, runtime_dir=True)
+            r = run_read_process(script_argv(command, os.path.expanduser("~"), extra), cwd=cwd, timeout=timeout,
+                                 env={}, stdin=stdin)
+            return r.get("returncode"), _clip(str(r.get("output") or ""))
+        if self.backend == "kubernetes":
+            before = getattr(env, "_before_execute", None)
+            if callable(before):
+                before()  # pod recréé s'il a été libéré pour inactivité
+
+            def argv_of(argv: list[str], interactive: bool) -> list[str]:
+                return env.kubectl.exec_argv(env.pod, argv, stdin=interactive)
+        else:
+            container = getattr(env, "_container_id", None)
+            if self.backend != "docker" or not container:
+                raise RuntimeError("bac à sable docker sans container")
+            docker = getattr(env, "_docker_exe", None) or "docker"
+
+            def argv_of(argv: list[str], interactive: bool) -> list[str]:
+                return [docker, "exec", *(["-i"] if interactive else []), container, *argv]
+        got = run_read_process(argv_of(["/usr/bin/env"], False), cwd=None, timeout=20, env=None)
+        conf = dict(ln.split("=", 1) for ln in str(got.get("output") or "").splitlines()
+                    if "=" in ln) if got.get("returncode") == 0 else {}
+        r = run_read_process(argv_of(script_argv(f"cd -- {shlex.quote(cwd)} || exit 1\n{command}", "/tmp",
+                                                 _kept_env(conf)), True), cwd=None, timeout=timeout, env=None,
+                             stdin=stdin)
         return r.get("returncode"), _clip(str(r.get("output") or ""))
 
     def script_command(self, thread_id: str, argv: list[str], env_names: list[str] | None = None) -> list[str]:
@@ -1392,7 +1874,7 @@ class CodeToolSource:
         by_name = [x for n in env_names or [] for x in ("-e", n)]
         return [getattr(env, "_docker_exe", None) or "docker", "exec", "-i", *by_name, "-w", cwd, container, *argv]
 
-    def _terminal(self, ws: Workspace, a: dict[str, Any], out: Any) -> ToolResult:
+    def _terminal(self, ws: Workspace, a: dict[str, Any], out: Any, ctx: ToolContext | None = None) -> ToolResult:
         command = str(a.get("command") or "").strip()
         if not command:
             return out(mt.pick(mt.EMPTY_COMMAND), True)
@@ -1400,16 +1882,66 @@ class CodeToolSource:
         if why:
             return out(mt.pick(mt.HARDLINE_REFUSED).format(why=why), True)
         timeout = max(1, min(int(a.get("timeout") or 120), 600))
+        refused = self._git_refused(ws, command) if isinstance(self, CodeToolSource) else None
+        if refused:
+            return out(mt.pick(mt.GIT_SETTINGS_REFUSED), True)
+        # Lecture SANS carte (classée lecture par la grammaire, aucune carte approuvée pour cet appel) : sa sortie passe
+        # par le caviardage ICI, avant d'être rendue ; impossible (absent, coupé, en erreur) = sortie NON rendue
+        # (`read_output_guard`). Une commande approuvée par une carte garde le chemin d'avant (caviardage du noyau).
+        carded = ctx is not None and bool(ctx.approval_id or ctx.auto_approval_id)
+        guarded = isinstance(self, CodeToolSource) and not carded and self._classify(command) is Effect.READ
         # Tests à sortie coupée (`… 2>&1 | tail -N`) : le code de retour doit être celui des tests (règle de fin
         # `conclude_on_green`). Les portes et la personne ont vu la commande d'origine.
-        r = ws.env.execute(pipefail_command(command) or command, timeout=timeout, bounded_capture=True)
+        if guarded:
+            prepared = terminal_read.prepare(command)
+            if prepared is None:  # (le classement l'exige : défense en profondeur)
+                return out(mt.pick(mt.OUTPUT_UNVERIFIED), True)
+            r = self.fresh_read(ws, prepared, timeout)
+        else:
+            r = ws.env.execute(pipefail_command(command) or command, timeout=timeout, bounded_capture=True)
         from nokker.qa.untrusted import fenced_result
 
+        output = _clip(str(r.get("output") or ""))
+        if guarded:
+            clean = self.guard().scrub(command, output)
+            if clean is None:
+                return out(mt.pick(mt.OUTPUT_UNVERIFIED), True)
+            output = clean
         # La sortie d'une commande est un contenu de TIERS (fichiers du dépôt, réponses réseau, journaux) : clôturée.
-        text = fenced_result({"returncode": r.get("returncode")}, "terminal:output", _clip(str(r.get("output") or "")))
+        text = fenced_result({"returncode": r.get("returncode")}, "terminal:output", output)
         if isinstance(self, CodeToolSource) and self._host_path_failed(command, r):  # (tests appellent `_terminal(None, …)`)
             text += "\n" + mt.pick(mt.HOST_PATH_HINT)  # hors clôture : une note du noyau, pas la sortie de la commande
         return out(text, False, exit_code=r.get("returncode") if isinstance(r.get("returncode"), int) else None)
+
+    def _git_refused(self, ws: Workspace, command: str) -> str | None:
+        """Une commande qui nomme git, même approuvée, ne s'exécute pas si un dépôt du dossier de travail porte des
+        réglages hors de la liste permise (`terminal_read.git_refusal_workspace` : config lue en Python, tous les
+        dépôts, liens jamais suivis). Motif court, ou None."""
+        if not _GIT_WORD.search(command):
+            return None
+        return terminal_read.git_refusal_workspace(os.path.realpath(self.root))
+
+    def fresh_read(self, ws: Workspace, command: str, timeout: int, cwd: str | None = None) -> dict[str, Any]:
+        """Lecture sans carte dans un PROCESSUS NEUF (voir `read_argv`), dans le dossier courant du fil (ou `cwd`), jamais
+        par le shell persistant de l'exécuteur amont. Bac sans container ou dossier introuvable : code 1, sans sortie."""
+        env = ws.env
+        cwd = cwd or str(getattr(env, "cwd", "") or ws.cwd)
+        if self.backend == "local":
+            if not os.path.isdir(cwd):
+                return {"returncode": 1, "output": ""}
+            return run_read_process(read_argv(command, os.path.expanduser("~")), cwd=cwd, timeout=timeout, env={})
+        argv = read_argv(f"cd -- {shlex.quote(cwd)} && {command}", "/tmp")
+        if self.backend == "kubernetes":
+            before = getattr(env, "_before_execute", None)
+            if callable(before):
+                before()  # pod recréé s'il a été libéré pour inactivité
+            return run_read_process(env.kubectl.exec_argv(env.pod, argv, stdin=False), cwd=None, timeout=timeout,
+                                    env=None)
+        container = getattr(env, "_container_id", None)
+        if not container:
+            return {"returncode": 1, "output": ""}
+        docker = getattr(env, "_docker_exe", None) or "docker"
+        return run_read_process([docker, "exec", container, *argv], cwd=None, timeout=timeout, env=None)
 
     def _host_path_failed(self, command: str, result: dict[str, Any]) -> bool:
         """Bac docker : la commande cite un chemin ABSOLU de l'hôte sous le dossier de session et a échoué sur un fichier

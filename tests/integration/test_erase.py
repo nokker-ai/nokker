@@ -96,8 +96,8 @@ def _fks(conn) -> dict[str, list[tuple[str, str, str]]]:
     return out
 
 
-def _seed(su: str) -> list[str]:
-    """Une ligne par locataire (A, B) dans chaque table rattachée, clés étrangères résolues ; rend les tables semées."""
+def _seed(su: str, tenants: tuple[str, ...] = (A, B)) -> list[str]:
+    """Une ligne par locataire (`tenants`, A et B par défaut) dans chaque table rattachée, clés étrangères résolues ; rend les tables semées."""
     import psycopg
 
     from nokker.admin.erase import _children_first, _columns
@@ -111,7 +111,7 @@ def _seed(su: str) -> list[str]:
             order.remove("accounts")
             order.insert(0, "accounts")
         seeded: dict[tuple[str, str], dict[str, object]] = {}
-        for tenant in (A, B):
+        for tenant in tenants:
             for t in order:
                 names, vals = _dummy_row(conn, t)
                 row = dict(zip(names, vals))

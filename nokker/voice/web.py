@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from nokker.voice.class_gate import REFUSED_CODE
 from nokker.voice.tts import TTSError, clean_for_speech, provider_from_config
 
 logger = logging.getLogger("nokker.voice.web")
@@ -50,6 +51,7 @@ class WebSpeech:
     max_chars: int = WEB_MAX_CHARS
     prepare: Callable[..., str] | None = None  # lexique du foyer (speak_lexicon), None : texte inchangé
     usage: Any = None  # tenancy.limits.MemoryUsage | PgUsage (méthode `add`)
+    class_gate: Any = None  # `voice/class_gate.VoiceClassGate` ; None (politique inerte) : comportement d'avant
     output_format: str = WEB_FORMAT
     rate_max: int = RATE_MAX
     rate_window_s: float = RATE_WINDOW_S
@@ -82,6 +84,19 @@ class WebSpeech:
             spoken = self.prepare(spoken, lang, scope)
         return spoken
 
+    def check_class(self, thread_id: str | None, reply: str, spoken: str = "", *, fixed: bool = False) -> None:
+        """403 `speech_class_refused` si le texte ne peut pas partir chez le fournisseur de voix (fil non `standard`, texte
+        confidentiel, classe incalculable : échec fermé). `fixed` : texte fixe du noyau (aperçu d'une voix), rien de la conversation."""
+        if self.class_gate is None or fixed:
+            return
+        if not self.class_gate.speech_ok(thread_id, reply or "", spoken):
+            raise SpeechError(403, REFUSED_CODE)
+
+    def class_tag(self, thread_id: str | None) -> str:
+        """Étiquette de classe pour la clé d'un cache d'audio : vide si la politique est inerte (clé d'avant), sinon la classe du
+        fil : un message lu sous `standard` ne ressort jamais d'un cache sous une autre classe."""
+        return "" if self.class_gate is None else self.class_gate.tag(thread_id)
+
     def _count(self, account: str, tenant: str, n: int) -> None:
         logger.info("voix web : %d caractères (compte %s)", n, account)  # jamais le texte
         if self.usage is not None:
@@ -91,7 +106,8 @@ class WebSpeech:
                 logger.warning("compteur de caractères lus non mis à jour", exc_info=True)
 
     def timed(self, *, account: str, tenant: str, reply: str, lang: str | None, scope: Any = None,
-              voice: str | None = None, rate: bool = True) -> dict[str, Any]:
+              voice: str | None = None, rate: bool = True, thread_id: str | None = None,
+              fixed: bool = False) -> dict[str, Any]:
         """Parole HORODATÉE (V6, avatar parlant) : mêmes contrôles que `open` (nettoyage, plafond, débit, compteur),
         audio entier et mots horodatés `{audio, mime, words, wtimes, wdurations}`. `voice` : l'id fournisseur de la
         voix choisie (catalogue de `nokker/persona.py`), None = la voix configurée. `rate=False` : l'appelant tient
@@ -101,6 +117,7 @@ class WebSpeech:
             raise SpeechError(503, "tts_off")
         lang = lang if lang and _LANG.match(lang) else "fr"
         spoken = self.text_for(reply, lang, scope)
+        self.check_class(thread_id, reply, spoken, fixed=fixed)
         if rate:
             self._rate(account)
         try:
@@ -112,11 +129,12 @@ class WebSpeech:
         return out
 
     def open(self, *, account: str, tenant: str, reply: str, lang: str | None,
-             scope: Any = None, voice: str | None = None) -> Iterator[bytes]:
+             scope: Any = None, voice: str | None = None, thread_id: str | None = None) -> Iterator[bytes]:
         """Vérifie, lance la synthèse et rend un itérateur dont le PREMIER morceau est déjà arrivé : toute erreur part en
         `SpeechError` avant le moindre octet envoyé au client."""
         lang = lang if lang and _LANG.match(lang) else "fr"
         spoken = self.text_for(reply, lang, scope)
+        self.check_class(thread_id, reply, spoken)
         self._rate(account)
         chunks = self.provider.stream(spoken, lang, output_format=self.output_format, **({"voice": voice} if voice else {}))
         try:
@@ -139,7 +157,7 @@ class WebSpeech:
 
 
 def from_config(raw: dict[str, Any] | None, scrub: Callable[[str], str], *, prepare: Callable[..., str] | None = None,
-                usage: Any = None) -> WebSpeech | None:
+                usage: Any = None, class_gate: Any = None) -> WebSpeech | None:
     """`tts:` de la config. Éteinte (défaut), sans fournisseur, ou fournisseur qui ne sait pas streamer : None (404)."""
     raw = raw or {}
     if not raw.get("enabled", False):
@@ -147,7 +165,7 @@ def from_config(raw: dict[str, Any] | None, scrub: Callable[[str], str], *, prep
     provider = provider_from_config(raw)
     if provider is None or not callable(getattr(provider, "stream", None)):
         return None
-    return WebSpeech(provider=provider, scrub=scrub, prepare=prepare, usage=usage,
+    return WebSpeech(provider=provider, scrub=scrub, prepare=prepare, usage=usage, class_gate=class_gate,
                      max_chars=int(raw.get("web_max_chars", WEB_MAX_CHARS)),
                      output_format=str(raw.get("web_output_format") or WEB_FORMAT))
 

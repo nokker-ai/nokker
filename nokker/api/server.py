@@ -59,10 +59,11 @@ from nokker.agents.types import (
     AgentConflict, AgentError, AgentMissing, AgentNotFound, agent_to_json, run_to_json,
 )
 from nokker.approvals import crypto as approvals_crypto
-from nokker.approvals.base import MIN_EXECUTING_STALE_S, BaseApprovals
+from nokker.approvals.base import MIN_EXECUTING_STALE_S, BaseApprovals, is_deciding_device
 from nokker.approvals.errors import (
     ApprovalError, ApprovalExpired, ApprovalNotFound, ApprovalNotPending, DeviceError, DeviceNotApproved, DeviceNotFound,
     ProofInvalid,
+    RecoveryRefused,
     StrongDeviceRequired,
 )
 from nokker.approvals.executor import ApprovalExecutor
@@ -86,12 +87,14 @@ from nokker.context.tools import RecallContextSource
 from nokker.context.types import ContextBudgets
 from nokker import bg_stop
 from nokker.core import history_import as _history_import
+from nokker.core import model_line as model_line_mod
 from nokker.core import self_context as self_context_mod
 from nokker.core import tool_loop_guard as _tool_loop_guard
 from nokker.core.controls import ANY_ACCOUNT, STEER_MAX_CHARS
 from nokker.core.loop import DIRECT_CHANNEL, Kernel
 from nokker.core.ports import Approval, Invariants, Proof
 from nokker.core.turn import RELAY_CHANNEL, Decision, Gate, Tier, Turn, TurnInput, Verdict
+from nokker.core.stops import StopBook
 from nokker.core.turn_lock import TurnLocks
 from nokker.ledger.costs import InMemoryLedger, LedgerBackend, PostgresLedger
 from nokker.ledger.metrics import render as render_metrics
@@ -108,7 +111,7 @@ from nokker.qa.escalate import EscalatorV0
 from nokker.qa.gates import GatesV0, GatesV1
 from nokker.qa.invariants import Allowlist, DeterministicInvariants, GoAuthorizedSenders
 from nokker.qa.judge import HedgedJudgeTransport, HttpJudgeTransport, OpenAICompatJudge
-from nokker.qa.provenance import build_provenance, settings_for
+from nokker.qa.provenance import build_provenance, settings_for, state_of
 from nokker.qa.review import CardAdvisor, DiffReviewer, parse_advice
 from nokker.qa.secrets import KnownSecrets
 from nokker.route.classify import ModelClassifier
@@ -124,8 +127,12 @@ from nokker.homewatch import http as home_watch_http
 from nokker import kiosk as kiosk_mod
 from nokker.plan import http as plan_http
 from nokker.house import http as house_http
+from nokker.presence import app as app_presence_mod
 from nokker.presence import http as presence_http
 from nokker import persona_http
+from nokker.api import kinds as bubble_kinds
+from nokker.files import http as files_http
+from nokker.first_steps import http as first_steps_http
 from nokker.guide import http as guide_http
 from nokker.household import http as household_http
 from nokker.ambient import http as ambient_http
@@ -164,7 +171,7 @@ from nokker.tenancy.store import MemoryTenancy, PgTenancy, Tenancy
 from nokker.threads import export as thread_export
 from nokker.threads.memory import InMemoryThreads
 from nokker.threads.shares import MemoryShares, ShareError, ShareNotFound, ThreadShares, share_to_json
-from nokker.threads.types import ThreadError, ThreadForbidden, ThreadNotFound
+from nokker.threads.types import ThreadError, ThreadForbidden, ThreadNotFound, ThreadPinned, TierUnavailable
 from nokker.tools.checkpoints import direct_result_body
 from nokker.tools.effects import EffectsTable, SecretScrubbingToolSource
 from nokker.tools.mcp import McpToolSource
@@ -173,9 +180,12 @@ from nokker.ledger.audit import AuditedTools
 from nokker.context import host_prompt as host_prompt_mod
 from nokker.local.api import LOCAL_OWNER, LocalApi
 from nokker.tools.web import WebToolSource
+from nokker.core.person_texts import pick as _pick_text
+from nokker.voice import class_gate as voice_class_gate_mod
 from nokker.voice import speak_lexicon as speak_lexicon_mod
 
 logger = logging.getLogger("nokker.api.server")
+_origin_warned: set[str] = set()  # causes déjà signalées par `_turn_origin` (un avertissement par cause et par processus)
 
 # Fichiers de la Mini App Telegram servis sous `/miniapp/<nom>` (branche `p1/miniapp`,
 # `nokker/api/miniapp/`) — ALLOWLIST STRICTE : jamais `package.json`, `*.test.mjs`,
@@ -196,6 +206,63 @@ _anon_enrolls: list[float] = []
 # `stream: true` : un commentaire SSE `: ping` part toutes les STREAM_PING_S tant que le tour ne produit rien
 # (Cloudflare coupe à 100 s sans octet — tour réel de ~2 min mesuré sur le canari le 19.10.2026).
 STREAM_PING_S = 10.0
+STREAM_REVALIDATE_S = 15.0  # un flux `/v1/events` ouvert par un jeton de session est revérifié à cette période (révocation)
+
+
+class _SessionWatch:
+    """Veille de révocation des flux ouverts par un jeton de SESSION : UN fil, UNE requête groupée par période pour TOUS les flux (50 flux ne
+    font pas 50 requêtes, ni 50 prises du verrou de la base). Règle : un flux légitime n'est JAMAIS fermé pour une base lente ou en panne ;
+    seule une réponse CERTAINE (« session absente, ou appareil absent ou révoqué ») le ferme. Sur erreur : le flux reste, UN avertissement par
+    cause, nouvel essai à la période suivante. Les flux ne lisent qu'un ensemble en mémoire (aucun accès base dans leur boucle)."""
+
+    def __init__(self, approvals: Any) -> None:
+        self.approvals = approvals
+        self._lock = threading.Lock()
+        self._tokens: dict[str, int] = {}
+        self._revoked: set[str] = set()
+        self._warned: set[str] = set()
+        self._thread: threading.Thread | None = None
+
+    def add(self, token: str) -> None:
+        with self._lock:
+            self._tokens[token] = self._tokens.get(token, 0) + 1
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True, name="nokker-session-watch")
+                self._thread.start()
+
+    def remove(self, token: str) -> None:
+        with self._lock:
+            n = self._tokens.get(token, 0) - 1
+            if n > 0:
+                self._tokens[token] = n
+            else:
+                self._tokens.pop(token, None)
+                self._revoked.discard(token)
+
+    def revoked(self, token: str) -> bool:
+        with self._lock:
+            return token in self._revoked
+
+    def _run(self) -> None:
+        while True:
+            time.sleep(STREAM_REVALIDATE_S)
+            with self._lock:
+                tokens = list(self._tokens)
+                if not tokens:
+                    self._thread = None  # plus aucun flux surveillé : le fil s'arrête, le prochain `add` le relance
+                    return
+            try:
+                gone = self.approvals.revoked_among(tokens)
+            except Exception as e:  # noqa: BLE001 — base lente ou en panne : on GARDE les flux, on réessaie à la période suivante
+                cause = type(e).__name__
+                if cause not in self._warned:
+                    self._warned.add(cause)
+                    logger.warning("veille des flux : vérification impossible (%s), flux gardés, nouvel essai à la période suivante", cause)
+                continue
+            self._warned.clear()  # la base répond de nouveau : une prochaine panne sera dite
+            if gone:
+                with self._lock:
+                    self._revoked |= {t for t in gone if t in self._tokens}
 _anon_lock = threading.Lock()
 
 
@@ -213,6 +280,7 @@ _RE_APPROVAL_ONE = re.compile(r"^/v1/approvals/([^/]+)$")
 _RE_APPROVAL_CHALLENGE = re.compile(r"^/v1/approvals/([^/]+)/challenge$")
 _RE_APPROVAL_KNOCK_ARM = re.compile(r"^/v1/approvals/([^/]+)/knock-arm$")  # heurtoir (docs/KNOCK.md §5.3)
 _RE_APPROVAL_DECISION = re.compile(r"^/v1/approvals/([^/]+)/decision$")
+_RE_APPROVAL_DISMISS = re.compile(r"^/v1/approvals/([^/]+)/dismiss$")
 _RE_APPROVAL_AUTO_REVOKE = re.compile(r"^/v1/approvals/([^/]+)/auto-review/revoke$")
 # Restauration explicite du point de retour d'une écriture approuvée automatiquement puis révoquée (§8).
 _RE_APPROVAL_AUTO_ROLLBACK = re.compile(r"^/v1/approvals/([^/]+)/auto-review/rollback$")
@@ -221,6 +289,11 @@ _RE_APPROVAL_AUTO_ROLLBACK = re.compile(r"^/v1/approvals/([^/]+)/auto-review/rol
 DECISION_WAIT_S = 45.0
 _RE_DEVICE_ONE = re.compile(r"^/v1/devices/([^/]+)$")
 _RE_DEVICE_CONFIRM = re.compile(r"^/v1/devices/([^/]+)/confirm$")
+# Appareil fort ajouté après l'invitation (docs/APPROVALS.md §3.1ter) : co-signature (A), récupération différée (B).
+_RE_DEVICE_COSIGN_CHALLENGE = re.compile(r"^/v1/devices/([^/]+)/cosign/challenge$")
+_RE_DEVICE_COSIGN = re.compile(r"^/v1/devices/([^/]+)/cosign$")
+_RE_DEVICE_RECOVERY = re.compile(r"^/v1/devices/([^/]+)/recovery$")
+_RE_RECOVERY_CANCEL = re.compile(r"^/v1/devices/recoveries/([^/]+)/cancel$")
 _RE_DEVICE_SESSION_CHALLENGE = re.compile(r"^/v1/devices/([^/]+)/session-challenge$")
 _RE_MINIAPP = re.compile(r"^/miniapp/([^/]+)$")
 _RE_LOG_SECRET = re.compile(r"([?&](?:t|token|code|init_data|key)=)[^&\s\"]+")
@@ -237,8 +310,12 @@ def _log_ip(ip: Any) -> str:
 _RE_LOG_DEVICE_TOKEN = re.compile(r"\b(nk[dg]_)[A-Za-z0-9_-]+")  # jetons d'appareil (e-ink dans l'URL, glance)
 _RE_THREAD_ONE = re.compile(r"^/v1/threads/([^/]+)$")
 # Un fil de sous-agent `<parent>/sa-<id>` s'annule aussi (le « / » en clair ou encodé %2F, §7.22).
+_RE_THREAD_TIER = re.compile(r"^/v1/threads/([^/]+)/tier$")  # palier choisi pour le fil (docs/THREAD-TIER.md)
+_RE_THREAD_GUIDE = re.compile(r"^/v1/threads/([^/]+)/guide$")
 _RE_THREAD_CANCEL = re.compile(r"^/v1/threads/([^/]+(?:/sa-[A-Za-z0-9_-]+)?)/cancel$")
 # Pause, reprise et steer d'un fil (docs/CLIENT-API.md §Pause et steer) ; `/v1/pause` et `/v1/resume` : tout le compte.
+_RE_THREAD_SSH_SESSION_CLOSE = re.compile(r"^/v1/threads/([^/]+)/ssh-session/close$")  # bouton « Fermer » (docs/SSH-SESSION-CARD.md)
+_RE_THREAD_SSH_SESSION = re.compile(r"^/v1/threads/([^/]+)/ssh-session$")  # état courant de la fenêtre (relecture après rechargement)
 _RE_THREAD_CONTROL = re.compile(r"^/v1/threads/([^/]+(?:/sa-[A-Za-z0-9_-]+)?)/(pause|resume|steer)$")
 _RE_PHONE_FETCH = re.compile(r"^/v1/threads/([^/]+)/phone-fetch$")
 _RE_PAGE = re.compile(r"^/v1/pages/(pg_[0-9a-f]{16})(/link|/publish|/unpublish|/locality)?$")  # BUBBLES §10, §7.26
@@ -266,7 +343,7 @@ def _persona_owner(sender: Any, lokkal: bool) -> bool:
 
 # Narration d'une désignation du navigateur (docs/BROWSER-LIVE.md) : parole horodatée mise en cache en mémoire.
 NARRATION_CACHE_MAX = 64
-_NARRATION_CACHE: "OrderedDict[tuple[str, str, int, str, str, str], dict[str, Any]]" = OrderedDict()
+_NARRATION_CACHE: "OrderedDict[tuple[str, str, int, str, str, str, str], dict[str, Any]]" = OrderedDict()
 _NARRATION_LOCK = threading.Lock()
 _RE_THREAD_SPEECH_TIMED = re.compile(r"^/v1/threads/([^/]+)/messages/(\d{1,9})/speech/timed$")  # avatar parlant (V6)
 
@@ -356,6 +433,9 @@ def build_approvals(config: NokkerConfig, on_event: Any | None = None) -> BaseAp
     raw_stale = (config.approvals or {}).get("executing_stale_s")
     if raw_stale is not None:
         kwargs["executing_stale_s"] = max(MIN_EXECUTING_STALE_S, float(raw_stale))
+    from nokker.approvals.target import register_known
+
+    register_known(kwargs["known"])  # la lecture d'une carte (`full_text`) caviarde avec le même coffre que sa création
     dsn = config.approvals_dsn()
     if dsn:
         return PgApprovals(dsn=dsn, **kwargs)
@@ -382,13 +462,28 @@ def mode_note_hook(perms: Any) -> Callable[[str], str]:
     return note
 
 
-def self_context_hook(*, local_api: Any = None, cloud: Any = None) -> Callable[[Turn], str]:
+def self_context_hook(*, local_api: Any = None, cloud: Any = None,
+                      code_session: Callable[[str], dict[str, Any] | None] | None = None,
+                      models: Callable[[], tuple[str | None, str | None]] | None = None) -> Callable[[Turn], str]:
     """Crochet `ContextEngineV0.self_context` : bloc `[Environnement]` du tour (`nokker/core/self_context.py`). Lokkal
     (`local_api`) : cette machine, ou « lié depuis le cloud » quand le tour arrive par le relais ; cloud (`cloud`, le
     service nokker.ai) : les machines liées du compte de l'expéditeur ; ni l'un ni l'autre : le canal seulement. Une
-    lecture qui échoue omet sa ligne (jamais une valeur devinée)."""
+    lecture qui échoue omet sa ligne (jamais une valeur devinée). `models` : (nom du ship, nom du deep) de la ligne « modèle »
+    (`core/model_line.py::model_names_for`), le dernier modèle servi CONNU puisque le bloc est rendu avant l'appel ; None : pas de ligne."""
 
     def block(turn: Turn) -> str:
+        return _block(turn, _models())
+
+    def _models() -> tuple[str | None, str | None] | None:
+        if models is None:
+            return None
+        try:
+            return models()
+        except Exception:  # noqa: BLE001 — lecture illisible : pas de ligne « modèle », jamais une valeur devinée
+            logger.warning("modèle illisible pour le bloc d'environnement", exc_info=True)
+            return None
+
+    def _block(turn: Turn, model_pair: tuple[str | None, str | None] | None) -> str:
         lang = rule_labels_mod.norm_lang(turn.lang) or rule_labels_mod.current_lang()
         # Canal « api » : ni l'application, ni le terminal, ni une requête directe ne s'y distinguent ; la surface déclarée
         # par le client (liste fermée) remplit la ligne. Les autres canaux se connaissent déjà.
@@ -402,17 +497,33 @@ def self_context_hook(*, local_api: Any = None, cloud: Any = None) -> Callable[[
             except OSError:
                 name = None
             return self_context_mod.render(channel=channel, place="linked" if turn.channel == RELAY_CHANNEL else "local",
-                                           local_name=name, lang=lang)
+                                           local_name=name, lang=lang, models=model_pair)
+        if code_session is not None and getattr(turn, "thread_id", None):
+            try:  # fil d'une session de code du cloud : le bac à sable, pas « cloud, aucune machine liée » (prod 06.12)
+                info = code_session(turn.thread_id)
+            except Exception:  # noqa: BLE001 — lecture illisible : la situation « cloud » d'avant, jamais une valeur devinée
+                logger.warning("session de code illisible pour le bloc d'environnement", exc_info=True)
+                info = None
+            if info:
+                return self_context_mod.render(channel=channel, place="code", code_dir=str(info.get("dir") or ""),
+                                               code_mode=str(info.get("mode") or ""), lang=lang, models=model_pair)
         if cloud is None:
-            return self_context_mod.render(channel=channel, lang=lang)
-        machines: list[str] = []
+            return self_context_mod.render(channel=channel, lang=lang, models=model_pair)
+        machines: list[str] | None = None  # None = non lu : aucune ligne (jamais « aucune machine » deviné)
         account = turn.sender or ""
         if account.startswith("us_"):
             try:
                 machines = [m.name for m in cloud.links.machines_of(account)]
             except Exception:  # liste illisible : la ligne des machines est omise
                 logger.warning("machines liées illisibles pour le bloc d'environnement", exc_info=True)
-        return self_context_mod.render(channel=channel, place="cloud", machines=machines, lang=lang)
+        fs_svc = first_steps_http.service()  # fil « Premiers pas » : mail et agenda se relient d'abord par les boutons du panneau
+        in_first_steps = False
+        if fs_svc is not None and getattr(turn, "thread_id", None):
+            try:
+                in_first_steps = bool(fs_svc.is_first_steps_thread(turn.thread_id))
+            except Exception:  # noqa: BLE001 — lecture illisible : le bloc des autres fils
+                in_first_steps = False
+        return self_context_mod.render(channel=channel, place="cloud", machines=machines, lang=lang, first_steps=in_first_steps, models=model_pair)
 
     return block
 
@@ -453,6 +564,46 @@ def build_agents(config: NokkerConfig, events: EventBus | None = None) -> Agents
     return AgentsHub(store=store, publish=events.publish if events is not None else None)
 
 
+def lokkal_web_read() -> bool:
+    """Lokkal : faux quand NOKKER_WEB_READ=0 (.env, posé par l'installeur ou la personne) : AUCUNE lecture web (direct, pièces jointes, recherche, repli)."""
+    return os.environ.get("NOKKER_WEB_READ") != "0"
+
+
+def _web_sources_for(config: NokkerConfig) -> list[Any]:
+    """Sources de recherche web du noyau.
+    LOKKAL (bloc `local`) : la LECTURE DIRECTE de `web_fetch` (GET gardé) est toujours offerte ; `web_search` et le repli vers Exa, Parallel,
+    Firecrawl, Keenable ne le sont PAS en 9.48.2 : `NokkerConfig` force `web_external_engines` à faux sur Lokkal (mode « oui » : 9.48.3), quoi que
+    disent config.yaml ou l'environnement. `web_search_enabled` faux (que l'installeur écrit pour qu'une version PRÉCÉDENTE démarre fermée après
+    un retour) ne coupe pas la lecture directe ici. Les noms de moteurs inconnus restent une erreur ; une liste vide = aucun service externe.
+    Hors Lokkal (bêta, noyau) : aucune source si `web_search_enabled` est faux OU si `web_search_engines` est VIDE (avertissement au démarrage,
+    jamais les quatre par défaut) ; services externes éteints par `web_external_engines: false` (lecture directe seulement) ; nom inconnu : `ValueError`."""
+    from nokker.tools.web import check_engines
+
+    engines = check_engines(config.web_search_engines)
+    lokkal = config.local is not None
+    if lokkal and not lokkal_web_read():  # la personne a fermé TOUTE lecture web (NOKKER_WEB_READ=0)
+        return []
+    if not lokkal and not config.web_search_enabled:
+        return []
+    if not config.web_external_engines or (lokkal and not engines):  # lecture directe seulement : ni recherche, ni repli chez un tiers
+        return [WebToolSource(engines=[], external=False, budget_s=config.web_search_budget_s,
+                              blocked_terms=list(config.web_search_blocked_terms))]
+    if not engines:
+        logger.warning("recherche web DÉSACTIVÉE : web_search_engines est vide (liste vide = aucun moteur, jamais les quatre)")
+        return []
+    return [WebToolSource(engines=engines, budget_s=config.web_search_budget_s,
+                          blocked_terms=list(config.web_search_blocked_terms))]
+
+
+def judge_class_gate(config: NokkerConfig) -> Any:
+    """Garde de classe d'un transport de juge (core/judge_class.py) : politique armée = aucun appel pour une charge utile
+    confidentielle ou incalculable, et `X-Gate-Class: standard` envoyé ; None (inerte) sans politique : comportement d'avant."""
+    from nokker.core.data_class import DataClassPolicy
+    from nokker.core.judge_class import transport_gate
+
+    return transport_gate(DataClassPolicy.from_config(getattr(config, "data_class", None), getattr(config, "tiers", None)))
+
+
 def judge_transport(config: NokkerConfig, timeout_s: float = 30.0, known: Any = None) -> Any:
     """Transport du juge (`config.judge_config()` : `judge:` du YAML, sinon le palier Ship). Raisonnement coupé par
     `reasoning_off_body` du juge s'il est posé, sinon `reasoning_effort: "none"` (SEULE variante qui coupe vraiment le
@@ -463,12 +614,13 @@ def judge_transport(config: NokkerConfig, timeout_s: float = 30.0, known: Any = 
     `hedge_after_s` ou en cas d'échec ; `data["model"]` y dit le modèle qui a réellement répondu."""
     j = config.judge_config()
     extra = j.reasoning_off_body if j.reasoning_off_body is not None else {"reasoning_effort": "none"}
+    gate = judge_class_gate(config)
     primary = HttpJudgeTransport(base_url=j.base_url, model=j.model, api_key=j.api_key(), extra_body=dict(extra),
-                                 top_logprobs=1, timeout_s=timeout_s, known=known)
+                                 top_logprobs=1, timeout_s=timeout_s, known=known, class_gate=gate)
     if not j.fallback_model or j.fallback_model == j.model:
         return primary
     fallback = HttpJudgeTransport(base_url=j.base_url, model=j.fallback_model, api_key=j.api_key(),
-                                  extra_body=dict(extra), top_logprobs=1, timeout_s=timeout_s, known=known)
+                                  extra_body=dict(extra), top_logprobs=1, timeout_s=timeout_s, known=known, class_gate=gate)
     return HedgedJudgeTransport(primary, fallback, hedge_after_s=j.hedge_after_s)
 
 
@@ -537,7 +689,8 @@ def build_grader(config: NokkerConfig, known: Any = None) -> Any:
             raise ValueError(f"outcomes_grader : palier inconnu « {name} » (judge ou un palier de tiers)")
         extra = t.reasoning_off_body if t.reasoning_off_body is not None else {"reasoning_effort": "none"}
         transport = HttpJudgeTransport(base_url=t.base_url, model=t.model, api_key=t.api_key(),
-                                       extra_body=dict(extra), top_logprobs=1, timeout_s=60.0, known=known)
+                                       extra_body=dict(extra), top_logprobs=1, timeout_s=60.0, known=known,
+                                       class_gate=judge_class_gate(config))
         model = t.model
         try:
             tier = Tier(name)
@@ -586,7 +739,7 @@ def build_auto_reviewer(config: NokkerConfig, known: Any = None) -> Any:
             raise ValueError(f"auto_review.tier : palier inconnu {st.tier!r} (judge ou un palier de tiers)")
         extra = t.reasoning_off_body if t.reasoning_off_body is not None else {"reasoning_effort": "none"}
         transport = HttpJudgeTransport(base_url=t.base_url, model=t.model, api_key=t.api_key(), extra_body=dict(extra),
-                                       top_logprobs=0, timeout_s=20.0, known=known)
+                                       top_logprobs=0, timeout_s=20.0, known=known, class_gate=judge_class_gate(config))
         model = t.model
         try:
             tier = Tier(st.tier)
@@ -612,7 +765,8 @@ def build_policy(config: NokkerConfig, providers: dict) -> PolicyV0:
         extra = small.reasoning_off_body if small.reasoning_off_body is not None else {"reasoning_effort": "none"}
         classifier = ModelClassifier(
             transport=HttpJudgeTransport(base_url=small.base_url, model=small.model, api_key=small.api_key(),
-                                         extra_body=dict(extra), top_logprobs=0, timeout_s=5.0),
+                                         extra_body=dict(extra), top_logprobs=0, timeout_s=5.0,
+                                         class_gate=judge_class_gate(config)),
             max_tokens=int(route.get("classifier_max_tokens", 1)), model_name=small.model)
     nina = route.get("nina") or {}
     nina_kinds = frozenset()
@@ -975,6 +1129,7 @@ def configure_cloud_link(config: NokkerConfig, tenancy: Tenancy, approvals: Any,
         public_pages=public_pages,  # modération des pages publiques (§7.26 point 6) : demandé par le relais
         relay_key=relay_key,
         links=links, signer=signer, identity=identity, tenant_of=tenant_of,
+        first_name_of=lambda account: getattr(tenancy.account(account), "first_name", "") if tenancy is not None else "",
         gateway_auth=GatewayAuth(links=links, signer=signer, store=auth_store),
         # Approbations fortes par la passerelle (lot X10) : boîte aux lettres ; appareils du compte = ceux du backend
         # d'approbations (mêmes enrôlements que le web), dont la machine vérifie elle-même les preuves.
@@ -1087,6 +1242,21 @@ def configure_household(config: NokkerConfig, kernel: Kernel, tenancy: Tenancy, 
                                     minors_mode=config.household_minors_mode)
     ob = onboarding_http._onboarding
     house = Household(team=team, settings=settings, consents=getattr(ob, "consents", None) if ob else None)
+    front = getattr(ob, "front", None) if ob else None
+    if ob is not None and hasattr(ob, "household"):
+        ob.household = household_http.service  # l'invité sans compte entre au foyer dès son inscription (front1 : household_invite_id)
+    if front is not None and hasattr(front, "household_invite"):
+        # Mail d'invitation au foyer (QA 06.12) : demandé à front1 après l'invitation, hors de la requête ; l'échec ne
+        # l'annule pas et reste visible du payeur (`mail.state`), renvoi par POST /v1/household/invitations/{id}/resend.
+        house.invite_mailer = lambda m: front.household_invite(m.email, m.lang, m.inviter_first_name, m.household_name,
+                                                               m.invite_id, m.invitee_account)
+        def _dispatch_mail(fn: Callable[[], None]) -> None:  # le locataire du tour suit l'envoi (RLS)
+            threading.Thread(target=contextvars.copy_context().run, args=(fn,), name="household-invite-mail",
+                             daemon=True).start()
+
+        house.mail_dispatch = _dispatch_mail
+    else:
+        logger.info("foyer : sans front1, les invitations ne partent par aucun mail")
     billing = billing_http.service()
     if billing is not None:  # quota et sièges du palier ACTIF du payeur ; hors palier de foyer : foyer suspendu
         house.attach_billing(billing)
@@ -1134,6 +1304,11 @@ def configure_household(config: NokkerConfig, kernel: Kernel, tenancy: Tenancy, 
     if cloud is not None and getattr(cloud, "pages_public_allowed", None) is not None:  # §7.26 : pas de page publique
         cloud.pages_public_allowed = no_minor_public_pages(cloud.pages_public_allowed, house.is_minor)
     household_http.configure(house)
+    if hasattr(kernel.tools, "tester_sources"):  # outils household_create / household_invite (docs/GUIDE.md §10, lot 1b) : comptes us_…
+        from nokker.household.tools import HouseholdTools
+
+        kernel.tools.tester_sources[:] = [x for x in kernel.tools.tester_sources if not isinstance(x, HouseholdTools)]
+        kernel.tools.tester_sources.append(HouseholdTools(service=household_http.service, account_of=tenancy.account))
 
 
 def configure_zones(config: NokkerConfig, *, home: Any, approvals: Any, events: Any, local: bool) -> Any:
@@ -1166,6 +1341,17 @@ def account_lang_of(tenancy: Tenancy | None) -> Any:
         acc = tenancy.account(sender)
         code = getattr(acc, "lang", None)
         return code if code in ("fr", "en", "de", "it") else None
+
+    return lang
+
+
+def ui_lang_of(tenancy: Tenancy | None) -> Any:
+    """Langue des libellés d'écran que Nina cite (Premiers pas) : celle du compte quand elle y est posée, sinon l'en-tête
+    `X-Nokker-Lang` (fr|en) de la requête ou du tour web en cours, sinon None (= fr chez l'appelant). N'écrit jamais."""
+    account = account_lang_of(tenancy)
+
+    def lang(sender: str) -> str | None:
+        return account(sender) or rule_labels_mod.ui_lang()
 
     return lang
 
@@ -1293,9 +1479,12 @@ def configure_ambient(config: NokkerConfig, kernel: Any) -> None:
     def household_name(tenant_id: str, household_id: str) -> str:
         return ""  # le nom du foyer n'est pas affiché (il peut porter un nom de famille)
 
-    ambient_http.configure(build(raw, scrub=kernel.invariants.scrub_output, tts_raw=config.tts,
-                                 dsn=config.pg_dsn() or None, bridge=zones_presence.wrap(HomeBridge.from_env()),
-                                 household_name=household_name))
+    amb = build(raw, scrub=kernel.invariants.scrub_output, tts_raw=config.tts,
+                dsn=config.pg_dsn() or None, bridge=zones_presence.wrap(HomeBridge.from_env()),
+                household_name=household_name)
+    if amb is not None and getattr(amb, "room_audio", None) is not None:
+        amb.room_audio.class_gate = voice_class_gate_mod.for_kernel(kernel)  # inerte tant que `kernel.data_class` est None
+    ambient_http.configure(amb)
 
 
 def _relay_grouped(connector_store: Any) -> Any:
@@ -1429,13 +1618,203 @@ def configure_household_paper(config: NokkerConfig, kernel: Kernel, tenancy: Ten
         return None
 
     dsn = config.pg_dsn()
+    def household_of(account_id: str) -> str | None:
+        found = house.membership(account_id) if house is not None else None
+        return found[1].id if found is not None else None
+
     svc = Paper(store=PgPaperStore(dsn) if dsn else MemoryPaperStore(), account_of=account_of,
-                household_members=members, calendar_for=calendar_for)
+                household_members=members, household_of=household_of, calendar_for=calendar_for)
     kernel.tools.tester_sources.append(PaperTools(service=svc, allowed=tenant_ok(
         tenancy.account_for_tenant, house.is_minor if house is not None else None)))
     kernel.tools.refresh()
     kernel.gates = PaperGates(inner=kernel.gates, service=svc)
     paper_http.configure(svc)
+
+
+def configure_browser_control(config: NokkerConfig, hub: Any, tenancy: Any) -> Any:
+    """« Prendre la main » (docs/BROWSER-POOL.md, nokker/browserlive/control.py) : drapeau `browser_control` (éteint par défaut), pool de
+    la bêta seulement (comptes `us_…`, un Chrome par locataire). Éteint : aucune demande d'écran, aucune attente, aucune bulle."""
+    from nokker.browserlive import control_state
+
+    if not config.browser_control or tenancy is None:
+        control_state.configure(None)
+        return None
+    from nokker.browserlive.control import TakeControl
+    from nokker.telegram.notify import BrowserControlNotifier
+
+    def owner_ok(tenant: str, sender: str | None) -> bool:
+        acc = tenancy.account_for_tenant(tenant)
+        return bool(acc is not None and sender and sender == acc.account_id)  # jamais une passation vers un autre compte
+
+    def notify(tenant: str, host: str, url: str) -> None:
+        bot = getattr(telegram_http._cfg.get("adapter"), "bot", None)  # le bot est posé par configure_telegram (ordre indifférent)
+        if bot is not None:
+            BrowserControlNotifier(tenancy=tenancy, bot=bot)(tenant, host, url)
+
+    def lang_of(tenant: str) -> str | None:
+        acc = tenancy.account_for_tenant(tenant)
+        return getattr(acc, "lang", None) if acc is not None else None
+
+    ctl = TakeControl(hub=hub, owner_ok=owner_ok, notify=notify, lang_of=lang_of)
+    control_state.configure(ctl)
+    return ctl
+
+
+def configure_first_steps(config: NokkerConfig, kernel: Kernel, tenancy: Tenancy, hub: Any = None, approvals: Any = None) -> Any:
+    """Premiers pas (docs/GUIDE.md §10) : drapeau `first_steps` (propre, indépendant de `guide`), nokker.ai seulement (comptes `us_…`).
+    Éteint : aucune route /v1/first-steps*, aucun fil créé, aucun outil, aucune consigne. Allumé : étapes calculées sur l'état réel du
+    compte, fil épinglé par compte (créé au premier appel), outils et consigne dans CE fil seulement."""
+    from nokker.first_steps import http as fs_http
+
+    if not config.first_steps or hub is None or not hasattr(kernel.tools, "tester_sources"):
+        fs_http.configure(None)
+        if hasattr(kernel.context, "first_steps_system"):
+            kernel.context.first_steps_system = None
+        reg = tenant_registry_of(kernel.tools)
+        if reg is not None:
+            reg.first_steps_thread = None
+        return None
+    from nokker.first_steps.service import Facts, FirstStepsService
+    from nokker.first_steps.tools import FirstStepsTools
+    from nokker.guide.store import MemoryUsage, PgUsage
+    from nokker.threads.types import FIRST_STEPS_KIND
+
+    dsn = config.pg_dsn()
+
+    def facts_of(sender: str) -> Facts:
+        f = Facts()
+        if not is_account(sender):
+            return f
+        try:
+            f.telegram = bool(tenancy.identities_of(sender, "telegram"))
+        except Exception:  # noqa: BLE001 — une lecture en panne : l'étape reste à faire
+            logger.warning("premiers pas : identités illisibles", exc_info=True)
+        appr = approvals
+        try:
+            f.strong_device = bool(appr is not None and appr.has_biometric_device(sender))
+        except Exception:  # noqa: BLE001
+            logger.warning("premiers pas : appareils illisibles", exc_info=True)
+        conn = connectors_http.service()
+        if conn is not None:
+            try:
+                kinds = {s.kind for s in conn.store.statuses(sender) if s.last_ok_at}
+                f.mail_ok, f.calendar_ok = "mail" in kinds, "calendar" in kinds
+            except Exception:  # noqa: BLE001
+                logger.warning("premiers pas : connecteurs illisibles", exc_info=True)
+        house = household_http.service()
+        if house is not None:
+            try:
+                f.minor = house.minor_state(sender) is not None
+                found = house.membership(sender)
+                if found is not None:
+                    acc, project, row = found
+                    f.household_member = not row.payer
+                    f.household_done = (not row.payer) or bool(house.store.invites_of(acc, project.id))
+            except Exception:  # noqa: BLE001
+                logger.warning("premiers pas : foyer illisible", exc_info=True)
+        billing = billing_http.service()
+        if billing is not None:
+            try:
+                f.plan = billing.active_plan(current_tenant())
+            except Exception:  # noqa: BLE001
+                f.plan = None
+        try:
+            f.asked = any((t.origin or {}).get("kind") != FIRST_STEPS_KIND and "/sa-" not in t.id and bool(t.last_snippet)
+                          for t in hub.list_threads(sender))
+        except Exception:  # noqa: BLE001
+            logger.warning("premiers pas : fils illisibles", exc_info=True)
+        return f
+
+    lang_of = ui_lang_of(tenancy)
+
+    def providers() -> list[str]:
+        conn = connectors_http.service()
+        oauth = getattr(conn, "oauth", None) if conn is not None else None
+        try:
+            return [p["provider"] for p in oauth.presets() if p.get("enabled")] if oauth is not None else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    svc = FirstStepsService(usage=PgUsage(dsn) if dsn else MemoryUsage(), facts_of=facts_of, hub=hub, lang_of=lang_of,
+                            providers=providers)
+    tg = telegram_http._cfg
+    tools = FirstStepsTools(service=svc, pairing=tg.get("pairing"), bot_username=str(tg.get("bot_username") or ""),
+                            connectors=connectors_http.service, account_of=lambda sender: tenancy.account(sender))
+    kernel.tools.tester_sources[:] = [x for x in kernel.tools.tester_sources if not isinstance(x, FirstStepsTools)]
+    kernel.tools.tester_sources.append(tools)
+    reg = tenant_registry_of(kernel.tools)
+    if reg is not None:
+        reg.first_steps_thread = svc.is_first_steps_thread
+    if hasattr(kernel.context, "first_steps_system"):
+        kernel.context.first_steps_system = lambda turn: svc.system_text(
+            turn.thread_id, (svc.lang_of(getattr(turn, "sender", "") or "") if getattr(turn, "sender", "") else None)
+            or getattr(turn, "lang", None))
+    fs_http.configure(svc)
+    return svc
+
+
+def configure_files(config: NokkerConfig, kernel: Kernel, tenancy: Tenancy, hub: Any = None) -> None:
+    """Fichiers à télécharger (docs/FILE-OFFER.md) : drapeau `files.enabled` (éteint par défaut), nokker.ai seulement (comptes `us_…`). Éteint :
+    aucune route /v1/files*, aucun outil `file_offer`. Allumé : outil (effet READ, sans carte), routes du compte, lien signé si NOKKER_FILE_LINK_KEY
+    est posée (sinon /link répond 503), balayeur des fichiers échus, bulle `file` seulement si `files.bubbles` (front prêt)."""
+    from nokker import files as files_mod
+
+    cfg = config.files or {}
+    if not cfg.get("enabled") or not hasattr(kernel.tools, "tester_sources"):
+        files_mod.configure(None)
+        return
+    from nokker.files.tool import FileOfferTool
+    from nokker.household.paper.tools import tenant_ok
+
+    dsn = config.pg_dsn()
+    key = os.environ.get("NOKKER_FILE_LINK_KEY", "").encode() or None
+    if key is not None and len(key) < 16:
+        logger.warning("NOKKER_FILE_LINK_KEY trop courte (16 octets au moins) : liens de téléchargement désactivés")
+        key = None
+    if key is None:
+        logger.info("fichiers : pas de clé de lien (NOKKER_FILE_LINK_KEY) : POST /v1/files/{id}/link répond 503")
+    svc = files_mod.from_config(cfg, dsn or None, scrub=kernel.invariants.scrub_output, link_key=key)
+    if svc is None:
+        files_mod.configure(None)
+        return
+    svc.bubbles = bool(cfg.get("bubbles"))
+    files_mod.configure(svc)
+
+    def root_of(thread_id: str) -> Any:
+        code_svc = code_http.service()
+        return code_svc.root_of(thread_id) if code_svc is not None else None
+
+    kernel.tools.tester_sources.append(FileOfferTool(svc, allowed=tenant_ok(tenancy.account_for_tenant, None), root_of=root_of))
+    kernel.tools.refresh()
+    if hub is not None and getattr(hub, "producers", None) is not None:
+        hub.producers.file_bubbles = svc.bubbles
+    start_files_sweeper(svc, dsn)
+
+
+def start_files_sweeper(svc: Any, dsn: str | None, interval_s: float = 600.0) -> threading.Thread:
+    """Supprime les fichiers échus (30 jours), locataire par locataire sous leur RLS ; une ligne INFO quand quelque chose part."""
+
+    def loop() -> None:
+        while True:
+            time.sleep(interval_s)
+            try:
+                if dsn:
+                    from nokker.store.conn import known_tenants
+
+                    gone = 0
+                    for tid in known_tenants(dsn):
+                        with tenant_scope(tid):
+                            gone += svc.sweep()
+                else:
+                    gone = svc.sweep()
+                if gone:
+                    logger.info("fichiers échus supprimés : %d", gone)
+            except Exception:  # noqa: BLE001 — le ménage ne casse jamais le noyau
+                logger.warning("balayage des fichiers échus en échec", exc_info=True)
+
+    t = threading.Thread(target=loop, name="files-sweeper", daemon=True)
+    t.start()
+    return t
 
 
 def configure_family_calendar(config: NokkerConfig, kernel: Kernel, tenancy: Tenancy) -> None:
@@ -1715,7 +2094,8 @@ def configure_speech(config: NokkerConfig, kernel: Kernel) -> None:
     sl = speak_lexicon_mod.service()  # None (drapeau éteint) : texte sans lexique
     voice_web.configure(voice_web.from_config(config.tts, kernel.invariants.scrub_output,
                                               prepare=sl.prepare if sl is not None else None,
-                                              usage=PgUsage(dsn) if dsn else MemoryUsage()))
+                                              usage=PgUsage(dsn) if dsn else MemoryUsage(),
+                                              class_gate=voice_class_gate_mod.for_kernel(kernel)))
     from nokker import persona as persona_mod  # « Ton Nokker » (V6) : drapeau `persona.enabled`, éteint par défaut
 
     persona_mod.configure(persona_mod.from_config(getattr(config, "persona", None), config.tts, dsn or None))
@@ -1794,19 +2174,24 @@ def house_room_on(config: NokkerConfig) -> bool:
     return bool(getattr(config, "house_room", False) and getattr(config, "household", False))
 
 
-def register_house_providers(*, home: Any = None, home_watch: Any = None) -> None:
+def register_house_providers(*, home: Any = None, home_watch: Any = None, family_calendar: Any = None,
+                             paper_room: Any = None) -> None:
     """Fournisseurs d'outils des agents de la salle Maison (nokker/house/providers.py, docs/HOUSE-ROOM.md §2.2) : une
     ligne par chantier de la maison fusionné. Rien n'est lu tant que `house_room` est éteint (`providers_for` n'est
     appelé que par `configure_house_room`). Repart de zéro à chaque démarrage (aucun fournisseur d'une instance
-    précédente). Non branchés au train 0311 : `courrier` (les outils `paper_*` servent les papiers PERSONNELS d'un
-    compte, la salle n'admet que du contenu commun au foyer : il faut une vue « papiers partagés au foyer ») ;
-    `memoire` (la consolidation n'a pas d'outil : la salle sert déjà `memoire_foyer` et reçoit `memory.report`) ;
-    `agenda` (aucun fournisseur)."""
+    précédente). `courrier` (06.12) : les papiers PARTAGÉS AU FOYER par leurs auteurs, en lecture seule
+    (docs/HOUSEHOLD-PAPER.md §10). Non branché : `memoire` (la consolidation n'a pas d'outil : la salle sert déjà `memoire_foyer` et reçoit `memory.report`). `agenda` :
+    le calendrier familial (06.12), seulement quand `family_calendar` est allumé."""
     from nokker.house import providers
 
     providers.clear()
     providers.register("maison", lambda _config, _kernel: home)  # p2/home-assistant (Lokkal : passerelle home-bridge)
     providers.register("veille", lambda _config, _kernel: home_watch)  # p2/home-watch (Lokkal : passerelle home-bridge)
+    # Agenda = le calendrier familial (`family_calendar`, outils `family_calendar_*`) : branché dès que sa source existe.
+    providers.register("agenda", lambda _config, _kernel: family_calendar() if callable(family_calendar) else family_calendar)
+    # Courrier = les papiers PARTAGÉS AU FOYER par leurs auteurs (docs/HOUSEHOLD-PAPER.md §10), lecture seule : fournisseur dès que les papiers
+    # sont allumés (`household_paper`).
+    providers.register("courrier", lambda _config, _kernel: paper_room() if callable(paper_room) else paper_room)
 
 
 def configure_house_room(config: NokkerConfig, kernel: Kernel, events: Any = None) -> Any:
@@ -1931,7 +2316,7 @@ def configure_guide(config: NokkerConfig, kernel: Any, *, events: Any = None, te
     if t is not None:
         extra = t.reasoning_off_body if t.reasoning_off_body is not None else {"reasoning_effort": "none"}
         transport = HttpJudgeTransport(base_url=t.base_url, model=t.model, api_key=t.api_key(), extra_body=dict(extra),
-                                       top_logprobs=0, timeout_s=30.0,
+                                       top_logprobs=0, timeout_s=30.0, class_gate=judge_class_gate(config),
                                        known=getattr(getattr(kernel, "invariants", None), "known", None))
     if transport is not None:  # palier interne : repointé par `default_model_applier`, échec publié `guide.failed`
         kernel.internal_extra = [e for e in getattr(kernel, "internal_extra", []) if e[0] != "guide"] + [
@@ -2059,7 +2444,10 @@ def configure_long_memory(config: NokkerConfig, kernel: Any, tenancy: Any) -> No
     aucune route, rien de rappelé de plus. nokker.ai seulement, APRÈS le foyer et l'apprentissage : le port mémoire
     des testeurs devient profil + foyer (les notes du foyer de l'app y restent), l'approbation d'une proposition au
     foyer (quarantaine) écrit dans la mémoire du foyer, l'export du compte porte sa mémoire."""
+    from nokker.core import erasures
+
     if not getattr(config, "tenant_long_memory", False):
+        erasures.configure(None)
         long_http.configure(None)
         return
     import os
@@ -2072,6 +2460,11 @@ def configure_long_memory(config: NokkerConfig, kernel: Any, tenancy: Any) -> No
     membership = household_membership(house) if house is not None else (lambda _a: None)
     dsn = config.pg_dsn()
     store: Any = PgLongMemoryStore(dsn) if dsn else MemoryLongStore(membership)
+    from nokker.memory.tombstones import MemoryTombstoneStore, PgTombstoneStore
+
+    # pierre tombale : persistante avec la base ; la génération d'effacement en repart (relue par compte au besoin)
+    tombstones: Any = PgTombstoneStore(dsn) if dsn else MemoryTombstoneStore()
+    erasures.configure(tombstones)
     embedder: Any = None
     if os.environ.get("CORTHEXIS_EMBED_URLS"):
         cx = CorthexisEmbedder()
@@ -2087,7 +2480,7 @@ def configure_long_memory(config: NokkerConfig, kernel: Any, tenancy: Any) -> No
                      account_for_tenant=getattr(tenancy, "account_for_tenant", None), embedder=embedder,
                      household_recall=HouseholdRecall(household=house) if house is not None else None,
                      settings=Settings.from_config(config.tenant_long_memory_settings),
-                     scrub=kernel.invariants.scrub_output, review=pending is not None)
+                     scrub=kernel.invariants.scrub_output, review=pending is not None, tombstones=tombstones)
     if hasattr(kernel.memory, "tenant_memory"):
         kernel.memory.tenant_memory = svc.for_tenant
     if pending is not None:  # proposition d'un membre au foyer, approuvée par le payeur : elle entre au foyer
@@ -2108,16 +2501,15 @@ def configure_long_memory(config: NokkerConfig, kernel: Any, tenancy: Any) -> No
     if svc.settings.tools and hasattr(kernel.tools, "tester_sources"):
         kernel.tools.tester_sources.append(LongMemoryTools(svc))
         kernel.tools.refresh()
-    if svc.settings.note_tool:  # `memory_note` (nokker/memory/long_note.py) : la note attend dans la quarantaine
-        if pending is None or not hasattr(kernel.tools, "tester_sources"):
-            logger.warning("memory_note : demande memory_pending et le registre des testeurs — éteint")
+    if svc.settings.note_tool:  # `memory_note` (nokker/memory/long_note.py) : « retiens », écrit dans la mémoire du compte
+        if not hasattr(kernel.tools, "tester_sources"):
+            logger.warning("memory_note : demande le registre des testeurs — éteint")
         else:
             from nokker.household.paper.tools import tenant_ok
-            from nokker.memory.long_note import LongNoteTool, commit_note_for
+            from nokker.memory.long_note import LongNoteTool
 
-            pending.commit_note = commit_note_for(svc, pending)
             kernel.tools.tester_sources.append(LongNoteTool(
-                svc, pending, scrub=kernel.invariants.scrub_output,
+                svc, scrub=kernel.invariants.scrub_output,
                 allowed=tenant_ok(tenancy.account_for_tenant, house.is_minor if house is not None else None)
                 if getattr(tenancy, "account_for_tenant", None) is not None else None))
             kernel.tools.refresh()
@@ -2149,7 +2541,8 @@ def configure_memory_capture(config: NokkerConfig, kernel: Any, svc: Any) -> Non
                                   "seed": int(raw.get("seed", 7))}
     cap = ValueCapture(long=svc, complete=complete, model_name=model, ledger=getattr(kernel, "ledger", None),
                        max_chars=int(raw.get("max_chars", 24000)), max_tokens=int(raw.get("max_tokens", 900)),
-                       background=bool(raw.get("background", True)))
+                       background=bool(raw.get("background", True)),
+                       cancelled=getattr(kernel, "cancel_requested", None))  # fil annulé : capture de fond abandonnée
     mgr.capture_bootstrap_max = int(raw.get("bootstrap_max", 0))
     # Valeurs remplacées du compte du fil : marquées quand un résumé d'épisode ou un message les cite encore.
     from nokker.tenancy.context import INTERNAL_TENANT, current_tenant
@@ -2174,6 +2567,20 @@ def configure_memory_capture(config: NokkerConfig, kernel: Any, svc: Any) -> Non
 
     mgr.value_lookup = value_lookup
     mgr.on_capture = lambda thread_id, turns, reason: cap(thread_id, turns, reason)
+    # Capture du tour lui-même quand la personne dit qui elle est ou demande de retenir : sans attendre la clôture de l'épisode.
+    from nokker.memory.values import wants_capture
+
+    inner_after_turn = mgr.after_turn
+
+    def after_turn(turn: Any) -> None:
+        inner_after_turn(turn)
+        try:
+            if wants_capture(turn):
+                cap(turn.thread_id, [turn], "turn")
+        except Exception:  # noqa: BLE001 — la capture ne casse jamais un tour
+            logger.warning("capture du tour en échec (fil %s)", getattr(turn, "thread_id", ""), exc_info=True)
+
+    mgr.after_turn = after_turn
 
 
 def configure_consolidation(config: NokkerConfig, kernel: Any, tenancy: Any, hub: Any = None) -> None:
@@ -2456,12 +2863,58 @@ def configure_onboarding(config: NokkerConfig, tenancy: Tenancy, approvals: Any)
     access = {"CF-Access-Client-Id": cf_id, "CF-Access-Client-Secret": cf_secret} if cf_id and cf_secret else None
     front = FrontInvitations(config.front_url, token, extra_headers=access)
     codes = EmailCodes(front=front, tenancy=tenancy, approvals=approvals, store=PgCodes(dsn) if dsn else MemoryCodes())
+    from nokker.approvals.device_notice import DeviceNotifier
+
+    # Récupération différée d'un appareil fort : e-mail (front1) ; Telegram ajouté par `configure_telegram` ; événement SSE.
+    approvals.device_notice = DeviceNotifier(tenancy=tenancy, front=front, app_url=config.app_url,
+                                             on_event=getattr(approvals, "on_event", None))
     onboarding_http.configure(Onboarding(front=front, tenancy=tenancy,
                                          approvals=approvals,
                                          acceptances=PgAcceptances(dsn) if dsn else MemoryAcceptances(),
                                          consents=PgConsents(dsn) if dsn else MemoryConsents(),
                                          # coupon bêta par compte (C16) : lu à la création du compte, billing monté ou pas
                                          beta_grants=lambda: getattr(billing_http.service(), "grants", None)), codes)
+
+
+def start_recovery_sweeper(approvals: Any, interval_s: float = 60.0) -> threading.Thread | None:
+    """Termine les récupérations d'appareil fort échues (docs/APPROVALS.md §3.1ter) : toutes les minutes ; une panne du balayage
+    est journalisée et reprise au tour suivant. Rien sans backend d'approbations."""
+    if approvals is None or not hasattr(approvals, "recovery_sweep"):
+        return None
+
+    def loop() -> None:
+        import time as _t
+
+        while True:
+            _t.sleep(interval_s)
+            try:
+                approvals.recovery_sweep()
+            except Exception:  # noqa: BLE001
+                logger.warning("balayage des récupérations d'appareil en échec", exc_info=True)
+
+    t = threading.Thread(target=loop, name="device-recovery-sweeper", daemon=True)
+    t.start()
+    return t
+
+
+def configure_silent_episode_sweeper(config: NokkerConfig, kernel: Any) -> Any:
+    """Balayage des épisodes ouverts d'un fil silencieux depuis plus de 6 h (nokker/context/silence.py) : leur capture des valeurs
+    durables ne se jouait qu'au tour suivant du même fil. nokker.ai seulement (jamais Lokkal). Sans never clear (`context_enabled`),
+    rien. Postgres : une lecture par locataire connu ; sans base (dev) : tous les fils ouverts."""
+    mgr = getattr(getattr(kernel, "context", None), "manager", None)
+    if mgr is None:
+        return None
+    from nokker.context.silence import start_silent_episode_sweeper
+
+    dsn = config.pg_dsn()
+    tenants = None
+    if dsn:
+        from nokker.store.conn import known_tenants
+
+        def tenants() -> list[str]:
+            return [t for t in known_tenants(dsn) if t != INTERNAL_TENANT]
+
+    return start_silent_episode_sweeper(mgr, tenants)
 
 
 def configure_account(config: NokkerConfig, kernel: Kernel, approvals: Any = None) -> None:
@@ -2666,11 +3119,16 @@ def configure_telegram(config: NokkerConfig, tenancy: Tenancy, kernel: Kernel, h
         got = h.membership(account.account_id) if h is not None else None
         return speak_lexicon.SpeakScope(got[1].tenant_id, got[1].id) if got is not None else None
 
+    from nokker.voice.class_gate import for_kernel as voice_gate_for
+
+    tg_gate = voice_gate_for(kernel)  # inerte tant que `kernel.data_class` est None
+    tg_voice = voice_from_config(config.tts, kernel.invariants.scrub_output, prepare=sl.prepare if sl is not None else None)
+    tg_voice.class_gate = tg_gate
     adapter = TelegramAdapter(tenancy=tenancy, pairing=pairing, run_turn=run_turn, bot=bot,
                               terms_outdated=onboarding_http.terms_outdated_for,
                               feedback=feedback_mod.service(),
-                              voice=voice_from_config(config.tts, kernel.invariants.scrub_output,
-                                                      prepare=sl.prepare if sl is not None else None),
+                              voice=tg_voice,
+                              class_gate=tg_gate,
                               speak_scope=speak_scope if sl is not None else None,
                               questions=getattr(kernel, "questions", None))
     telegram_http.configure(adapter, pairing, secret, config.telegram_bot_username)
@@ -2684,7 +3142,21 @@ def configure_telegram(config: NokkerConfig, tenancy: Tenancy, kernel: Kernel, h
     if approvals is not None and config.app_url:
         from nokker.telegram.notify import TesterApprovalNotifier
 
-        approvals.tester_notifier = TesterApprovalNotifier(tenancy=tenancy, bot=bot, app_url=config.app_url)
+        mini_app = str((config.cloud_link or {}).get("mini_app_url") or config.telegram_mini_app_url
+                       or f"{config.app_url.rstrip('/')}/miniapp/approve.html")  # la Mini App déjà déclarée chez BotFather
+        approvals.tester_notifier = TesterApprovalNotifier(tenancy=tenancy, bot=bot, app_url=config.app_url, mini_app_url=mini_app)
+        bot_name, app_short = config.telegram_bot_username.strip().lstrip("@"), config.telegram_mini_app_short_name.strip()
+        global _telegram_url_fn
+        if bot_name:  # lien t.me/<bot>/<app>?startapp=<id> (sans nom court : t.me/<bot>?startapp=<id>), seulement si le compte a Telegram relié
+            def _tg_url(card: Approval) -> str | None:
+                acc = tenancy.account_for_tenant(tenant_of_thread(card.thread_id))
+                if acc is None or not tenancy.identities_of(acc.account_id, "telegram"):
+                    return None
+                return f"https://t.me/{bot_name}{'/' + app_short if app_short else ''}?startapp={card.id}"
+
+            _telegram_url_fn = _tg_url
+        if getattr(approvals, "device_notice", None) is not None and hasattr(approvals.device_notice, "bot"):
+            approvals.device_notice.bot = bot  # récupération d'appareil : aussi au Telegram relié
     if cloud_http._cloud is not None and cloud_http._cloud.approvals_relay is not None:
         # Carte forte déposée par une machine liée (lot X10) : un message au Telegram appairé du compte, avec le lien
         # vers la page de décision (sendMessage seulement ; on ne décide rien dans Telegram).
@@ -3020,6 +3492,8 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
     connexion. None : ni l'un ni l'autre (une référence échoue à l'usage)."""
     config.check_judge_explicit()
     config.check_delegate_tiers()
+    config.check_model_names()
+    config.check_memory_calls()
     # Politique réseau des clients sortants (bloc `ssrf:`, mode strict ÉTEINT par défaut : nokker/previews/ssrf.py).
     from nokker.previews.ssrf import configure as _ssrf_configure
 
@@ -3044,10 +3518,7 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
 
         app_registry = AppRegistry()
     mcp_sources = mcp_tool_sources(config, effects, secrets, app_registry)
-    web_sources = []
-    if config.web_search_enabled:
-        web_sources.append(WebToolSource(engines=list(config.web_search_engines), budget_s=config.web_search_budget_s,
-                                         blocked_terms=list(config.web_search_blocked_terms)))
+    web_sources = _web_sources_for(config)
     if getattr(config, "essentials", False):  # docs/ESSENTIALS.md ; éteint : aucune source, rien ne change
         from nokker.tools.essentials import build_essentials
 
@@ -3137,7 +3608,7 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
 
         if browser_sources:
             browser_sources.append(BrowserPointSource())
-        if os.environ.get("NOKKER_SITES_BROWSER_URL"):
+        if os.environ.get("NOKKER_SITES_BROWSER_URL") and sites_browser is not None:  # `browser_point` n'a de sens qu'à côté d'un navigateur offert
             internal_tools.sources.append(BrowserPointSource())
     # Testeur : JAMAIS mcp_sources (workspace, navigateur partagé de l'opérateur) ni memory_sources (sokkan-memory).
     tools = TenantRegistry(internal=internal_tools, tester_sources=[core_source, *context_sources, *web_sources,
@@ -3151,11 +3622,22 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
         # Toute valeur du coffre (les deux portées) est caviardée dans chaque résultat d'outil et chaque réponse ; les
         # valeurs connues d'avant (env NOKKER_SECRET_*, fichier) sont gardées.
         inv.known = secrets.known.merge(inv.known)
+    # rc.9.47 : contrôle d'adresse sortante (`tools/url_guard.py`) avec le coffre du NOYAU, lu à chaque appel, sur tous les
+    # chemins (un appel direct du propriétaire n'a pas `ctx.kernel`).
+    from nokker.tools.browser_pool import BrowserPoolSource as _PoolSrc
+    from nokker.tools.web import WebToolSource as _WebSrc
+
+    for _src in (*web_sources, *browser_sources, *([sites_browser] if sites_browser is not None else [])):
+        if isinstance(_src, (_WebSrc, _PoolSrc)) and _src.known is None:
+            _src.known = lambda: getattr(inv, "known", None)
     if hub is not None and getattr(hub, "show_me", None) is not None:
         hub.show_me.scrub = inv.scrub_output  # tout ce qui part dans la bulle `pointer` est caviardé
     gates = build_gates(config, inv)
     escalator = TenantEscalator(EscalatorV0(addressee=config.escalation_addressee))  # jamais chez un testeur
     limits = TenantLimits.from_config(config.tenant_limits, dsn)
+    from nokker.tenancy.usage_stats import PgUsageStats, UsageStats
+
+    limits.stats = PgUsageStats(dsn) if dsn else UsageStats()  # comptes distincts refusés / à 80 % : nombres seulement
     if ctx_manager is not None:
         ctx_manager.scrub = inv.scrub_output
         # NEVER-CLEAR §14 (drapeau never_clear_fixes_enabled) : dans un fil de groupe, seule la consigne de l'expéditeur
@@ -3167,14 +3649,16 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
                                                    prefix_by_model=config.prefix_by_model,
                                                    prefix_variants=config.prefix_variants,
                                                    reply_language=bool(getattr(config, "reply_language", False)),
-                                                   reply_language_tail=bool(getattr(config, "reply_language_tail", False)))
+                                                   reply_language_tail=bool(getattr(config, "reply_language_tail", False)),
+                                                   reasoning_brevity=bool(getattr(config, "reasoning_brevity", False)))
     else:
         context = ContextEngineV0(tools=tools, prefix_path=config.prefix_path, profile_path=config.profile_path,
                                   product_prefix_path=config.product_prefix(),
                                   prefix_by_model=config.prefix_by_model,
                                   prefix_variants=config.prefix_variants,
                                   reply_language=bool(getattr(config, "reply_language", False)),
-                                  reply_language_tail=bool(getattr(config, "reply_language_tail", False)))
+                                  reply_language_tail=bool(getattr(config, "reply_language_tail", False)),
+                                  reasoning_brevity=bool(getattr(config, "reasoning_brevity", False)))
 
     providers: dict[Tier, Any] = {}
     nina_mode = str(((config.route or {}).get("nina") or {}).get("mode", "off"))
@@ -3223,7 +3707,17 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
             continue
         providers[tier] = built
 
-    policy = LimitedPolicy(inner=build_policy(config, providers), limits=limits)
+    routing = build_policy(config, providers)
+    if hub is not None:  # palier choisi par fil (docs/THREAD-TIER.md) : sous LimitedPolicy, jamais par ByokRoute
+        from nokker.route.thread_tier import ThreadTierPolicy
+
+        def _thread_tier_choice(thread_id: str) -> str | None:
+            t = hub.threads.get(thread_id)
+            return t.tier_choice if t is not None else None
+
+        routing = ThreadTierPolicy(inner=routing, choice=_thread_tier_choice, served=lambda: tuple(providers),
+                                   uncapped=bool(config.local))  # Lokkal : la machine est celle de la personne, pas de plafond Deep
+    policy = LimitedPolicy(inner=routing, limits=limits)
     ledger = ledger if ledger is not None else build_ledger(config)
     # P1 (18.10.2026) : câblé par défaut (`approvals_enabled=True`, doctrine produit — jamais d'action à
     # effet exécutée sans preuve). `approvals=` explicite (banc, test) prime toujours sur la config.
@@ -3233,14 +3727,16 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
     kernel = Kernel(store=store, context=context, memory=tenant_memory, invariants=inv, gates=gates,
                     escalator=escalator, policy=policy, providers=providers, tools=tools, ledger=ledger,
                     approvals=appr, tool_loading=tool_loading(config), observer=hub, limits=limits,
+                    api_key_origin=dict(config.api_key_origin),
                     images=ImageStore(Path(images_root)) if images_root else None,
-                    text_attachments=TextAttachments(web_enabled=config.web_search_enabled)
+                    text_attachments=TextAttachments(web_enabled=(config.web_search_enabled if config.local is None else lokkal_web_read()))  # Lokkal : lecture directe, sauf NOKKER_WEB_READ=0
                     if config.text_attachments_enabled else None,
                     reviewer=build_reviewer(config, known=getattr(inv, "known", None)),
                     advisor=build_advisor(config, known=getattr(inv, "known", None)),
                     auto_reviewer=build_auto_reviewer(config, known=getattr(inv, "known", None)) if appr is not None
                     else None,
                     traces=build_recorder(config, inv))
+    kernel.memory_calls_per_turn = config.memory_calls_per_turn
     _watch_internal_tiers(config, kernel, hub)
     if config.host_clarify_options:  # questions à choix (docs/NOKKAN-HOST-API.md §1) ; éteint : None, rien ne change
         from nokker.tools.clarify import QuestionBoard
@@ -3262,6 +3758,10 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
     for _name, _tcfg in (getattr(config, "tiers", None) or {}).items():  # `tiers.<nom>.action_claims_guard` : prime sur le défaut du palier
         if getattr(_tcfg, "action_claims_guard", None) is not None:
             kernel.tier_action_claims[_name] = bool(_tcfg.action_claims_guard)
+    # Classe de données (docs/DATA-CLASS.md) : posée SEULEMENT si un palier est restreint ; sinon `None` et rien ne change.
+    from nokker.core.data_class import DataClassPolicy
+
+    kernel.data_class = DataClassPolicy.from_config(getattr(config, "data_class", None), getattr(config, "tiers", None))
     kernel.steer_enabled = bool(getattr(config, "steer_enabled", False))
     kernel.fork_bases = bool(getattr(config, "delegate_fork", False))  # fork de sous-agent (nokker/context/fork.py)
     if goals is not None:
@@ -3272,8 +3772,15 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
         kernel.goals = goals
     kernel.mcp_apps = app_registry
     kernel.provenance = build_provenance(settings_for(config), inv)  # None si éteint ; Lokkal : allumée par défaut (G5)
-    if isinstance(policy.inner, PolicyV1):
-        policy.inner.available = lambda: tuple(kernel.providers)  # les paliers servis à cet instant (X8)
+    logger.info("provenance : état réel au démarrage %s", state_of(settings_for(config)))  # jamais d'autre lecture que la config
+    from nokker.route.thread_tier import ThreadTierPolicy
+
+    routed = policy.inner
+    if isinstance(routed, ThreadTierPolicy):
+        routed.served = lambda: tuple(kernel.providers)  # paliers servis à cet instant
+        routed = routed.inner
+    if isinstance(routed, PolicyV1):
+        routed.available = lambda: tuple(kernel.providers)  # les paliers servis à cet instant (X8)
     if config.self_improve:  # variantes APPROUVÉES sur carte (docs/SELF-IMPROVE.md) ; éteint : rien n'est lu
         from nokker.improve.overlay import install_active
 
@@ -3282,7 +3789,40 @@ def build_kernel(config: NokkerConfig, invariants: Invariants | None = None,
         hub.kernel = kernel
         if hub.scrub is None:
             hub.scrub = inv.scrub_output
+        _wire_thread_tier(hub, kernel, config, limits)
+        if hub.autotitle is None:  # titre automatique du fil après son premier tour (réglage `threads.auto_title`, lu à chaque tour)
+            from nokker.threads.autotitle import AutoTitler
+
+            hub.autotitle = AutoTitler(hub, enabled=config.auto_title_enabled, known=lambda: getattr(inv, "known", None))
+    from nokker.qa import annex_guard
+
+    annex_guard.configure(kernel.invariants)  # appels au modèle hors noyau (pack Emploi, agent maison, parleur) : même filet du coffre
     return kernel
+
+
+def _wire_thread_tier(hub: BubbleHub, kernel: Kernel, config: NokkerConfig, limits: TenantLimits) -> None:
+    """Palier par fil (docs/THREAD-TIER.md) : ce que le hub ajoute à `GET /v1/threads[/{id}]` et ce qu'il accepte de `PUT …/tier`.
+    `tier_available` : paliers servis ET autorisés pour l'appelant (Deep seulement si son compte y a droit ; une machine à soi, toujours)."""
+    from nokker.core.model_line import SERVED, display_name
+    from nokker.route import thread_tier
+
+    def available(t: Any) -> list[str]:
+        if not thread_tier.eligible_thread(t.id, t.origin):
+            return []
+        have = thread_tier.available(tuple(kernel.providers), deep_enabled=bool(config.local) or limits.deep_enabled())
+        # Sélecteur honnête : Deep et Ship sur le même modèle et le même point d'accès : Deep n'est ni listé ni acceptable (409).
+        return [t for t in have if t != "deep"] if thread_tier.same_model(kernel.providers) else have
+
+    def view(t: Any) -> dict[str, Any]:
+        effective = kernel.last_tier(t.id)
+        shown = effective or (t.tier_choice if t.tier_choice in thread_tier.FORCEABLE else None)
+        cfg = (config.tiers or {}).get(shown) if shown else None
+        model = (SERVED.last(shown) or (getattr(cfg, "model", "") if cfg is not None else "")) if shown else ""
+        reason = kernel.tier_unavailable_reason(t.id) if t.tier_choice in thread_tier.FORCEABLE else None  # seulement si un palier est forcé
+        return {"tier_available": available(t), "tier_effective": effective, "tier_unavailable_reason": reason,
+                "model_name": display_name(model, config.model_names) if model else None}
+
+    hub.tier_available, hub.tier_view = available, view
 
 
 def _usage_dict(turn: Turn) -> dict[str, int]:
@@ -3344,6 +3884,37 @@ def host_extension(turn: Turn) -> dict[str, Any]:
     return ext
 
 
+# Lien t.me qui ouvre la Mini App sur CETTE carte (rendu par `configure_telegram` quand le bot de la bêta est configuré) ; None : champ absent.
+_telegram_url_fn: Callable[[Approval], str | None] | None = None
+
+
+def _telegram_card_url(a: Approval) -> str | None:
+    fn = _telegram_url_fn
+    if fn is None:
+        return None
+    try:
+        return fn(a)
+    except Exception:  # noqa: BLE001 — le lien est un confort : la carte se sert sans lui
+        return None
+
+
+def _target_stats_fields(a: Approval) -> dict[str, Any]:
+    from nokker.approvals.target import target_stats
+
+    st = target_stats(a.tool_name, a.arguments) if a.target else None
+    return {"target_chars": st[0], "target_truncated": st[1]} if st else {}
+
+
+from nokker.approvals.runs_file import runs_file_field  # noqa: E402
+
+
+def _full_text_fields(a: Approval) -> dict[str, Any]:
+    from nokker.approvals.target import full_text
+
+    out = full_text(a.tool_name, a.arguments)
+    return {"full_text": out[0], "full_text_chars": out[1]} if out else {}
+
+
 def approval_to_json(a: Approval) -> dict[str, Any]:
     """Forme CANONIQUE de `GET /v1/approvals/{id}` (docs/APPROVALS.md §5, fixée pour la Mini App
     Telegram, branche `p1/miniapp`) — `tool_name`/`arguments`/`strength`/`advice`/`reason`/`rule`
@@ -3369,11 +3940,18 @@ def approval_to_json(a: Approval) -> dict[str, Any]:
         "decided_via": a.decided_via, "decided_at": _iso(a.decided_at), "result_summary": a.result_summary,
         "error": a.error, "call_id": a.call_id, "executing_at": _iso(a.executing_at),
         **({"context": {"browser": browser_ctx}} if browser_ctx else {}),
+        **({"telegram_url": _tg_url} if (_tg_url := _telegram_card_url(a)) else {}),  # ouvre la Mini App sur CETTE carte
         # Affichage SEULEMENT (docs/APPROVALS.md §5) : « run » (tests, lint, build) ou « other », pour une carte
         # `terminal` ; `effect` et la décision ne changent pas.
         **_command_kind_field(a),
         # Cible lisible figée à la création (docs/CLIENT-API.md) : absente quand l'outil n'en a pas.
         **({"target": a.target} if a.target else {}),
+        # Longueur d'origine de la cible et « coupée à l'affichage ? » : dérivées des arguments à la lecture (rien de stocké).
+        **_target_stats_fields(a),
+        # Texte COMPLET caviardé (même fonction que `target`), LOCAL seulement : jamais dans le dépôt vers nokker.ai (approvals/target.py).
+        **_full_text_fields(a),
+        # Commande qui LANCE un fichier : « contenu non affiché ici » tant que le fichier n'est pas suivi (approvals/runs_file.py).
+        **({"runs_file": rf} if (rf := runs_file_field(a.tool_name, a.arguments)) else {}),
         # Relecteur automatique (docs/APPROVALS.md §8) : absent quand la carte n'a pas été relue (drapeau éteint).
         **({"auto_review": {**a.auto_review, "at": _iso(a.auto_review.get("at")),
                             "revoked_at": _iso(a.auto_review.get("revoked_at"))}} if a.auto_review else {}),
@@ -3449,6 +4027,8 @@ def _approvals_error_status(exc: Exception) -> int:
     if isinstance(exc, ApprovalExpired):
         return 410
     if isinstance(exc, ApprovalNotPending):
+        return 409
+    if isinstance(exc, RecoveryRefused):
         return 409
     if isinstance(exc, ProofInvalid):
         return 403
@@ -3597,6 +4177,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
     # File par fil (docs/LOKKAL.md §7.4.9) : les verrous du noyau, ceux que prend `run_turn` (et `hub.thread_lock`).
     turn_locks = kernel.turn_locks if isinstance(getattr(kernel, "turn_locks", None), TurnLocks) else TurnLocks()
     cancel_epochs: dict[str, int] = {}  # fil racine -> nombre d'annulations (une suite en file d'avant est abandonnée)
+    # Générations d'arrêt du noyau (nokker/core/stops.py) : une suite en file retient la sienne à la MISE EN FILE, comme
+    # un tour ; arrêtée pendant qu'elle attend sa place, elle ne part pas. Noyau sans générations (faux de test) : None.
+    stops = kernel.stops if isinstance(getattr(kernel, "stops", None), StopBook) else None
 
     def schedule_decision(decided: Approval, *, continue_rejected: bool = False) -> tuple[str, threading.Event]:
         """Exécution d'une carte décidée EN FOND, dans la file de son fil : l'outil puis le tour de suite attendent la
@@ -3619,13 +4202,17 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
         lock = turn_locks.get(decided.thread_id)
         root = root_thread(decided.thread_id)
         epoch = cancel_epochs.get(root, 0)
+        held = stops.now() if stops is not None else None
         ticket = lock.reserve()
 
         def job() -> None:
             try:
                 lock.acquire(ticket=ticket)
                 try:
-                    if cancel_epochs.get(root, 0) != epoch and decided.status == "approved":
+                    stopped = held is not None and stops.stopped_since(decided.thread_id, held)
+                    if stopped and decided.status == "rejected":
+                        return  # fil arrêté pendant que la suite d'un refus attendait : pas de tour de suite
+                    if (cancel_epochs.get(root, 0) != epoch or stopped) and decided.status == "approved":
                         # Fil annulé pendant que la suite attendait : l'outil n'est pas lancé (comme une carte retirée).
                         with tenant_scope(tenant_of_thread(decided.thread_id)):
                             a = approvals.mark_failed(decided.id, "annulé par l'utilisateur")
@@ -3655,6 +4242,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
         """Réponse à une question à choix (docs/NOKKAN-HOST-API.md §1) : un tour ordinaire du propriétaire local, EN
         FOND, dans la file du fil (même verrou que `run_turn`). Rend `running` (part tout de suite) ou `queued`."""
         lock = turn_locks.get(thread_id)
+        held = stops.now() if stops is not None else None
         ticket = lock.reserve()
         resolver = getattr(executor, "kernel_for", None) if executor is not None else None
 
@@ -3662,6 +4250,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             try:
                 lock.acquire(ticket=ticket)
                 try:
+                    if held is not None and stops.stopped_since(thread_id, held):
+                        return  # fil arrêté pendant que la réponse attendait sa place : le tour ne démarre pas
                     k = (resolver(thread_id) if resolver is not None else None) or kernel
                     k.run_turn(TurnInput(thread_id=thread_id, user_text=text, channel=channel, sender=LOCAL_OWNER))
                 finally:
@@ -3884,7 +4474,18 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             return 202, {"scope": "account", "paused": True}
         return 200, {"scope": "account", "paused": False, "was_paused": kernel.resume_account(tenant, account)}
 
+    session_watch = _SessionWatch(approvals)  # veille de révocation des flux `/v1/events` ouverts par jeton de session
+
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self) -> None:
+            """Chaque requête ouvre ET referme sa portée de langue (`finally`) : un fil réutilisé (connexion persistante) n'hérite
+            jamais de la langue d'une requête précédente, y compris pour `OPTIONS` qui n'en pose aucune."""
+            tokens = rule_labels_mod.begin_request()
+            try:
+                super().handle_one_request()
+            finally:
+                rule_labels_mod.end_request(tokens)
+
         server_version = "nokker/0"
 
         def end_headers(self) -> None:
@@ -4182,6 +4783,32 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if local_api is not None and path.startswith("/v1/pages/"):
                 self._page_route(method, path)
                 return True
+            m = _RE_THREAD_GUIDE.match(path) if local_api is not None and method == "POST" else None
+            if m:  # Guide : une consigne prise au PROCHAIN pas de la tâche (docs/DESKTOP-DIRECT.md §2.2)
+                if not self._local_owner():
+                    self._json(401, {"error": {"message": "jeton local requis"}})
+                    return True
+                desk = getattr(local_api, "desktop", None)
+                if desk is None or desk.flow is None:  # Bureau éteint : la route n'existe pas
+                    self._json(404, {"error": {"message": "introuvable"}})
+                    return True
+                asked = self._read_json_body()
+                text = asked.get("text") if isinstance(asked, dict) else None
+                if not isinstance(text, str):
+                    self._json(400, {"error": {"code": "bad_guide", "message": "text : la consigne, 500 caractères au plus"}})
+                    return True
+                controls = getattr(kernel, "controls", None)
+                if controls is not None and text.strip() and not controls.running(m.group(1)):  # plus de tour : rien ne la lirait (envoie un message)
+                    self._json(409, {"error": {"code": "no_task", "message": "aucune tâche en cours dans ce fil"}})
+                    return True
+                got = desk.flow.guide(m.group(1), text)
+                code, status, msg = {"ok": ("", 202, ""),
+                                     "empty": ("bad_guide", 400, "text : la consigne, 500 caractères au plus"),
+                                     "no_task": ("no_task", 409, "aucune tâche en cours dans ce fil"),
+                                     "full": ("too_many_guides", 429,
+                                              "trois consignes attendent déjà : elles seront prises au prochain pas")}[got]
+                self._json(status, {"accepted": True} if got == "ok" else {"error": {"code": code, "message": msg}})
+                return True
             m = _RE_THREAD_CANCEL.match(path.replace("%2F", "/").replace("%2f", "/")) \
                 if local_api is not None and method == "POST" else None
             if m:
@@ -4196,12 +4823,42 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     self._json(400, {"error": {"code": "bad_keep_partial", "message": "keep_partial : true ou false"}})
                     return True
                 body = {"cancelled": m.group(1), "approvals_cancelled": cancel_thread(m.group(1), keep), "running": running}
+                desk = getattr(local_api, "desktop", None)
+                if desk is not None:  # Arrête du Bureau : la bulle `task`, le pas en attente et la file du nœud
+                    body["desktop_cancelled"] = desk.cancel_thread(m.group(1))
+                atl = getattr(local_api, "atelier", None)
+                if atl is not None and atl.flow is not None:  # Arrête d'un essai de l'Atelier : plus d'étape ne s'ouvre
+                    body["atelier_cancelled"] = int(atl.flow.stop(m.group(1)))
                 if keep:
                     body["keep_partial"] = True
                 if getattr(local_api, "subagents", None) is not None:
                     # ses sous-agents (fond et premier plan) : un noyau chacun, annulé à part
                     body["subagents_cancelled"] = local_api.subagents.cancel_children(m.group(1))
                 self._json(202, body)
+                return True
+            m = _RE_THREAD_SSH_SESSION.match(path) if local_api is not None and method == "GET" else None
+            if m and getattr(getattr(local_api, "ssh", None), "diag", None) is not None:
+                # État COURANT de la fenêtre de diagnostic (docs/SSH-SESSION-CARD.md) : mêmes champs que l'événement `ssh.session`, rien de
+                # plus ; même garde que « Fermer » (propriétaire seul, jamais un jeton de délégation). `get` retire une fenêtre échue ou
+                # épuisée (et publie `expired`/`exhausted`), comme tout appel d'outil.
+                if not self._local_owner() or (self._via_relay() and local_api.delegation_claims(
+                        self.headers.get("Authorization")) is not None):
+                    self._json(401, {"error": {"message": "jeton local requis"}})
+                    return True
+                w = local_api.ssh.diag.get(m.group(1))
+                self._json(200, {"open": False} if w is None else {"open": True, "thread_id": w.thread_id, **w.view()})
+                return True
+            m = _RE_THREAD_SSH_SESSION_CLOSE.match(path) if local_api is not None and method == "POST" else None
+            if m and getattr(getattr(local_api, "ssh", None), "diag", None) is not None:
+                # Session de diagnostic en lecture seule (docs/SSH-SESSION-CARD.md) : « Fermer » révoque tout de suite ;
+                # le PROPRIÉTAIRE de la machine seul (jeton local ou jeton relayé du propriétaire), jamais un jeton de
+                # délégation. Même effet que l'outil `ssh_session_close`.
+                if not self._local_owner() or (self._via_relay() and local_api.delegation_claims(
+                        self.headers.get("Authorization")) is not None):
+                    self._json(401, {"error": {"message": "jeton local requis"}})
+                    return True
+                closed = local_api.ssh.diag.close(m.group(1))
+                self._json(200, {"closed": closed is not None, "used": closed.used if closed is not None else 0})
                 return True
             m = _RE_THREAD_CONTROL.match(path.replace("%2F", "/").replace("%2f", "/")) \
                 if local_api is not None and method == "POST" else None
@@ -4284,7 +4941,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
 
             m = _RE_PUBLIC_PAGE.match(path)
             meta = local_api.pages.by_public_id(m.group(1)) if m and method in ("GET", "HEAD") else None
-            found = local_api.pages.read(meta.page_id, meta.public_version) if meta is not None else None
+            found = (local_api.pages.read(meta.page_id, meta.public_version, self.headers.get("Accept-Language"), notice=True)
+                     if meta is not None else None)
             if found is None:
                 self._json(404, {"error": {"message": "not found"}})
                 return
@@ -4321,7 +4979,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             `PUT …/locality {locality: "local"|null}` (docs/LOKKAL.md §7.26). Propriétaire : jeton local, ou compte lié
             par la passerelle ; le jeton de délégation n'y arrive jamais (ses routes sont bornées à sa session)."""
             from nokker.pages.public import request_publish
-            from nokker.pages.store import MODERATED_MESSAGE, PageError
+            from nokker.pages.store import MODERATED_MESSAGE, PASSWORD_FIELD_CODE, PageError
 
             if not self._local_owner():
                 self._json(401, {"error": {"message": "jeton local requis"}})
@@ -4387,6 +5045,45 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 with tenant_scope(tenant_of_thread(meta.thread_id)):
                     card = request_publish(approvals, store, meta, index=index, by=LOCAL_OWNER)
             except PageError as e:
+                if e.code == PASSWORD_FIELD_CODE:
+                    self._json(409, {"error": {"code": PASSWORD_FIELD_CODE, "message": str(e)}})
+                    return
+                self._json(409, {"error": {"code": "local_page",
+                                           "message": "page épinglée « local » : elle ne quitte pas la machine"}})
+                return
+            if approvals is None:
+                self._json(503, {"error": {"message": "approbations désactivées : publier exige une carte forte"}})
+                return
+            link = local_api.link
+            relay_host = local_api.setup.state.get("relay_host") if local_api.setup is not None else None
+            if link is None or not relay_host:
+                self._json(409, {"error": {"code": "not_linked",
+                                           "message": "publier passe par la passerelle : lie d'abord la machine"}})
+                return
+            allowed = link.pages_public(ttl_s=0.0)  # relu : droit de publier ET pages retirées (§7.26 point 6)
+            local_api.sync_moderation()
+            if store.get(meta.page_id) is not None and store.get(meta.page_id).moderated_at is not None:
+                self._json(403, {"error": {"code": "page_moderated", "message": MODERATED_MESSAGE}})
+                return
+            if not allowed:
+                self._json(403, {"error": {"code": "pages_public_not_allowed",
+                                           "message": "pages publiques réservées aux abonnés et comptes vérifiés"}})
+                return
+            index = body.get("index", False) if isinstance(body, dict) else False
+            if not isinstance(index, bool):
+                self._json(400, {"error": {"message": "index : booléen"}})
+                return
+            try:
+                with tenant_scope(tenant_of_thread(meta.thread_id)):
+                    card = request_publish(approvals, store, meta, index=index, by=LOCAL_OWNER)
+            except PageError as e:
+                if str(e) == PASSWORD_FIELD_CODE:
+                    from nokker.approvals import rule_labels as _rl
+                    from nokker.pages.store import password_field_message
+
+                    self._json(409, {"error": {"code": PASSWORD_FIELD_CODE,
+                                               "message": password_field_message(_rl.current_lang())}})
+                    return
                 self._json(409, {"error": {"code": "local_page", "message": str(e)}})
                 return
             self._json(202, {"approval_id": card.id, "strength": card.strength, "rule": card.rule,
@@ -4472,7 +5169,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 version = int((q.get("v") or ["0"])[0]) or None
             except ValueError:
                 version = None
-            found = store.read(meta.page_id, version)
+            found = store.read(meta.page_id, version, self.headers.get("Accept-Language"), notice=not download)
             if found is None:
                 self._json(404, {"error": {"message": "not found"}})
                 return
@@ -4499,7 +5196,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             `GET /v1/local/preview/{id}/{exp}.{sig}/…` : la requête est rejouée DANS le bac à sable du processus
             (aucun port publié sur l'hôte), servie avec la CSP `sandbox` des pages. En local seulement : par la
             passerelle, l'aperçu n'existe pas (404), comme une page privée pour un inconnu."""
-            from nokker.pages.store import PAGE_HEADERS
+            from nokker.pages.store import PREVIEW_HEADERS
             from nokker.tools.processes import ProcessError
 
             relayed = self._via_relay()
@@ -4539,7 +5236,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
             base = f"/v1/local/preview/{m.group(1)}/{m.group(2)}"
             self.send_response(status)
-            for k, v in PAGE_HEADERS.items():
+            for k, v in PREVIEW_HEADERS.items():
                 if k != "Content-Type":
                     self.send_header(k, v)
             self.send_header("Content-Type", re.sub(r"[\r\n]", "", ctype)[:200])
@@ -4928,6 +5625,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self._write_chunk(f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode())
 
         def _json(self, status: int, obj: dict[str, Any]) -> None:
+            obj = bubble_kinds.adapt(obj, bubble_kinds.announced(getattr(self, "headers", None)))  # un kind que le client n'annonce pas : message de repli
             body = json.dumps(obj, ensure_ascii=False).encode()
             try:
                 self.send_response(status)
@@ -4968,6 +5666,42 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 if session is not None:
                     sender = session.user
             return (sender is not None), sender
+
+        def _turn_origin(self) -> str:
+            """Origine du tour (`person` | `headless`), dérivée du JUSTIFICATIF vérifié, jamais d'un en-tête déclaré
+            (nokker/tenancy/origin.py). Même ordre de preuves que `_authenticate`."""
+            from nokker.tenancy import origin as origin_mod
+
+            auth = self.headers.get("Authorization", "")
+            token = auth[7:].strip() if auth.startswith("Bearer ") else ""
+            if not token:
+                return origin_mod.PERSON
+            surface = self_context_mod.normalize_surface(self.headers.get("X-Nokker-Surface"))
+            if local_api is not None and not self._via_relay() and local_api.is_local_token(auth):
+                return origin_mod.for_local_token(surface)  # jeton local : interactif (cli, acp, vscode) = personne, sinon headless
+            if token in api_keys:  # clé Bearer statique : headless, sauf libellé de config (`api_key_origin`, par identité)
+                return origin_mod.norm(getattr(kernel, "api_key_origin", {}).get(api_keys[token], origin_mod.HEADLESS))
+            if local_api is not None and self._via_relay() and local_api.relayed_owner(auth) is not None:
+                return origin_mod.PERSON  # le propriétaire, par la passerelle : une personne sur le web
+            if local_api is not None and not self._via_relay() and local_api.access_sessions is not None \
+                    and local_api.access_sessions.verify(token):
+                return origin_mod.PERSON  # session d'accès du web local
+            if approvals is not None:
+                session = approvals.verify_session(token)
+                if session is not None:
+                    try:
+                        if not approvals.has_device(session.device_id):
+                            # Défense en profondeur : une session vivante dont l'appareil n'existe plus (supprimé, base reprise) n'est PAS
+                            # une personne ; `device_kind` rendrait `person` pour un appareil inconnu, contrat inchangé pour les autres appelants.
+                            raise LookupError("appareil de la session introuvable")
+                        return origin_mod.norm(approvals.device_kind(session.device_id))
+                    except Exception as e:  # noqa: BLE001 — une question de quota ne coupe JAMAIS un tour (repli : `headless`, voir plus bas)
+                        cause = type(e).__name__
+                        if cause not in _origin_warned:  # une fois par cause et par processus
+                            _origin_warned.add(cause)
+                            logger.warning("origine du tour : nature de l'appareil illisible (%s) : headless", cause)
+                        return origin_mod.HEADLESS  # la classe la plus RESTRICTIVE : un échec n'ouvre jamais une porte de contournement du quota
+            return origin_mod.PERSON
 
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", 0) or 0)
@@ -5059,7 +5793,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self.wfile.write(body)
 
         def do_GET(self) -> None:
-            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path)  # libellés des cartes
+            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path, self.headers.get("X-Nokker-Lang"),
+                                              self.headers.get("X-Nokker-Surface"))  # libellés des cartes
             path = urlparse(self.path).path
             if self._glance_gate("GET", path):  # jeton glance : sa seule lecture, 403 ailleurs
                 return
@@ -5073,6 +5808,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
             if path == "/v1/me/egress/hosts":  # pages par le téléphone (P11) : liste d'hôtes de la personne
                 self._egress_hosts("GET")
+                return
+            if path == "/v1/me/notifications":  # réglage de compte « notifications de fin » (docs/NOTIFY-RULES.md)
+                self._notify_settings("GET")
                 return
             m = _RE_PUBLIC_SHARE.match(path)
             if m and shares is not None:  # lien partagé : public, sans connexion (nokker/threads/shares.py)
@@ -5110,7 +5848,11 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 if ledger is None:
                     self._json(404, {"error": {"message": "ledger non configuré"}})
                     return
-                body = render_metrics(ledger).encode()
+                from nokker.tenancy import usage_stats as _us
+
+                usage_lines = _us.render_metrics(getattr(kernel.limits, "stats", None), datetime.now(timezone.utc).date()) \
+                    if kernel.limits is not None else ""  # comptes distincts du jour : nombres seulement, jamais un identifiant
+                body = (render_metrics(ledger) + usage_lines).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; version=0.0.4")
                 self.send_header("Content-Length", str(len(body)))
@@ -5131,6 +5873,14 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
             if onboarding_http.handle(self, "GET", self.path):  # chemin COMPLET : ?t= et ?lang= y sont
                 return
+            if files_http.enabled() and files_http.is_path(path) and "t=" in urlparse(self.path).query:
+                # Téléchargement par lien SIGNÉ (2 min, un seul fichier) : aucune session (iOS), le jeton nomme le compte ; locataire du compte
+                def _files_scope(acc: str) -> Any:
+                    account = tenancy.account(acc) if is_account(acc) and tenancy is not None else None
+                    return tenant_scope(account.tenant_id) if account is not None and account.status == "active" else None
+
+                if files_http.serve_link(self, path, urlparse(self.path).query, _files_scope):
+                    return
             if path.startswith("/v1/connectors") or path in ("/v1/account", "/v1/account/usage") \
                     or (team_http.enabled() and team_http.is_team_path(path)) \
                     or (packs_http.enabled() and packs_http.is_packs_path(path)) \
@@ -5147,6 +5897,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     or (presence_http.enabled() and presence_http.is_presence_path(path)) \
                     or account_http.matches(path) or byok_http.matches(path) \
                     or (persona_http.enabled() and persona_http.is_path(path)) \
+                    or (files_http.enabled() and files_http.is_path(path)) \
                     or (_nina_live_on() and _RE_NINA_LIVE.match(path) is not None) \
                     or (path.startswith("/v1/billing/") and billing_http.service() is not None):
                 self._account_route("GET", path)
@@ -5159,6 +5910,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
 
             if guide_http.enabled() and guide_http.is_guide_path(path):  # Guide (docs/GUIDE.md), drapeau `guide`
                 self._guide_route("GET", path, {})
+                return
+            if first_steps_http.enabled() and first_steps_http.is_first_steps_path(path):  # docs/GUIDE.md §10
+                self._first_steps_route("GET", path, {})
                 return
 
             if path == "/v1/speech":  # « Écouter » : capacité (docs/VOICE.md §7)
@@ -5403,6 +6157,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
 
             if path == "/v1/devices":
+                approvals.recovery_sweep(sender)  # une récupération échue s'applique au premier usage
                 self._json(200, [device_to_json(d) for d in approvals.list_devices(user=sender)])
                 return
 
@@ -5514,6 +6269,10 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 self._json(409, {"error": {"message": "version périmée", "current_version": e.current}})
             elif isinstance(e, (ThreadNotFound, BubbleNotFound)):
                 self._json(404, {"error": {"message": str(e) or "not found"}})
+            elif isinstance(e, TierUnavailable):
+                self._json(409, {"error": {"code": "tier_unavailable", "message": str(e), "available": e.available}})
+            elif isinstance(e, ThreadPinned):
+                self._json(409, {"error": {"code": "pinned", "message": "fil épinglé : il ne se supprime pas"}})
             elif isinstance(e, (ThreadForbidden, BubbleForbidden)):
                 self._json(403, {"error": {"message": str(e) or "forbidden"}})
             else:
@@ -5633,6 +6392,38 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     return
             self._json(200, out)
 
+        def _notify_settings(self, method: str) -> None:
+            """`GET|PUT /v1/me/notifications {turn_done: bool}` → 200 {turn_done} (défaut true). Session d'un compte `us_…`
+            (404 sur Lokkal et pour une identité qui n'est pas un compte), 401 sans session, 400 `bad_request` si le corps
+            n'est pas exactement `{"turn_done": <booléen>}`. Ne règle que les FINS ; « en attente d'accord » reste envoyé."""
+            sender = self._resolve_identity({})
+            if sender is None:
+                self._json(401, {"error": {"code": "unauthorized", "message": "unauthorized"}})
+                return
+            if local_api is not None or not is_account(sender):
+                self._json(404, {"error": {"code": "not_found", "message": "not found"}})
+                return
+            tid = self._tenant_for(sender)
+            if tid is None:
+                return
+            with tenant_scope(tid):
+                acc = tenancy.account(sender)
+                if acc is None:
+                    self._json(404, {"error": {"code": "not_found", "message": "not found"}})
+                    return
+                if method == "PUT":
+                    body = self._read_json_body()
+                    if not isinstance(body, dict) or set(body) != {"turn_done"} or not isinstance(body["turn_done"], bool):
+                        self._json(400, {"error": {"code": "bad_request",
+                                                   "message": "corps attendu : {\"turn_done\": true|false}"}})
+                        return
+                    if acc.notify_turn_done != body["turn_done"]:
+                        acc = tenancy.set_notify_turn_done(sender, body["turn_done"])
+                    if acc is None:
+                        self._json(404, {"error": {"code": "not_found", "message": "not found"}})
+                        return
+            self._json(200, {"turn_done": acc.notify_turn_done})
+
         def _capabilities(self) -> None:
             sender = self._resolve_identity({})
             if sender is None:
@@ -5670,8 +6461,11 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 cap = {**cap, "available": False, "reason": "terms_outdated"}
             self._json(200, cap)
 
-        def _speech_error(self, status: int, code: str, retry_after: int | None = None) -> None:
-            body = json.dumps({"error": {"code": code}}).encode()
+        def _speech_error(self, status: int, code: str, retry_after: int | None = None, lang: str | None = None) -> None:
+            err: dict[str, Any] = {"code": code}
+            if code == voice_class_gate_mod.REFUSED_CODE:  # la personne lit « lecture indisponible pour ce message » (jamais le texte)
+                err["message"] = _pick_text(voice_class_gate_mod.UNAVAILABLE, lang)
+            body = json.dumps({"error": err}).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -5706,7 +6500,12 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             pers = persona_mod.service()  # la voix de « Ton Nokker » ; le titulaire local de Lokkal aussi (local-owner)
             voice = (pers.provider_voice(str(sender), lang or "fr")
                      if pers is not None and _persona_owner(sender, local_api is not None) else None)
-            key = (current_tenant() or "", session_id, seq, lang or "", str(voice or ""), text)
+            try:  # AVANT le cache : un audio déjà synthétisé ne ressort pas pour un texte qui ne peut plus partir ni être lu
+                svc.check_class(None, text)
+            except voice_web.SpeechError as e:
+                self._speech_error(e.status, e.code, e.retry_after, lang)
+                return
+            key = (current_tenant() or "", session_id, seq, lang or "", str(voice or ""), text, svc.class_tag(None))
             with _NARRATION_LOCK:
                 cached = _NARRATION_CACHE.get(key)
                 if cached is not None:
@@ -5760,17 +6559,17 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if timed:  # avatar parlant (V6) : audio entier + mots horodatés, en JSON
                 try:
                     out = svc.timed(account=str(sender), tenant=current_tenant(), reply=turn.reply, lang=lang,
-                                    scope=scope, voice=voice)
+                                    scope=scope, voice=voice, thread_id=thread_id)
                 except voice_web.SpeechError as e:
-                    self._speech_error(e.status, e.code, e.retry_after)
+                    self._speech_error(e.status, e.code, e.retry_after, lang)
                     return
                 self._json_private(200, out)
                 return
             try:
                 chunks = svc.open(account=str(sender), tenant=current_tenant(), reply=turn.reply, lang=lang,
-                                  scope=scope, voice=voice)
+                                  scope=scope, voice=voice, thread_id=thread_id)
             except voice_web.SpeechError as e:
-                self._speech_error(e.status, e.code, e.retry_after)
+                self._speech_error(e.status, e.code, e.retry_after, lang)
                 return
             self.protocol_version = "HTTP/1.1"
             self.send_response(200)
@@ -5800,6 +6599,21 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
             with tenant_scope(tid):
                 guide_http.handle(self, method, path, body, sender, tid)
+
+        def _first_steps_route(self, method: str, path: str, body: dict[str, Any]) -> None:
+            """`/v1/first-steps*` (docs/GUIDE.md §10) : compte `us_…` vérifié, dans son locataire."""
+            sender = self._resolve_identity(body)
+            if sender is None:
+                self._json(401, {"error": {"message": "unauthorized"}})
+                return
+            if not is_account(sender):
+                self._json(404, {"error": {"code": "not_found", "message": "not found"}})
+                return
+            tid = self._tenant_for(sender)
+            if tid is None:
+                return
+            with tenant_scope(tid):
+                first_steps_http.handle(self, method, path, sender)
 
         def _goal_route(self, method: str, tid: str, action: str | None, body: dict[str, Any], sender: str) -> None:
             """`GET|POST /v1/threads/{id}/goal[/stop|resume|freeze]` (docs/OUTCOMES-GOAL.md) : membres du fil
@@ -5902,7 +6716,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 code_ids: frozenset[str] = frozenset()
                 if local_api is not None and getattr(local_api, "code", None) is not None:
                     try:
-                        code_ids = frozenset((local_api.code.sessions() or {}).keys())
+                        code_ids = local_api.code_thread_ids()  # sessions à rouvrir comprises (redémarrage)
                     except Exception:  # noqa: BLE001 — sans la liste, canal `api`
                         code_ids = frozenset()
                 try:
@@ -5949,10 +6763,32 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     if members is not None and not isinstance(members, list):
                         raise ThreadError("members doit être une liste")
                     title = body.get("title")
+                    pinned = body.get("pinned")
+                    if pinned is not None and not isinstance(pinned, bool):
+                        raise ThreadError("pinned doit être un booléen")
                     t = hub.patch_thread(tid, sender, title=str(title) if title is not None else None,
-                                         members=[str(x) for x in members] if members is not None else None)
+                                         members=[str(x) for x in members] if members is not None else None,
+                                         pinned=pinned)
                     self._json(200, hub.thread_json(t))
                     return
+            m = _RE_THREAD_TIER.match(path)
+            if m and method == "PUT":
+                # Palier du fil : Auto / Ship / Deep, PROPRIÉTAIRE seulement (403), 400 palier inconnu ou fil sans choix possible
+                # (sous-agent, passage d'agent), 409 palier non disponible (avec la liste). Émet `thread.tier`.
+                from nokker.route import thread_tier
+
+                tid = sid(m.group(1))
+                hub.require_member(tid, sender)
+                if local_api is not None and not self._owner_scope():
+                    raise ThreadForbidden("le palier du fil se choisit depuis la machine ou son propriétaire")
+                try:
+                    choice = thread_tier.normalize(body.get("tier"))
+                except ValueError as e:
+                    raise ThreadError(str(e)) from None
+                t = hub.set_thread_tier(tid, sender, choice)
+                self._json(200, {"thread_id": tid, "tier_choice": thread_tier.choice_label(t.tier_choice),
+                                 "tier_available": hub.tier_available(t) if hub.tier_available is not None else []})
+                return
             m = _RE_PHONE_FETCH.match(path)
             if m and method == "POST":
                 self._phone_fetch(sid(m.group(1)), body, sender)
@@ -6161,7 +6997,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self._json(200, body_out)
 
         def do_PUT(self) -> None:
-            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path)  # libellés des cartes
+            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path, self.headers.get("X-Nokker-Lang"),
+                                              self.headers.get("X-Nokker-Surface"))  # libellés des cartes
             path = urlparse(self.path).path
             if self._local_route("PUT", path):
                 return
@@ -6174,11 +7011,17 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if path == "/v1/me/egress/hosts":  # pages par le téléphone (P11) : liste d'hôtes de la personne
                 self._egress_hosts("PUT")
                 return
+            if path == "/v1/me/notifications":  # réglage de compte « notifications de fin » (docs/NOTIFY-RULES.md)
+                self._notify_settings("PUT")
+                return
             if path.startswith("/v1/mirror/pages/") and cloud_http.handle(self, "PUT", path):  # pages copiées (§7.23)
                 return
             if plan_http.handle(self, "PUT", path):  # livraison du brief (§7.18.5), drapeau `plan`
                 return
             if code_http.handle(self, "PUT", path):  # identifiants de forge des sessions de code (§7.28)
+                return
+            if hub is not None and _RE_THREAD_TIER.match(path):  # palier choisi pour le fil (docs/THREAD-TIER.md)
+                self._bubbles_route("PUT", path, self._read_json_body())
                 return
             if path.startswith("/v1/connectors") or path == "/v1/account/consent" \
                     or (team_http.enabled() and team_http.is_team_path(path)) \
@@ -6364,6 +7207,10 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                             hub.require_member(scoped_thread_id(current_tenant(), thread), account.account_id)
                         except Exception:  # noqa: BLE001 — fil inconnu ou d'un autre : comme s'il n'existait pas
                             raise nina_live_mod.NinaLiveError(404, "thread_not_found") from None
+                    # Nina en direct = voix ET dictée chez ElevenLabs : un fil non `standard` (ou sans classe connue) n'y va pas
+                    if not voice_class_gate_mod.for_kernel(kernel).dictation_ok(
+                            scoped_thread_id(current_tenant(), thread or nina_live_mod.THREAD)):
+                        raise nina_live_mod.NinaLiveError(403, voice_class_gate_mod.DICTATION_REFUSED)
                     self._json_private(201, svc.open(account.account_id, thread))
                 elif m.group(2) and method == "POST":
                     self._json_private(200, svc.end(account.account_id, m.group(2)))
@@ -6395,8 +7242,11 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if tid is None:
                 return
             with tenant_scope(tid):
-                self._chat_completions(account, tid, session=svc.live_thread(account), channel=RELAY_CHANNEL,
-                                       voice=True)
+                live = svc.live_thread(account)
+                if not voice_class_gate_mod.for_kernel(kernel).dictation_ok(scoped_thread_id(tid, live)):
+                    self._json(403, {"error": {"code": voice_class_gate_mod.DICTATION_REFUSED}})  # jamais le contenu
+                    return
+                self._chat_completions(account, tid, session=live, channel=RELAY_CHANNEL, voice=True)
 
         def _json_private(self, status: int, obj: dict[str, Any]) -> None:
             """JSON qui porte de l'audio ou un texte du compte : jamais en cache intermédiaire."""
@@ -6448,7 +7298,13 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 if wait:
                     self._speech_error(429, "glance_speech_rate", wait)
                     return
-                got = _BRIEF_SPEECH.cached(device.id, run.id)
+                try:  # AVANT le cache (même règle que la narration) ; fil inconnu : refus sous une politique armée
+                    speech.check_class(None, summary)
+                except voice_web.SpeechError as e:
+                    self._speech_error(e.status, e.code, e.retry_after)
+                    return
+                brief_key = f"{run.id}|{speech.class_tag(None)}"  # la classe fait partie de la clé du cache
+                got = _BRIEF_SPEECH.cached(device.id, brief_key)
                 if got is None:
                     acc = device.account_id
                     lang = (getattr(tenancy.account(acc), "lang", None) if is_account(acc) else None) or "fr"
@@ -6459,7 +7315,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     except voice_web.SpeechError as e:
                         self._speech_error(e.status, e.code, e.retry_after)
                         return
-                    _BRIEF_SPEECH.remember(device.id, run.id, got)
+                    _BRIEF_SPEECH.remember(device.id, brief_key, got)
             self._json_private(200, got)
 
         def _ambient_member(self, account: Any) -> Any:
@@ -6536,10 +7392,22 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                                 block = None
                             if block is not None:
                                 usage = {**usage, "household": block}
+                        if usage.get("plan") is None:  # champ jamais rempli avant le 06.12 : le palier ACTIF du compte, sinon celui de son foyer
+                            plan = None
+                            try:
+                                svc_b = billing_http.service()
+                                plan = svc_b.active_plan(tid) if svc_b is not None else None
+                            except Exception:  # noqa: BLE001 — l'usage reste servi sans le nom du palier
+                                logger.warning("palier du compte illisible pour l'usage", exc_info=True)
+                            plan = plan or ((usage.get("household") or {}).get("plan"))
+                            if plan:
+                                usage = {**usage, "plan": plan}
                         self._json(200, usage)
                 elif account_http.route(self, method, path, account, tid):
                     pass
                 elif persona_http.handle(self, method, path, account, tid):  # « Ton Nokker » (V6)
+                    pass
+                elif files_http.handle(self, method, path, account, tid):  # fichiers à télécharger (docs/FILE-OFFER.md)
                     pass
                 elif _nina_live_on() and _RE_NINA_LIVE.match(path):  # Nina en direct (V6 live)
                     self._nina_live_route(method, path, account)
@@ -6610,7 +7478,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self._json(200, onboarding_http.account_view(acc))
 
         def do_PATCH(self) -> None:
-            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path)  # libellés des cartes
+            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path, self.headers.get("X-Nokker-Lang"),
+                                              self.headers.get("X-Nokker-Surface"))  # libellés des cartes
             path = urlparse(self.path).path
             if self._local_route("PATCH", path):
                 return
@@ -6647,6 +7516,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return  # filtrage par membre (docs/BUBBLES.md §6)
             if "approval" in payload and isinstance(payload["approval"], Approval):
                 payload["approval"] = approval_to_json(payload["approval"])
+            payload = bubble_kinds.adapt(payload, bubble_kinds.announced(self.headers))  # SSE : même négociation que les listes
             self._write_chunk(f"id: {ev.id}\nevent: {ev.event_type}\ndata: "
                              f"{json.dumps(payload, ensure_ascii=False)}\n\n".encode())
 
@@ -6662,7 +7532,28 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self._begin_stream(200)
             self.end_headers()
             q = events.subscribe()
+            watch_token = ""
+            watched = None
+            app_presence = None
             try:
+                # Révocation : si le flux a été ouvert avec un jeton de SESSION, il est revérifié à chaque battement (15 s) et coupé dès que
+                # la session ou son appareil a disparu ; les autres justificatifs (clé, jeton local, passerelle) ne changent pas.
+                auth_h = self.headers.get("Authorization", "")
+                sess_token = auth_h[7:].strip() if auth_h.startswith("Bearer ") else ""
+                if sess_token and approvals is not None:
+                    try:
+                        if approvals.verify_session(sess_token) is not None:
+                            session_watch.add(sess_token)
+                            watch_token = sess_token
+                    except Exception:  # noqa: BLE001 — base indisponible à l'instant : ce flux n'est pas surveillé, il n'est jamais coupé pour autant
+                        logger.warning("flux %s : session non vérifiable à l'ouverture, flux non surveillé", "/v1/events")
+                # Présence « dans l'application » (nokker/presence/app.py) : un flux d'application web ou mobile ouvert, pas
+                # celui du terminal ni d'un éditeur ; sert à ne pas sonner la fin d'une session à qui est déjà dans l'appli.
+                app_presence = app_presence_mod.service()
+                if app_presence is not None and sender is not None and is_account(sender) \
+                        and self_context_mod.normalize_surface(self.headers.get("X-Nokker-Surface")) not in ("cli", "acp", "vscode"):
+                    watched = str(sender)
+                    app_presence.opened(watched)
                 if last_event_id_raw:
                     try:
                         last_event_id = int(last_event_id_raw)
@@ -6671,19 +7562,29 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     for ev in events.replay_since(last_event_id):
                         self._write_event(ev, sender)
                 while True:
+                    if watch_token and session_watch.revoked(watch_token):  # lecture mémoire : le flux ne touche jamais la base
+                        self.wfile.write(b"0\r\n\r\n")  # fin de flux propre ; sa reconnexion est refusée (401)
+                        break
                     try:
-                        ev = q.get(timeout=15)
+                        ev = q.get(timeout=min(15.0, STREAM_REVALIDATE_S))
                     except queue.Empty:
                         self._write_chunk(b": keep-alive\n\n")
+                        if watched is not None:
+                            app_presence.beat(watched)
                         continue
                     self._write_event(ev, sender)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             finally:
                 events.unsubscribe(q)
+                if watch_token:
+                    session_watch.remove(watch_token)
+                if watched is not None:
+                    app_presence.closed(watched)
 
         def do_POST(self) -> None:
-            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path)  # libellés des cartes
+            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path, self.headers.get("X-Nokker-Lang"),
+                                              self.headers.get("X-Nokker-Surface"))  # libellés des cartes
             path = urlparse(self.path).path
             if self._local_route("POST", path):
                 return
@@ -6745,6 +7646,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                         or (presence_http.enabled() and presence_http.is_presence_path(path)) \
                         or account_http.matches(path) or path == "/v1/account/terms" or byok_http.matches(path) \
                         or (persona_http.enabled() and persona_http.is_path(path)) \
+                        or (files_http.enabled() and files_http.is_path(path)) \
                         or (_nina_live_on() and _RE_NINA_LIVE.match(path) is not None) \
                         or payments_http.is_payments_post_path(path) \
                         or (path.startswith("/v1/billing/") and billing_http.service() is not None):
@@ -6763,6 +7665,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     return
                 if guide_http.enabled() and guide_http.is_guide_path(path):  # Guide (docs/GUIDE.md), drapeau `guide`
                     self._guide_route("POST", path, self._read_json_body())
+                    return
+                if first_steps_http.enabled() and first_steps_http.is_first_steps_path(path):  # docs/GUIDE.md §10
+                    self._first_steps_route("POST", path, self._read_json_body())
                     return
                 if hub is not None and path.startswith(("/v1/threads", "/v1/bubbles")):
                     self._bubbles_route("POST", path, self._read_json_body())
@@ -6942,8 +7847,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             req_lang = rule_labels_mod.request_lang()  # langue de la requête (`?lang=`, Accept-Language), sinon None
             inp = TurnInput(thread_id=thread_id, user_text=user_text, channel=channel, sender=sender, images=refs,
                             attached=attached, texts=device.records if device is not None else [],
-                            lang=req_lang, lang_recognized=req_lang is not None,
-                            surface=self_context_mod.normalize_surface(self.headers.get("X-Nokker-Surface")))
+                            lang=req_lang, lang_recognized=req_lang is not None, ui_lang=rule_labels_mod.ui_lang(),
+                            surface=self_context_mod.normalize_surface(self.headers.get("X-Nokker-Surface")),
+                            origin=self._turn_origin())
             if getattr(kernel, "goals", None) is not None:
                 # `metadata.cli_control` (CLI : btw, goal_check, goal_continue, loop) : étiquette du tour, lue par les
                 # objectifs seulement (docs/OUTCOMES-GOAL.md). Drapeaux éteints : ignorée, comme par un noyau ancien.
@@ -6989,7 +7895,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
 
         def _run_turn(self, inp: TurnInput, sink: Any) -> Turn:
             if hub is not None:
-                with hub.thread_lock(inp.thread_id):
+                with hub.waiting(inp.thread_id), hub.thread_lock(inp.thread_id):
                     return kernel.run_turn(inp, sink) if sink is not None else kernel.run_turn(inp)
             return kernel.run_turn(inp, sink) if sink is not None else kernel.run_turn(inp)
 
@@ -7010,6 +7916,10 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
 
                 def reset(self) -> None:
                     events_q.put(("reset", None))
+
+                def thinking(self, state: str, call_index: int = 0) -> None:
+                    # « réfléchit… » : un état, jamais un texte (docs/CLIENT-API.md §Streaming)
+                    events_q.put(("thinking", (state, call_index)))
 
                 def reasoning(self, text: str, final: bool = False, call_index: int = 0) -> None:
                     # Appelé par le noyau seulement avec `host_reasoning_stream` : champ séparé, jamais `content`.
@@ -7055,6 +7965,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                         self._sse(_chunk({"content": value}))
                     elif kind == "reset":
                         self._sse(_chunk({}, nokker={"reset": True}))
+                    elif kind == "thinking":
+                        self._sse(_chunk({}, nokker={"thinking": {"state": value[0], "call_index": value[1]}}))
                     elif kind == "reasoning":
                         # Morceau en direct : `reasoning_delta` ; fin d'un appel : `reasoning` {call_index, text}, le
                         # texte complet qui remplace les morceaux de cet appel.
@@ -7268,6 +8180,99 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             with ExitStack() as scope:
                 self._approvals_post(path, body, scope)
 
+        def _device_strength_post(self, path: str, body: dict[str, Any], scope: ExitStack) -> bool:
+            """Routes d'ajout d'un appareil FORT (docs/APPROVALS.md §3.1ter). Rend vrai si `path` est l'une d'elles (réponse
+            envoyée). Jamais la seule session e-mail : co-signature d'un appareil fort, ou récupération différée de 24 h."""
+            assert approvals is not None
+            ip = self.client_address[0] if getattr(self, "client_address", None) else None
+            m = _RE_RECOVERY_CANCEL.match(path)
+            if m:
+                # Annulation : session du compte OU jeton à usage unique du mail. N'ouvre aucune session, ne confirme rien.
+                token = str(body.get("token", "")).strip() or None
+                sender = self._resolve_identity(body)
+                if sender is None and token is None:
+                    self._json(401, {"error": {"message": "unauthorized"}})
+                    return True
+                tid = self._tenant_for(sender) if sender is not None else None
+                if sender is not None and tid is None:
+                    return True
+                if tid is not None:
+                    scope.enter_context(tenant_scope(tid))
+                try:
+                    rec = approvals.recovery_cancel(m.group(1), user=sender, token=token, ip=ip)
+                except (ApprovalError, DeviceError) as e:
+                    self._json(404 if getattr(e, "code", "") == "not_found" else _approvals_error_status(e),
+                               {"error": {"message": str(e), "code": getattr(e, "code", "refused")}})
+                    return True
+                self._json(200, {"id": rec["id"], "state": rec["state"]})
+                return True
+            matched = (_RE_DEVICE_COSIGN_CHALLENGE.match(path) or _RE_DEVICE_COSIGN.match(path)
+                       or _RE_DEVICE_RECOVERY.match(path) or (path == "/v1/devices/recovery/code" and path))
+            if not matched:
+                return False
+            sender = self._resolve_identity(body)
+            if sender is None:
+                self._json(401, {"error": {"message": "unauthorized"}})
+                return True
+            tid = self._tenant_for(sender)
+            if tid is None:
+                return True
+            scope.enter_context(tenant_scope(tid))
+            codes = onboarding_http._codes
+            try:
+                if path == "/v1/devices/recovery/code":  # demande d'un code e-mail FRAIS pour cette opération
+                    acc = tenancy.account(sender) if tenancy is not None and hasattr(tenancy, "account") else None
+                    if codes is None or acc is None or not getattr(acc, "email", ""):
+                        self._json(404, {"error": {"message": "récupération non disponible pour ce compte"}})
+                        return True
+                    codes.start_recovery(sender, acc.email, getattr(acc, "lang", None) or "fr", ip)
+                    self._json(200, {"sent": True})
+                    return True
+                m = _RE_DEVICE_COSIGN_CHALLENGE.match(path)
+                if m:
+                    target = approvals.get_device(m.group(1))
+                    if target is None or target.user != sender:
+                        self._json(403, {"error": {"message": "cet appareil n'appartient pas à l'identité résolue"}})
+                        return True
+                    ch = approvals.cosign_challenge(m.group(1), str(body.get("approver_device_id", "")).strip())
+                    self._json(200, {"challenge": ch.canonical(), "nonce": ch.nonce, "exp": ch.exp})
+                    return True
+                m = _RE_DEVICE_COSIGN.match(path)
+                if m:
+                    target = approvals.get_device(m.group(1))
+                    if target is None or target.user != sender:
+                        self._json(403, {"error": {"message": "cet appareil n'appartient pas à l'identité résolue"}})
+                        return True
+                    wa = body.get("webauthn") if isinstance(body.get("webauthn"), dict) else {}
+                    device = approvals.cosign(m.group(1), str(body.get("approver_device_id", "")).strip(),
+                                              str(body.get("challenge", "")), wa, ip=ip)
+                    self._json(200, device_to_json(device))
+                    return True
+                m = _RE_DEVICE_RECOVERY.match(path)
+                if m:
+                    target = approvals.get_device(m.group(1))
+                    if target is None or target.user != sender:
+                        self._json(403, {"error": {"message": "cet appareil n'appartient pas à l'identité résolue"}})
+                        return True
+                    if codes is None or not codes.check_recovery(sender, str(body.get("email_code", ""))):
+                        approvals.log_device_event("recovery_refused", sender, m.group(1), ip=ip, detail="bad_code")
+                        self._json(401, {"error": {"message": "code invalide ou expiré", "code": "invalid_code"}})
+                        return True
+                    rec, _token = approvals.recovery_open(m.group(1), sender, ip=ip)
+                    self._json(201, {"id": rec["id"], "state": rec["state"], "effective_at": rec["effective_at"],
+                                     "device_id": rec["device_id"]})
+                    return True
+            except (ApprovalError, DeviceError) as e:
+                self._json(_approvals_error_status(e), {"error": {"message": str(e), "code": getattr(e, "code", "refused")}})
+                return True
+            except Exception as e:  # noqa: BLE001 — CodeError (429 …) de la limite d'envoi
+                status = getattr(e, "status", None)
+                if isinstance(status, int):
+                    self._json(status, {"error": {"message": str(e), "code": getattr(e, "code", "error")}})
+                    return True
+                raise
+            return False
+
         def _approvals_post(self, path: str, body: dict[str, Any], scope: ExitStack) -> None:
             assert approvals is not None
             if path == "/v1/devices":
@@ -7316,6 +8321,9 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     logger.warning("appareil web en attente pour %s : code %s (devices approve <code>)",
                                    sender, device.code)
                 self._json(201, device_to_json(device))
+                return
+
+            if self._device_strength_post(path, body, scope):
                 return
 
             m = _RE_DEVICE_CONFIRM.match(path)
@@ -7402,6 +8410,25 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                                  "window_s": knock_hub.config.approve.window_s})
                 return
 
+            m = _RE_APPROVAL_DISMISS.match(path)
+            if m:  # REFUS par la session du propriétaire, sans preuve d'appareil : jamais une approbation (BaseApprovals.dismiss)
+                sender = self._resolve_identity(body)
+                if sender is None:
+                    self._json(401, {"error": {"message": "unauthorized"}})
+                    return
+                tid = self._tenant_for(sender)
+                if tid is None:
+                    return
+                scope.enter_context(tenant_scope(tid))
+                try:
+                    decided = approvals.dismiss(m.group(1), sender)
+                except (ApprovalError, DeviceError) as e:
+                    self._json(_approvals_error_status(e), {"error": {"message": str(e)}})
+                    return
+                schedule_decision(decided, continue_rejected=True)  # même file par fil qu'un refus signé
+                self._json(200, approval_to_json(approvals.get(decided.id) or decided))
+                return
+
             m = _RE_APPROVAL_DECISION.match(path)
             if m:
                 sender = self._resolve_identity(body)
@@ -7475,7 +8502,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             self._json(404, {"error": {"message": "not found"}})
 
         def do_DELETE(self) -> None:
-            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path)  # libellés des cartes
+            rule_labels_mod.set_request_lang(self.headers.get("Accept-Language"), self.path, self.headers.get("X-Nokker-Lang"),
+                                              self.headers.get("X-Nokker-Surface"))  # libellés des cartes
             path = urlparse(self.path).path
             if self._local_route("DELETE", path):
                 return
@@ -7497,6 +8525,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     or (paper_http.enabled() and paper_http.is_paper_path(path)) \
                     or (famcal_http.enabled() and famcal_http.is_famcal_path(path)) \
                     or (projects_http.enabled() and projects_http.is_projects_path(path)) \
+                    or (files_http.enabled() and files_http.is_path(path)) \
                     or payments_http.is_payments_path(path):
                 self._account_route("DELETE", path)
                 return
@@ -7528,9 +8557,18 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 if device.user != sender:
                     self._json(403, {"error": {"message": "cet appareil n'appartient pas à l'identité résolue"}})
                     return
+                if is_deciding_device(device) and not any(
+                        d.id != device.id and is_deciding_device(d) for d in approvals.list_devices(sender)):
+                    # Garde-fou (QA 06.12) : révoquer le DERNIER appareil qui décide laisse le compte sans aucun moyen d'approuver une carte
+                    # forte (écriture de fichier, envoi, suppression). Refusé, sauf `?confirm=true` (l'écran d'avertissement du front).
+                    if (parse_qs(urlparse(self.path).query).get("confirm") or [""])[0].lower() != "true":
+                        self._json(409, {"error": {"code": "last_deciding_device",
+                                                   "message": "c'est le seul appareil qui décide des cartes fortes de ce compte"}})
+                        return
                 approvals.delete_device(device.id)
             self._json(200, {"deleted": True})
 
+    Handler.session_watch = session_watch  # type: ignore[attr-defined]  # exposée pour les tests (jetons surveillés, fil)
     return Handler
 
 
@@ -7796,11 +8834,13 @@ def lokkal_provider(config: NokkerConfig, base_url: str, api_key: str, model: st
 
 
 def _tier_runtime_extra(cfg: Any) -> dict[str, Any]:
-    """Délais (`timeout_s`, `total_budget_s`) et corps de réflexion (`reasoning_on_body`) d'un palier de la config, pour
+    """Délais (`timeout_s`, `total_budget_s`), échantillonnage (`sampling`) et corps de réflexion (`reasoning_on_body`) d'un palier de la config, pour
     les fournisseurs construits à la main (format openai) ; vide sans palier. Défauts = valeurs d'avant."""
     if cfg is None:
         return {}
     out: dict[str, Any] = {"timeout_s": float(cfg.timeout_s), "total_budget_s": float(cfg.total_budget_s)}
+    if getattr(cfg, "sampling", None):  # `tiers.<nom>.sampling` : perdu sur le chemin du lien du compte (panne silencieuse, 22.12)
+        out["sampling_body"] = dict(cfg.sampling)
     if getattr(cfg, "reasoning_on_body", None) is not None:
         out["reasoning_on_body"] = dict(cfg.reasoning_on_body)
     if getattr(cfg, "router", None) is not None:  # palier déclaré Router (ou non) : sinon déduit de l'hôte
@@ -7964,6 +9004,8 @@ def default_model_applier(config: NokkerConfig, kernel: Kernel, link_endpoint_fn
             if small.gate:
                 small_extra["gate"] = True
             small_extra.update(_tier_runtime_extra(small))
+            if swapped:  # modèle BYOK à la place du modèle du palier : l'échantillonnage du palier ne lui est pas destiné
+                small_extra.pop("sampling_body", None)
             kernel.providers[Tier.SMALL] = SokkanProvider(base_url=ep[0], api_key=ep[1], model=small_model,
                                                           vision=small.vision and not swapped, **small_extra)
             logger.info("lokkal : petit palier branché (%s%s)", small_model,
@@ -8034,6 +9076,47 @@ def reap_local_sandboxes(local_api: Any) -> int:
     return n
 
 
+def _install_graceful_stop(httpd: Any) -> Callable[[], None]:
+    """SIGTERM (arrêt du pod) : arrête la boucle d'écoute (`httpd.shutdown()`, depuis un autre fil) pour que le `finally` de `serve` ferme
+    ce qui doit l'être. Sans gestionnaire, Python meurt sur SIGTERM sans exécuter aucun `finally`. Hors fil principal (tests) : rien. Rend la
+    fonction qui remet l'ancien gestionnaire."""
+    import signal
+    import threading as _th
+
+    def stop(signum: int, frame: Any) -> None:
+        logger.info("arrêt demandé (signal %s)", signum)
+        _th.Thread(target=httpd.shutdown, name="sigterm-shutdown", daemon=True).start()
+
+    try:
+        previous = signal.signal(signal.SIGTERM, stop)
+    except (ValueError, OSError):  # pas le fil principal
+        return lambda: None
+
+    def restore() -> None:
+        try:
+            signal.signal(signal.SIGTERM, previous)
+        except (ValueError, OSError):
+            pass
+
+    return restore
+
+
+def _close_browser_pools(kernel: Any) -> int:
+    """Ferme les sessions du pool de navigateurs ouvertes par CE noyau (sources `BrowserPoolSource`, même sous l'enveloppe des portes de paiement)."""
+    from nokker.tools.browser_pool import BrowserPoolSource
+
+    n = 0
+    for src in getattr(getattr(kernel, "tools", None), "tester_sources", []) or []:
+        while src is not None and not isinstance(src, BrowserPoolSource):
+            src = getattr(src, "inner", None)
+        if src is not None:
+            try:
+                n += src.close_all()
+            except Exception:  # noqa: BLE001 — l'arrêt ne s'interrompt pas
+                logger.warning("pool : fermeture des sessions à l'arrêt en échec", exc_info=True)
+    return n
+
+
 def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
           ledger: LedgerBackend | None = None) -> None:
     config = config or load_config()
@@ -8050,28 +9133,10 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
     local_api = LocalApi.from_config(config.local, config.port) if config.local else None
     if local_api is not None and local_api.vault is not None:
         local_api.vault.startup_report()  # fournisseur choisi ; adresse OpenBao sans choix, coffre scellé : un avis
-    if local_api is not None:  # sessions de code : leur préfixe (le dossier, le bac à sable, les tests)
-        import dataclasses
+    if local_api is not None:  # sessions de code : leur préfixe (le dossier, le bac à sable, les tests) et le profil de l'opérateur
+        from nokker.local.prompt import lokkal_context_config
 
-        code_prefix = config.local.get("prefix_path") or str(Path(__file__).parent.parent / "prompts"
-                                                             / "prefix-lokkal-code.md")
-        if local_api.project_memory is not None:  # mémoire de projet (X1) : la règle « noter ce qu'on apprend »
-            from nokker.context.project_memory import code_prefix as _code_prefix
-
-            code_prefix = _code_prefix(code_prefix, project_memory=True)
-        by_model = config.local.get("prefix_by_model") or None
-        if by_model is not None:  # `local.prefix_by_model: {<id exact du modèle>: <chemin>}` : même transformation que `prefix_path`
-            if not isinstance(by_model, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in by_model.items()):
-                raise ValueError("local.prefix_by_model : {id de modèle: chemin} attendu")
-            if local_api.project_memory is not None:
-                by_model = {k: _code_prefix(v, project_memory=True) for k, v in by_model.items()}
-        from nokker.context.prefix_mode import declared_variants as _declared_variants
-
-        variants = _declared_variants(config.local.get("prefix_variants")) or None  # `local.prefix_variants: {nom: chemin}` (liste blanche)
-        if variants is not None and local_api.project_memory is not None:
-            variants = {k: _code_prefix(v, project_memory=True) for k, v in variants.items()}
-        config = dataclasses.replace(config, prefix_path=code_prefix, profile_path=None, prefix_by_model=by_model,
-                                     prefix_variants=variants)
+        config = lokkal_context_config(config, project_memory=local_api.project_memory is not None)
     config_mcp_names = [str(s.get("name") or "") for s in config.mcp_tool_servers]
     if local_api is not None:
         # Lot X16 : serveurs MCP ajoutés depuis une session (`mcp_server_add`, carte) et effets déclarés par les packs
@@ -8278,6 +9343,7 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
                                   if connector_store else None)
         jobs_src = configure_jobs(config, kernel, tenancy, lokkal=local_api is not None)
         configure_onboarding(config, tenancy, approvals)
+        start_recovery_sweeper(approvals)
         configure_account(config, kernel, approvals)
         kernel.account_lang = account_lang_of(tenancy)  # langue du compte pour les tours sans requête (objectifs, agents…)
         configure_billing(config, tenancy)
@@ -8303,6 +9369,7 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
             configure_connectors_multi(config, kernel, tenancy, approvals, connector_store, provider)
         if local_api is None:  # papiers du foyer : comptes de nokker.ai seulement
             configure_household_paper(config, kernel, tenancy)
+            configure_files(config, kernel, tenancy, hub)
         if local_api is None:  # calendrier familial : comptes de nokker.ai (après les papiers : PDF importés)
             configure_family_calendar(config, kernel, tenancy)
         if local_api is None:  # projets du foyer : après le foyer, les papiers et le calendrier familial (liens)
@@ -8314,13 +9381,27 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
             # propriétaire ; Telegram s'y ajoute dans configure_telegram (bot de la bêta).
             from nokker.cloud.notify import MachineNotifier
 
+            def _relay_card_known(tenant: str, machine_id: str, approval_id: str) -> bool:
+                relay = cloud_http._cloud.approvals_relay if cloud_http._cloud is not None else None  # lu à l'appel
+                return relay is not None and relay.card(tenant, machine_id, approval_id) is not None
+
+            from nokker.presence.app import AppPresence
+
+            app_presence_mod.configure(AppPresence())  # présence « dans l'application » : flux /v1/events ouverts
             cloud_http._cloud.notify_machine = MachineNotifier(hub=hub, tenancy=tenancy,
-                                                               app_url=cloud_http._cloud.links.base_url)
+                                                               app_url=cloud_http._cloud.links.base_url,
+                                                               card_known=_relay_card_known,
+                                                               app_present=app_presence_mod.service().is_present)
         if cloud_http._cloud is not None:  # skill « sessions Lokkal » (§6.4) pour les comptes liés : outil DESTRUCTIVE
-            from nokker.cloud.lokkal_session import LokkalSessionTools
+            from nokker.cloud.lokkal_session import LokkalSessionGates, LokkalSessionTools
 
             kernel.tools.tester_sources.append(LokkalSessionTools(links=cloud_http._cloud.links,
                                                                   signer=cloud_http._cloud.signer))
+            kernel.gates = LokkalSessionGates(inner=kernel.gates, links=cloud_http._cloud.links)
+            if approvals is not None:  # carte en attente d'une machine hors ligne : expirée (« machine hors ligne ») au lieu de rester affichée
+                from nokker.cloud.lokkal_session import lokkal_stale_reason
+
+                approvals.stale_reason = lokkal_stale_reason(cloud_http._cloud.links, tenancy)
             if cloud_http._cloud.handoffs is not None:
                 # Délégation par besoin (X21) : le modèle PROPOSE (outil READ), l'utilisateur accepte (bulle ou route) ;
                 # le résultat revient en bulle et dans le contexte du fil web.
@@ -8339,16 +9420,46 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
                 cloud_http._cloud.links.on_change = kernel.tools.forget
             kernel.tools.refresh()
         configure_feedback(config, kernel)
-        if hasattr(kernel.context, "self_context") and (local_api is not None or cloud_http._cloud is not None):
-            kernel.context.self_context = self_context_hook(local_api=local_api, cloud=cloud_http._cloud)
+        def _code_session_env(thread_id: str) -> dict[str, Any] | None:
+            svc = code_http.service()
+            sess = svc.session_for_thread(thread_id) if svc is not None else None
+            return {"dir": svc.cfg.mount, "mode": sess.mode} if sess is not None else None
+
+        if hasattr(kernel.context, "self_context") and (local_api is not None or cloud_http._cloud is not None
+                                                        or code_http.service() is not None):
+            kernel.context.self_context = self_context_hook(
+                local_api=local_api, cloud=cloud_http._cloud,
+                code_session=_code_session_env if local_api is None else None,  # cloud : le bac à sable de la session
+                models=lambda: model_line_mod.model_names_for(config))
         configure_telegram(config, tenancy, kernel, hub, approvals)
+        if local_api is None:  # Premiers pas : après Telegram (appairage), le foyer et les connecteurs
+            configure_first_steps(config, kernel, tenancy, hub, approvals)
+            configure_browser_control(config, hub, tenancy)  # après Telegram : la notification relit le bot
         configure_channels(config, tenancy, kernel, hub, approvals)  # Slack, WhatsApp : éteints par défaut
         configure_packs(config, kernel, hub, local=local_api is not None)
         if local_api is None:  # Lokkal : après ses portes (permissions), plus bas
             configure_learning(config, kernel, events, tenancy=tenancy)
             configure_long_memory(config, kernel, tenancy)  # après le foyer et la quarantaine
             configure_consolidation(config, kernel, tenancy, hub)  # après la mémoire longue
-        register_house_providers(home=home, home_watch=home_watch)  # agents de la salle Maison (si allumée)
+            configure_silent_episode_sweeper(config, kernel)  # épisodes d'un fil abandonné : capture sans attendre un tour
+
+        def _family_calendar_source() -> Any:
+            from nokker.household.famcal.tools import FamilyCalendarTools
+
+            return next((src for src in getattr(kernel.tools, "tester_sources", []) if isinstance(src, FamilyCalendarTools)), None)
+
+        def _paper_room_source() -> Any:
+            svc_paper = paper_http.service()
+            if svc_paper is None:
+                return None
+            from nokker.house.acl import resolve_member
+            from nokker.household.paper.room_tools import PaperRoomTools
+
+            return PaperRoomTools(service=svc_paper,
+                                  member_of=lambda acc: resolve_member(household_http.service(), acc))
+
+        register_house_providers(home=home, home_watch=home_watch, family_calendar=_family_calendar_source,
+                                 paper_room=_paper_room_source)  # agents de la salle Maison (si allumée)
         room = configure_house_room(config, kernel, events)  # après le foyer : portes des mineurs déjà posées
         configure_presence(config, kernel, events=events, hub=hub, approvals=approvals, agents=agents_hub, room=room)
         configure_guide(config, kernel, events=events, tenancy=tenancy)
@@ -8378,9 +9489,26 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
                 hub.producers.screen_state = lambda sid, _s=screens_svc: _s.bubble_state(_s.tenant(), sid)
                 screens_svc.on_change = hub.screen_changed
                 screens_svc.approvals = approvals
+    if local_api is not None and getattr(local_api, "atelier", None) is not None and hub is not None \
+            and getattr(local_api.atelier, "flow", None) is not None:
+        # Atelier (docs/ATELIER.md) : les essais s'affichent dans la bulle `task` (source atelier)
+        local_api.atelier.flow.open_bubble = lambda f: hub.task_flow_opened(f)
+        local_api.atelier.flow.update_bubble = hub.task_flow_update
+        # Code du script en direct (`task.code`, membres du fil) : nettoyé des secrets du noyau avant publication
+        local_api.atelier.code.emit = hub.host_event
+        local_api.atelier.code.scrub = kernel.invariants.scrub_output
+        kernel.atelier_live = local_api.atelier.live.on_event  # écriture en direct (core/live_input.py → task.code)
     if local_api is not None and getattr(local_api, "desktop", None) is not None:
         # Bureau (docs/DESKTOP.md) : carte forte d'inscription par le backend d'approbations du noyau.
         local_api.desktop.approvals = approvals
+        if hub is not None and getattr(local_api.desktop, "flow", None) is not None:
+            # Flux d'étapes (bulle `task`) : en mode virtual comme en mode session (pas seulement quand il y a des pas validés)
+            local_api.desktop.flow.open_bubble = lambda f: hub.task_flow_opened(f)
+            local_api.desktop.flow.update_bubble = hub.task_flow_update
+        from nokker.desktop import texts as _desktop_texts
+
+        kernel.guide_source = lambda tid, _f=local_api.desktop.flow: [  # consignes de la personne : messages `user` du tour
+            _desktop_texts.GUIDE_NOTE.format(text=g) for g in _f.take_guide(tid)] if _f is not None else []
         steps = local_api.desktop.steps
         if steps is not None:  # B2, mode session : pas validés à l'écran, tour de suite repris de P7b (§12.2)
             from nokker.cloud.phone_tools import PhoneFollow
@@ -8429,6 +9557,10 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
         kernel.approval_wait_s = max(0.0, float(config.local.get("approval_wait_s", 0) or 0))
         # Appel amont en flux même sans lecteur de jetons : `cancel {keep_partial: true}` a alors un partiel à garder (HOST-EMBED §10).
         kernel.stream_upstream = bool(config.local.get("stream_upstream", True))
+        # Morceaux de texte sur /v1/events (`turn.chunk`, `turn.thinking`) : additifs, le texte vient du MÊME caviardage que le SSE.
+        kernel.bus_chunks = bool(config.local.get("turn_chunks", True))
+        # Signal « réfléchit… » (SSE `nokker.thinking` ET bus `turn.thinking`) : réglage propre, vrai par défaut ; faux = comme avant le signal.
+        kernel.thinking_signal = bool(config.local.get("thinking_signal", True))
         # Fin sûre d'une chaîne de tours (hôte, docs/HOST-EMBED.md §5), éteints par défaut : plafond d'appels CUMULÉ de la
         # chaîne (suites de cartes comprises) et conclusion quand des tests reconnus passent après une écriture.
         kernel.chain_max_calls = int(config.local.get("chain_max_calls", 0))
@@ -8527,8 +9659,10 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
             # GO textuel : valable dans le bac à sable d'une session de code seulement (docker ou kubernetes, jamais le
             # backend « local », qui tourne sur l'hôte) ; ailleurs le destructif reste une carte forte.
             go_sandbox=lambda tid: local_api.code.backend != "local" and local_api.code.for_thread(tid) is not None,
-            session_tools=session_only_tools(bool(config.execute_code_enabled)))
+            session_tools=session_only_tools(bool(config.execute_code_enabled)) | {"terminal_secret_env"})
         perms = kernel.gates.permissions
+        # Enregistrement des sessions illisible (docs/HOST-EMBED.md §4.1) : plancher EN TÊTE, tout outil refusé sur le fil.
+        kernel.gates.floors.insert(0, local_api.session_floor)
         local_api.permissions = perms  # `GET|PUT /v1/local/sessions/{fil}/mode` (§7.4.10)
         if local_api.state_dir is not None:  # le mode d'une session survit au redémarrage (docs/HOST-EMBED.md §10)
             perms.modes_path = Path(local_api.state_dir) / "session-modes.json"
@@ -8588,6 +9722,15 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
             return {"hooks": local_api.hooks.open_session(thread_id, cwd)} if local_api.hooks is not None else None
 
         local_api.on_session_open = on_session_open
+        # Caviardage OBLIGATOIRE des lectures sans carte du terminal et de `ssh_run` (nokker/tools/read_output_guard.py) :
+        # le chemin du noyau (`redact_result`), appliqué par la source AVANT de rendre la sortie ; absent = cartes.
+        from nokker.tools.read_output_guard import tool_scrubber
+
+        _scrub_reads = tool_scrubber(getattr(kernel.invariants, "redact_result", None))
+        if getattr(local_api, "code", None) is not None:
+            local_api.code.scrubber = _scrub_reads
+        if getattr(local_api, "ssh", None) is not None:
+            local_api.ssh.scrubber = _scrub_reads
 
         def on_session_deny(thread_id: str, names: list[str]) -> None:
             # `deny_tools` : absents du catalogue du fil (registre) ET règle `deny` (refus net à l'exécution, sous-agents
@@ -8610,6 +9753,9 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
         if mcp_config_source is not None and hasattr(kernel.gates, "floors"):
             # Outils déclarés en lecture au nom d'écriture évidente : carte FORTE, qu'aucun mode ni règle ne lève.
             kernel.gates.floors.append(mcp_config_source.floor)
+        if getattr(local_api, "secret_env", None) is not None and hasattr(kernel.gates, "floors"):
+            # `terminal_secret_env` (`local.code.secret_env`) : carte FORTE à chaque appel, devant les permissions.
+            kernel.gates.floors.append(local_api.secret_env.floor)
         if local_api.ssh is not None:
             # Ops (lot X11, drapeau `local.ops`) : plancher par rôle devant les permissions, puis le journal d'audit
             # autour du registre ENTIER (hooks compris), donc de tout appel exécuté (tour, appel direct, carte
@@ -8618,6 +9764,7 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
 
             perms_gates = kernel.gates
             perms_gates.floors.append(local_api.ssh.floor)
+            local_api.ssh.known_secrets = lambda: getattr(kernel.invariants, "known", None)  # sorties de la session de diagnostic
             kernel.tools = AuditedTools(inner=kernel.tools, log=local_api.audit, scrub=kernel.invariants.scrub_output,
                                         describe=[local_api.ssh.describe], remote=frozenset(REMOTE_TOOLS))
             logger.info("lokkal : ops allumé (inventaire %s, journal %s)", local_api.ssh.hosts_path,
@@ -8687,6 +9834,8 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
         approvals.card_observer = hub
         hub.card_lookup = approvals.get  # recalage d'une bulle restée working (expiration non lue, mise à jour perdue)
     configure_host_api(config, kernel, local_api)
+    if local_api is not None:  # après `on_session_deny` et `session_budget` : contraintes des sessions persistées
+        local_api.restore_sessions()
     handler = make_handler(kernel, api_keys, ledger, approvals=approvals, events=events, open_api=config.dev_open_api,
                            telegram_bot_token=config.telegram_bot_token() or None, telegram_ids=config.telegram_ids,
                            hub=hub, previews=register_previews_routes(config), agents=agents_hub,
@@ -8801,7 +9950,8 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
         if events is not None:
             # Notifications sans contenu vers nokker.ai (docs/LOKKAL-PHONE.md §1.2 point 5, contrat C4) : fin de tour,
             # carte en attente, fin ou échec d'un passage d'agent ; 30/min, titre seulement si les fils sont en miroir.
-            from nokker.local.notify import MachineNotify
+            from nokker.local.notify import (DEFAULT_BURST_DELAY_S, DEFAULT_BURST_WINDOW_S, MachineNotify,
+                                             parse_burst_s, parse_min_turn_s, parse_notify_agent_done, parse_notify_turn_done)
 
             def _thread_title(tid: str) -> str | None:
                 t = hub.threads.get(tid) if hub is not None else None
@@ -8815,10 +9965,24 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
                 a = agents_hub.store.get(aid) if agents_hub is not None and aid else None
                 return getattr(a, "name", None) if a is not None else None
 
+            notify_min, notify_warning = parse_min_turn_s(config.local.get("notify_min_turn_s"))
+            if notify_warning:
+                logger.warning("notifications : %s", notify_warning)
+            notify_ends, w = parse_notify_turn_done(config.local.get("notify_turn_done"))
+            notify_agents, wa = parse_notify_agent_done(config.local.get("notify_agent_done"))
+            burst_window, w1 = parse_burst_s(config.local.get("notify_burst_window_s"), DEFAULT_BURST_WINDOW_S,
+                                             "notify_burst_window_s")
+            burst_delay, w2 = parse_burst_s(config.local.get("notify_burst_delay_s"), DEFAULT_BURST_DELAY_S,
+                                            "notify_burst_delay_s")
+            for warning in (w, wa, w1, w2):
+                if warning:
+                    logger.warning("notifications : %s", warning)
             local_api.notify = MachineNotify(
                 base_url=local_api.link.base_url if local_api.link else "https://app.nokker.ai", token=machine_token,
                 title_of=_thread_title, agent_name=_agent_name, is_agent_thread=_agent_thread,
-                mirrored=lambda: local_api.mirror is not None)
+                mirrored=lambda: local_api.mirror is not None, min_turn_s=notify_min,
+                notify_ends=notify_ends, notify_agents=notify_agents, burst_window_s=burst_window,
+                burst_delay_s=burst_delay)
             events.observers.append(local_api.notify.observe)
         if local_api.delegated is not None:
             # Tours des sessions déléguées par nokker.ai (X21) : leur réponse, et elle seule, repart vers le fil web
@@ -8830,16 +9994,21 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
         # quand la machine est liée (jeton relu à chaque passage), la preuve revient et se vérifie ICI, puis la carte
         # est appliquée par le même chemin que la décision locale.
         from nokker.approvals.notify import ChainNotifier
-        from nokker.local.remote_approvals import RemoteApprovals
+        from nokker.local.remote_approvals import RemoteApprovals, parse_relay_ttl
 
         setup = local_api.setup
+        relay_ttl, ttl_warning = parse_relay_ttl(config.local.get("remote_approvals_ttl_s"))
+        if ttl_warning:
+            logger.warning("approbations relayées : %s", ttl_warning)
         local_api.remote_approvals = RemoteApprovals(
             base_url=local_api.link.base_url if local_api.link else "https://app.nokker.ai", token=machine_token,
             account=lambda: setup.state.get("account"), approvals=approvals, apply=local_api.apply_decision,
-            scrub=kernel.invariants.scrub_output, decided_by=LOCAL_OWNER, state=setup.state, save=setup._save,
+            scrub=kernel.invariants.scrub_output, known=getattr(kernel.invariants, "known", None),
+            decided_by=LOCAL_OWNER, state=setup.state, save=setup._save,
             # Décision produit (26.10) : une carte approuvée dans la Mini App Telegram est acceptée sur attestation de
             # nokker.ai ; `local.remote_approvals_attested: false` la refuse (seule une passkey, vérifiée ici, décide).
-            attested=bool(config.local.get("remote_approvals_attested", True)),
+            attested=bool(config.local.get("remote_approvals_attested", True)), relay_ttl_s=relay_ttl,
+            standard=config.local.get("remote_approvals_standard") is True,
             # carte « à payer » own_card : passkey LOCALE, jamais déposée chez nokker.ai (docs/PAY-AGENT.md §11)
             local_only=lambda a: (pay := payments_http.service()) is not None and pay.local_passkey_ok(a))
         approvals.notifier = ChainNotifier((approvals.notifier, local_api.remote_approvals))
@@ -8870,10 +10039,13 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
             logger.info("objectifs : %d objectif(s) repris après redémarrage", n)
     httpd = ThreadingHTTPServer((config.host, config.port), handler)
     logger.info("nokker api: écoute sur %s:%d", config.host, config.port)
+    restore_sigterm = _install_graceful_stop(httpd)
     try:
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        _close_browser_pools(kernel)  # flux MCP et sessions du pool de navigateurs : pas d'orphelin après un redéploiement
+        restore_sigterm()
 
 
 __all__ = [

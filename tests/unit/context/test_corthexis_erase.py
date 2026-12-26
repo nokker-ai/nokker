@@ -28,7 +28,11 @@ def _index(root, thread: str, n: int = 2) -> None:
 
 
 @pytest.fixture
-def layout(tmp_path):
+def layout(tmp_path, monkeypatch):
+    # Isolation : le registre des effacements (`nokker.core.erasures`) est un cache de PROCESSUS ; un autre
+    # test du même travailleur qui efface TA y laissait sa trace et `index_episode` n'écrivait plus rien (0 au lieu de 6
+    # selon l'ordre de répartition). Ici, aucun compte n'est effacé avant le test.
+    monkeypatch.setattr("nokker.core.erasures.last", lambda key: 0)
     root = tmp_path / "session-memory"
     a = [f"{TA}:th_web", f"{TA}:th_web/sa-1", f"{TA}:tg_42"]
     b = [f"{TB}:th_web"]

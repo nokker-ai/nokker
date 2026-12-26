@@ -352,26 +352,28 @@ class ConnectorRelay:
     def listing(self, machine: Any) -> dict[str, Any]:
         from nokker.tenancy.context import tenant_scope
 
-        if self.grouped is not None:
-            with tenant_scope(machine.tenant):
+        # TOUTE la réponse est construite dans le scope de la machine : les sources d'un compte lisent le magasin (RLS)
+        # À LA DEMANDE, dans `specs()` ; hors du scope, `NoTenant` (prod 21.12 : une machine liée ne voyait plus ses
+        # connecteurs mail et agenda).
+        with tenant_scope(machine.tenant):
+            if self.grouped is not None:
                 srcs = self.grouped.grouped(machine.account)
                 boxes = self.grouped.catalog(machine.account)
-            out = []
-            for kind, src in srcs.items():
-                mine = [b for b in boxes if b.kind == kind]
-                first = mine[0] if mine else None
-                out.append({"id": kind, "kind": kind, "locality": "cloud", "state": "ok",
-                            "label": (first.address or first.label) if first else kind,
-                            "tools": [tool_view(s) for s in src.specs()]})
-            return {"connectors": out}
-        with tenant_scope(machine.tenant):
+                out = []
+                for kind, src in srcs.items():
+                    mine = [b for b in boxes if b.kind == kind]
+                    first = mine[0] if mine else None
+                    out.append({"id": kind, "kind": kind, "locality": "cloud", "state": "ok",
+                                "label": (first.address or first.label) if first else kind,
+                                "tools": [tool_view(s) for s in src.specs()]})
+                return {"connectors": out}
             found = self._sources(machine.account)
-        return {"connectors": [
-            {"id": kind, "kind": kind, "locality": "cloud",
-             "state": "broken" if src is None else ("ok" if cred.last_ok_at else "unverified"),
-             "label": _label(kind, cred.settings),
-             "tools": [] if src is None else [tool_view(s) for s in src.specs()]}
-            for kind, cred, src in found]}
+            return {"connectors": [
+                {"id": kind, "kind": kind, "locality": "cloud",
+                 "state": "broken" if src is None else ("ok" if cred.last_ok_at else "unverified"),
+                 "label": _label(kind, cred.settings),
+                 "tools": [] if src is None else [tool_view(s) for s in src.specs()]}
+                for kind, cred, src in found]}
 
     def call(self, machine: Any, connector_id: str, body: Any) -> tuple[int, dict[str, Any]]:
         """(statut HTTP, corps). Jamais d'exception : une erreur du connecteur est un résultat `is_error`."""

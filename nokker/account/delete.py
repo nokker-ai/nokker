@@ -12,11 +12,15 @@ RGPD art. 17).
 """
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 
+from nokker.core import erasures
 from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
 from nokker.tenancy.context import scoped_thread_id
+
+log = logging.getLogger("nokker.account.delete")
 
 ACCOUNT_CHANNEL = "account"
 ACTION = "account_delete"
@@ -50,6 +54,13 @@ def executor_action(tenancy: Any, cancel_subscriptions: Any = None) -> Any:
             raise PermissionError("la suppression ne peut être accordée que par le compte lui-même")
         if cancel_subscriptions is not None:
             cancel_subscriptions(acc.tenant_id)  # sinon Stripe facture un compte effacé (et `nokker erase` refuse)
+        gen = erasures.erase(account_id, acc.tenant_id)  # une capture ou un titre déjà en file n'écrit plus (nokker/core/erasures.py)
+        tomb = erasures.store()
+        if tomb is not None:  # effacement GÉNÉRAL persistant (nokker/memory/tombstones.py) : survit à un redémarrage
+            try:
+                tomb.tombstone(account_id, acc.tenant_id, None, None, time.time(), gen)
+            except Exception:  # noqa: BLE001 — la suspension, elle, doit passer : elle arrête déjà tout pour ce compte
+                log.warning("suppression du compte : pierre tombale non écrite", exc_info=True)
         tenancy.suspend_for_deletion(account_id, approval.id)
         return "compte suspendu, effacement dans les 24 h"
 

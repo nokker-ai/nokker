@@ -82,7 +82,8 @@ class TelegramNotifier:
             "web_app": {"url": f"{self.mini_app_url}?startapp={approval.id}"},
         }]]}
         for chat_id in self.chat_ids:
-            body = json.dumps({"chat_id": chat_id, "text": text, "reply_markup": keyboard}).encode("utf-8")
+            body = json.dumps({"chat_id": chat_id, "text": text, "reply_markup": keyboard,
+                               "link_preview_options": {"is_disabled": True}, "disable_web_page_preview": True}).encode("utf-8")
             req = urllib_request.Request(self._api_url("sendMessage"), data=body, method="POST",
                                          headers={"Content-Type": "application/json"})
             try:

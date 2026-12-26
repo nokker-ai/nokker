@@ -117,13 +117,20 @@ def _no_credentials(text: str) -> str:
     return re.sub(r"(://[^:/@\s]+):[^@\s]+@", r"\1:***@", text)
 
 
+# Description gelée (HPC, 23.12.2026) : « Lit le corps complet d'une note par son nom. » + la consigne de regroupement (empreinte
+# de la consigne ffbdef47…, de l'ensemble 79b761b8… ; tests/unit/memory/test_batch_hint.py).
+BATCH_HINT_NOTES = ("Si tu as besoin de plusieurs notes dont tu connais déjà le nom, demande-les toutes dans une même réponse, "
+                    "au lieu d'une par réponse.")
+MEMORY_GET_DESCRIPTION = "Lit le corps complet d'une note par son nom. " + BATCH_HINT_NOTES
+
+
 def _tool_specs(source: str) -> list[ToolSpec]:
     return [
         ToolSpec(name="memory_search", description="Cherche dans la mémoire long terme (notes).",
                   parameters={"type": "object", "properties": {"query": {"type": "string"},
                               "top_k": {"type": "integer"}}, "required": ["query"]},
                   effect=Effect.READ, core=True, source=source),
-        ToolSpec(name="memory_get", description="Lit le corps complet d'une note par son nom.",
+        ToolSpec(name="memory_get", description=MEMORY_GET_DESCRIPTION,
                   parameters={"type": "object", "properties": {"note_name": {"type": "string"}},
                               "required": ["note_name"]},
                   effect=Effect.READ, core=True, source=source),
@@ -150,6 +157,12 @@ class CorthexisMemory:
     token: str = ""
     score_threshold: float = RECALL_SCORE_THRESHOLD
     timeout_s: float = 20.0
+    # Rappel AVEC CORPS : quand le relais joint `body` aux premiers résultats de `memory_search`, les `recall_bodies` premières
+    # notes dont le score atteint `body_min_score` portent leur corps à la place de « description — extrait », dans une borne
+    # TOTALE de `body_token_budget` jetons (≈ 4 caractères le jeton). 0 = éteint : le rappel est celui d'avant.
+    recall_bodies: int = 0
+    body_min_score: float = 0.6
+    body_token_budget: int = 1500
     _headers_extra: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -172,7 +185,8 @@ class CorthexisMemory:
         except Exception:
             logger.warning("corthexis(mcp): memory_search indisponible", exc_info=True)
             return []
-        return _parse_mcp_recall(_rows_from_mcp_result(result), query, self.score_threshold)
+        return _parse_mcp_recall(_rows_from_mcp_result(result), query, self.score_threshold, bodies=self.recall_bodies,
+                                 body_min_score=self.body_min_score, body_token_budget=self.body_token_budget)
 
     def propose(self, thread_id: str, facts: list[str], provenance: str | None = None) -> None:
         _log_propose("corthexis(mcp)", thread_id, facts)
@@ -246,11 +260,17 @@ def _rows_from_mcp_result(result: Any) -> list[dict]:
     return out
 
 
-def _parse_mcp_recall(rows: list[dict], message: str, threshold: float) -> list[Recall]:
+CHARS_PER_TOKEN = 4
+
+
+def _parse_mcp_recall(rows: list[dict], message: str, threshold: float, *, bodies: int = 0, body_min_score: float = 0.6,
+                      body_token_budget: int = 1500) -> list[Recall]:
     """Applique la règle d'injection du hook de prod (`kept()`) aux lignes `memory_search` déjà
     extraites par `_rows_from_mcp_result` — au lieu du simple `score >= seuil` d'avant A-2 (un nom
     de note cité, ou un rerank fort à score faible, compte maintenant aussi)."""
     out: list[Recall] = []
+    body_left = max(0, body_token_budget) * CHARS_PER_TOKEN  # caractères de corps encore permis pour tout le rappel
+    bodies_left = max(0, bodies)
     for item in rows:
         if "error" in item or "info" in item or "note_name" not in item and "path" not in item:
             continue
@@ -265,7 +285,18 @@ def _parse_mcp_recall(rows: list[dict], message: str, threshold: float) -> list[
         desc = " ".join(str(item.get("description") or "").split())
         snippet = " ".join(str(item.get("snippet") or "").split())
         text = f"{desc} — extrait : {snippet}" if desc and snippet and snippet not in desc else (desc or snippet)
-        out.append(Recall(note=str(note), text=text, score=score, rerank=rerank))
+        limit = 0
+        body = " ".join(str(item.get("body") or "").split())
+        if body and bodies_left > 0 and score >= body_min_score and body_left > 0:
+            # Le corps vaut les premières notes seulement ; la borne totale rogne le dernier, jamais ne l'omet à moitié sans signe.
+            cut = body[:body_left]
+            if len(cut) < len(body):
+                cut = cut.rstrip() + " […]"
+            text = f"{desc} — corps : {cut}" if desc and desc not in cut else cut
+            limit = len(text)
+            body_left -= len(cut)
+            bodies_left -= 1
+        out.append(Recall(note=str(note), text=text, score=score, rerank=rerank, limit=limit))
     return out
 
 
@@ -587,7 +618,11 @@ def from_config(config: Any) -> CorthexisMemory | DirectCorthexisMemory | None:
     if mode == "mcp":
         if not config.memory_mcp_url:
             return None
-        mem = CorthexisMemory(url=config.memory_mcp_url, token=config.memory_token())
+        rb = dict(getattr(config, "memory_recall_body", None) or {})
+        mem = CorthexisMemory(url=config.memory_mcp_url, token=config.memory_token(),
+                              recall_bodies=max(0, min(5, int(rb.get("bodies", 0)))),
+                              body_min_score=float(rb.get("min_score", 0.6)),
+                              body_token_budget=max(0, min(8000, int(rb.get("token_budget", 1500)))))
         mem.warm_up()
         return mem
     d = dict(getattr(config, "memory_direct", None) or {})

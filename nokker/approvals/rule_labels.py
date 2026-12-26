@@ -43,6 +43,21 @@ LABELS: dict[str, dict[str, str]] = {
     "effect:send_external": _l("Envoi vers l'extérieur", "Sending outside", "Versand nach aussen", "Invio all'esterno"),
     "effect:send_external:allowlist": _l("Envoi vers l'extérieur", "Sending outside", "Versand nach aussen",
                                          "Invio all'esterno"),
+    "effect:send_external:same_domain": _l("Envoi au même domaine que ta boîte", "Sending within your mailbox's domain",
+                                           "Versand innerhalb der Domain deines Postfachs", "Invio allo stesso dominio della tua casella"),
+    "household:invite": _l("Invitation dans ton foyer", "Invitation to your household", "Einladung in deinen Haushalt",
+                           "Invito nella tua famiglia"),
+    # Coffre distant non relu à l'échéance : le tour s'arrête avant tout envoi (texte GELÉ par HPC, empreinte vérifiée par test).
+    "vault:not_fresh": _l("Coffre pas relu à temps : rien envoyé", "Vault not reread in time: nothing sent",
+                          "Tresor nicht rechtzeitig gelesen: nichts gesendet", "Cassaforte non riletta in tempo: nulla inviato"),
+    # Commande de shell au-delà de la limite locale : non proposée, rien exécuté (texte GELÉ par HPC, empreinte f2367e98…, vérifiée par test).
+    "command:too_long": _l('Commande trop longue pour être affichée : non proposée, rien exécuté',
+                           'Command too long to display: not offered, nothing run',
+                           'Befehl zu lang für die Anzeige: nicht vorgelegt, nichts ausgeführt',
+                           'Comando troppo lungo da mostrare: non proposto, nulla eseguito'),
+    "lokkal:offline": _l("Machine hors ligne", "Machine offline", "Maschine offline", "Macchina offline"),
+    "lokkal:session": _l("Tâche confiée à ta machine", "Task handed to your machine", "Aufgabe an deine Maschine übergeben",
+                         "Compito affidato alla tua macchina"),
     "effect:send_bulk": _l("Envoi en masse", "Bulk sending", "Massenversand", "Invio di massa"),
     "effect:spend": _l("Dépense", "Spending", "Ausgabe", "Spesa"),
     "effect:secret": _l("Accès à un secret", "Access to a secret", "Zugriff auf ein Geheimnis", "Accesso a un segreto"),
@@ -77,6 +92,8 @@ LABELS: dict[str, dict[str, str]] = {
     "paper:calendar": _l("Date d'un papier dans l'agenda", "Bill date in the calendar", "Termin aus einem Schreiben",
                          "Data di un documento in agenda"),
     "paper:share": _l("Partage d'un papier", "Sharing a document", "Teilen eines Schreibens", "Condivisione di un documento"),
+    "paper:share_household": _l("Partage d'un papier avec le foyer", "Sharing a document with the household",
+                                "Teilen eines Schreibens mit dem Haushalt", "Condivisione di un documento con la famiglia"),
     "paper:error": _l("Papier à relire", "Document to check", "Schreiben zu prüfen", "Documento da verificare"),
     # paiements
     "payments:to_pay": _l("Paiement", "Payment", "Zahlung", "Pagamento"),
@@ -108,6 +125,10 @@ LABELS: dict[str, dict[str, str]] = {
     "masked_value": _l("Donnée masquée sur l'appareil", "Value masked on the device", "Auf dem Gerät maskierter Wert",
                        "Valore mascherato sul dispositivo"),
     "readonly": _l("Lecture seule", "Read-only", "Nur lesen", "Sola lettura"),
+    # Gel HPC du 24.12.2026 (empreinte ca4068c4…, tests/unit/approvals/test_rule_label_denied_for_child.py) : posé tel quel.
+    "delegate:denied_for_child": _l("Outil non permis à un sous-agent : rien fait", "Tool not allowed for a sub-agent: nothing done",
+                                    "Werkzeug für einen Sub-Agenten nicht erlaubt: nichts ausgeführt",
+                                    "Strumento non consentito a un sotto-agente: nulla eseguito"),
     "mcp:read_tools_write_names": _l("Outil déclaré en lecture qui écrit", "Read tool that writes",
                                      "Lesewerkzeug, das schreibt", "Strumento di lettura che scrive"),
     "mcp:stdio_server": _l("Serveur MCP lancé dans le bac à sable", "MCP server run in the sandbox",
@@ -139,6 +160,24 @@ LABELS: dict[str, dict[str, str]] = {
     "pages:publish": _l("Publication d'une page", "Publishing a page", "Veröffentlichung einer Seite",
                         "Pubblicazione di una pagina"),
     "ops:prod": _l("Action sur la production", "Production action", "Aktion in der Produktion", "Azione in produzione"),
+    # classe de données d'un message (nokker/core/data_class.py) : le verdict dit POURQUOI un modèle n'est pas utilisé, jamais le contenu
+    "data_class:refused": _l("Données confidentielles : ce modèle n'est pas utilisé", "Confidential data: this model is not used",
+                             "Vertrauliche Daten: Dieses Modell wird nicht verwendet", "Dati riservati: questo modello non viene usato"),
+    "data_class:recall_filtered": _l("Notes confidentielles non utilisées", "Confidential notes not used",
+                                     "Vertrauliche Notizen nicht verwendet", "Note riservate non usate"),
+    "data_class:standard": _l("Données non confidentielles : ce modèle est utilisé", "Non-confidential data: this model is used",
+                              "Nicht vertrauliche Daten: Dieses Modell wird verwendet", "Dati non riservati: questo modello viene usato"),
+    "ops:prod:session": _l("Session de diagnostic en lecture seule", "Read-only diagnostic session",
+                           "Diagnosesitzung nur zum Lesen", "Sessione di diagnostica in sola lettura"),
+    # verdict d'une commande de LECTURE couverte par la fenêtre de diagnostic ouverte (ALLOW, pas une carte : hors ASKING)
+    "ops:session": _l("Diagnostic en lecture seule : commande couverte par ta session ouverte",
+                      "Read-only diagnostic: command covered by your open session",
+                      "Diagnose nur zum Lesen: Befehl durch deine offene Sitzung abgedeckt",
+                      "Diagnostica in sola lettura: comando coperto dalla tua sessione aperta"),
+    "ops:prod:secret_env": _l("Programme avec un secret du coffre", "Program using a vault secret",
+                              "Programm mit Zugangsdaten aus dem Tresor", "Programma con credenziali della cassaforte"),
+    "ops:secret_env_refused": _l("Programme avec un secret : non lancé", "Program using a secret: not run",
+                                 "Programm mit Zugangsdaten: nicht gestartet", "Programma con credenziali: non avviato"),
     "ops:trust_host": _l("Nouvelle machine de confiance", "New trusted host", "Neuer vertrauenswürdiger Host",
                          "Nuovo host di fiducia"),
     "phone:enroll": _l("Ajout d'un téléphone", "Adding a phone", "Telefon hinzufügen", "Aggiunta di un telefono"),
@@ -195,13 +234,14 @@ SUFFIXES: dict[str, dict[str, str]] = {
 # « Demande ton accord : {label} » pour les autres — jamais « Bloqué par : ».
 ASK = _l(" — ton accord est requis", " — needs your OK", " — braucht dein OK", " — serve il tuo OK")
 ASKING = frozenset({
-    "effect:send_external", "effect:send_external:allowlist", "effect:send_bulk", "effect:spend", "effect:secret",
+    "effect:send_external", "effect:send_external:allowlist", "effect:send_external:same_domain", "household:invite", "lokkal:session", "effect:send_bulk",
+    "effect:spend", "effect:secret",
     "effect:destructive", "effect:destructive:go", "effect:destructive:unauthorized_sender", "effect:write",
-    "family:calendar", "family:project", "wall:publish", "desktop:enroll", "paper:payment", "paper:calendar", "paper:share", "payments:to_pay", "payments:card_field",
+    "family:calendar", "family:project", "wall:publish", "desktop:enroll", "paper:payment", "paper:calendar", "paper:share", "paper:share_household", "payments:to_pay", "payments:card_field",
     "payments:checkout", "domaine:montant:carte-a-payer", "permissions:relayed_connector", "permissions:relayed_strong",
     "permissions:go_sandbox_only", "permissions:local_connector_strong", "permissions", "relay:strong", "relay",
     "provenance", "masked_value", "connector:grant", "account:delete", "home:strong", "home_watch:strong",
-    "house:strong", "pages:publish", "ops:prod", "ops:trust_host", "phone:enroll", "improve:proposal", "learning:card",
+    "house:strong", "pages:publish", "ops:prod", "ops:prod:session", "ops:prod:secret_env", "ops:trust_host", "phone:enroll", "improve:proposal", "learning:card",
     "jobs:apply", "jobs:apply:scan", "agent:no_written_go", "mcp:read_tools_write_names", "mcp:stdio_server",
     "readonly"})
 
@@ -285,8 +325,41 @@ def rule_source(rule: str | None) -> dict[str, str]:
     return {"kind": "system"}
 
 
-def set_request_lang(accept_language: str | None, path: str | None = None) -> None:
-    """Langue de la requête en cours : `?lang=xx` d'abord, puis la première langue connue d'`Accept-Language`."""
+UI_LANGS = ("fr", "en")  # valeurs acceptées pour `X-Nokker-Lang` (langues de l'interface web)
+_UI: contextvars.ContextVar[str | None] = contextvars.ContextVar("nokker_request_ui_lang", default=None)
+
+
+def ui_lang() -> str | None:
+    """Langue d'INTERFACE annoncée par le client web (`X-Nokker-Lang`, fr|en), ou None (absente ou invalide : ignorée).
+    Ne sert qu'aux libellés d'écran que Nina cite ; jamais écrite dans le compte."""
+    return _UI.get()
+
+
+@contextlib.contextmanager
+def ui_scope(lang: str | None):
+    """Pose la langue d'interface pour la durée d'un tour (le noyau l'ouvre avec `lang_scope`), puis la restaure."""
+    token = _UI.set(lang if lang in UI_LANGS else None)
+    try:
+        yield
+    finally:
+        _UI.reset(token)
+
+
+# Surfaces qui ne sont PAS une personne qui choisit sa langue : le client terminal déduit `Accept-Language` du `LANG` du système
+# (rc.9.46 : `en_US.UTF-8` → `Accept-Language: en`, qui l'emportait sur `NOKKER_LANG=fr` et sur un message écrit en français).
+# Pour elles, `Accept-Language` n'est jamais la langue de la personne ; `?lang=` (choix explicite) reste prioritaire.
+NON_HUMAN_SURFACES = ("cli", "acp", "vscode")
+
+
+def set_request_lang(accept_language: str | None, path: str | None = None, ui: str | None = None,
+                     surface: str | None = None) -> None:
+    """Langue de la requête en cours : `?lang=xx` d'abord, puis la première langue connue d'`Accept-Language` (sauf surface
+    `NON_HUMAN_SURFACES` : `X-Nokker-Surface` = cli, acp, vscode : il est alors ignoré). `ui` : l'en-tête `X-Nokker-Lang`
+    (fr|en ; toute autre valeur est ignorée)."""
+    if (surface or "").strip().lower() in NON_HUMAN_SURFACES:
+        accept_language = None
+    code_ui = (ui or "").strip().lower()
+    _UI.set(code_ui if code_ui in UI_LANGS else None)
     lang = None
     if path and "?" in path:
         q = parse_qs(urlsplit(path).query).get("lang")
@@ -300,6 +373,22 @@ def set_request_lang(accept_language: str | None, path: str | None = None) -> No
                 break
     _LANG.set(lang or DEFAULT_LANG)
     _EXPLICIT.set(lang)
+
+
+def begin_request() -> tuple:
+    """Ouvre la portée d'une requête : langues remises à zéro, jetons rendus à `end_request`. Un fil de serveur est réutilisé
+    (connexion persistante) : sans cette fermeture en `finally`, la langue de la requête précédente — peut-être d'un autre
+    locataire derrière un relais — resterait lisible par tout ce qui tourne ensuite sur ce fil."""
+    return (_LANG.set(DEFAULT_LANG), _EXPLICIT.set(None), _UI.set(None))
+
+
+def end_request(tokens: tuple) -> None:
+    """Restitue l'état d'avant `begin_request` (en fil neuf : les défauts)."""
+    for var, token in zip((_LANG, _EXPLICIT, _UI), tokens):
+        try:
+            var.reset(token)
+        except ValueError:  # jeton d'un autre contexte : on retombe sur les défauts plutôt que de laisser fuir
+            var.set(None if var is not _LANG else DEFAULT_LANG)
 
 
 def norm_lang(lang: str | None) -> str | None:
@@ -344,4 +433,4 @@ def resolve_lang(*, explicit: str | None = None, account: str | None = None, det
 
 
 __all__ = ["LABELS", "LANGS", "SUFFIXES", "current_lang", "installation_lang", "lang_scope", "norm_lang", "request_lang", "resolve_lang",
-           "rule_label", "rule_labels", "rule_source", "set_request_lang"]
+           "rule_label", "rule_labels", "rule_source", "set_request_lang", "NON_HUMAN_SURFACES", "ui_lang", "ui_scope", "begin_request", "end_request"]

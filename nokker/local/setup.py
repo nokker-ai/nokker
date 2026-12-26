@@ -26,7 +26,11 @@ import httpx
 from nokker.secrets.base import SecretsError, SecretsProvider
 from nokker.secrets.file import FileSecrets
 
+from nokker.local.tunnel import revocation_code  # noqa: E402
+
 logger = logging.getLogger("nokker.local.setup")
+LINK_STATE_NAME = "link_state"  # copie gardée de l'état du lien : `link_state.revoked-<horodatage>` (JSON)
+LINK_STATE_KEYS = ("account", "relay_host", "machine_id", "inference_base", "jwks")
 
 SECRET_KEY_ENV = "NOKKER_LOCAL_SECRET_KEY"
 ROUTER_URL = "https://router.sokkan.ch/v1"
@@ -419,6 +423,9 @@ class LocalLink:
     # sont pris en compte sans redémarrage (LocalApi.link_approved). Une panne ici ne casse pas la réponse du lien.
     on_approved: Any = None
     machine_arch: Any = platform.machine  # architecture de l'hôte (le conteneur du noyau tourne en natif) ; tests
+    _revoke_seen: float | None = None  # 1ʳᵉ réponse de révocation explicite (à confirmer au contrôle suivant)
+    _checked_at: float = 0.0  # dernier contrôle du jeton de machine auprès de nokker.ai (révocation côté compte)
+    CHECK_EVERY_S = 60.0
 
     def _http(self) -> Any:
         return self.client or httpx.Client(timeout=10.0)
@@ -529,8 +536,114 @@ class LocalLink:
         except httpx.HTTPError:
             return "pending"
 
+    def _machine_revoked(self) -> bool:
+        """Le jeton de machine est-il refusé par nokker.ai (« Délier » côté compte : 401/403/404 sur `GET /v1/gateway/machine`) ? Contrôle borné à
+        un par minute ; une panne réseau ou un 5xx ne dit RIEN (le lien est gardé)."""
+        token = self.setup.vault.get("machine_token")
+        if not token or time.time() - self._checked_at < self.CHECK_EVERY_S:
+            return False
+        self._checked_at = time.time()
+        try:
+            r = self._http().get(self.base_url.rstrip("/") + "/v1/gateway/machine", headers={"Authorization": f"Bearer {token}"})
+        except httpx.HTTPError:
+            self._revoke_seen = None
+            return False
+        # Révocation = le JSON du NOYAU avec un code reconnu, confirmé par une 2ᵉ réponse identique, au moins CHECK_EVERY_S plus
+        # tard : un 401/403/404 d'ingress ou de Cloudflare (HTML) pendant un déploiement n'efface jamais le lien.
+        if r.status_code in (401, 403, 404) and revocation_code(r.content):
+            if self._revoke_seen is None:
+                self._revoke_seen = time.time()
+                logger.warning("jeton de machine refusé par nokker.ai : à confirmer au prochain contrôle, lien gardé")
+                return False
+            return True
+        self._revoke_seen = None
+        return False
+
+    def forget_revoked(self) -> dict[str, Any]:
+        """Retire le lien local d'une machine que nokker.ai a RÉVOQUÉE : rien à révoquer là-bas (c'est déjà fait), seulement la clé, le jeton et l'état d'ici."""
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        try:  # le reste du lien (compte, relais, machine, clés publiques épinglées) : sans lui la clé et le jeton ne suffisent pas
+            if not self.setup.vault.get("router") and not self.setup.vault.get("machine_token"):
+                raise LookupError("rien à garder (déjà retiré)")
+            snap = {k: self.setup.state.get(k) for k in LINK_STATE_KEYS}
+            snap["default"] = self.setup.state.get("default") if self.setup.state.get("default") == "router" else None
+            self.setup.vault.put(f"{LINK_STATE_NAME}.revoked-{stamp}", json.dumps(snap, ensure_ascii=False))
+        except LookupError:
+            pass
+        except Exception:  # noqa: BLE001
+            logger.warning("état de l'ancien lien non gardé")
+        for name in ("router", "machine_token"):
+            # Le lien n'est pas détruit : la valeur est gardée sous `<nom>.revoked-<horodatage>` (restaurable à la main si la
+            # révocation s'avérait fausse) ; seul le nom actif disparaît.
+            try:
+                value = self.setup.vault.get(name)
+                if value:
+                    self.setup.vault.put(f"{name}.revoked-{stamp}", value)
+            except Exception:  # noqa: BLE001 — coffre en échec : rien n'est gardé, le lien est retiré quand même
+                logger.warning("ancien lien non gardé (%s)", name)
+            self.setup.vault.delete(name)
+        self.setup.state["account"] = None
+        self.setup.state["relay_host"] = None
+        self.setup.state["machine_id"] = None
+        if self.setup.state.get("default") == "router":
+            self.setup.state["default"] = None
+        self.setup._save()
+        return {"state": "unlinked", "revoked": True}
+
+    def restore_revoked(self, stamp: str | None = None) -> dict[str, Any]:
+        """Remet en place le lien gardé par `forget_revoked` (révocation jugée fausse) : le plus récent, ou celui de `stamp`
+        (`YYYYMMDDTHHMMSSZ`). Refus s'il y a déjà un lien actif. Le tunnel et la clé du Router repartent comme après une
+        approbation. Une seule commande : `POST /v1/local/link/restore` (docs/LOKKAL.md)."""
+        names = self.setup.vault.names()
+        if "router" in names:
+            return {"state": "approved", "restored": False, "reason": "lien déjà actif"}
+        stamps = sorted(n.split(".revoked-", 1)[1] for n in names if n.startswith(f"{LINK_STATE_NAME}.revoked-"))
+        stamps = [t for t in stamps if (stamp is None or t == stamp)
+                  and f"router.revoked-{t}" in names and f"machine_token.revoked-{t}" in names]
+        if not stamps:
+            return {"state": "unlinked", "restored": False, "reason": "aucun ancien lien gardé"}
+        chosen = stamps[-1]
+        try:
+            snap = json.loads(self.setup.vault.get(f"{LINK_STATE_NAME}.revoked-{chosen}") or "{}")
+            router, token = self.setup.vault.get(f"router.revoked-{chosen}"), self.setup.vault.get(f"machine_token.revoked-{chosen}")
+        except (ValueError, VaultError):
+            return {"state": "unlinked", "restored": False, "reason": "ancien lien illisible"}
+        if not router or not token or not isinstance(snap, dict):
+            return {"state": "unlinked", "restored": False, "reason": "ancien lien incomplet"}
+        # nokker.ai refuse-t-il TOUJOURS cette machine ? Alors rien n'est remis (plutôt que remettre puis retirer). Injoignable ou
+        # en erreur : on remet (la révocation, si elle est vraie, sera reconfirmée deux fois puis le lien retiré de nouveau).
+        try:
+            r = self._http().get(self.base_url.rstrip("/") + "/v1/gateway/machine", headers={"Authorization": f"Bearer {token}"})
+            if r.status_code in (401, 403, 404) and revocation_code(r.content):
+                return {"state": "unlinked", "restored": False, "reason": "machine toujours révoquée par nokker.ai"}
+        except httpx.HTTPError:
+            pass
+        self.setup.vault.put("router", router)
+        self.setup.vault.put("machine_token", token)
+        for k in LINK_STATE_KEYS:
+            if snap.get(k) is not None:
+                self.setup.state[k] = snap[k]
+        if snap.get("default") == "router" and not self.setup.state.get("default"):
+            self.setup.state["default"] = "router"
+        self.setup._save()
+        for n in (f"router.revoked-{chosen}", f"machine_token.revoked-{chosen}", f"{LINK_STATE_NAME}.revoked-{chosen}"):
+            try:  # le jeton est redevenu actif : ses copies ne restent pas au coffre
+                self.setup.vault.delete(n)
+            except Exception:  # noqa: BLE001
+                logger.warning("copie de l'ancien lien non effacée après restauration")
+        self._revoke_seen = None
+        self._checked_at = 0.0
+        if self.on_approved is not None:
+            try:
+                self.on_approved()
+            except Exception as e:  # noqa: BLE001 — le lien est remis ; seul le type est journalisé
+                logger.warning("lien restauré mais effets non appliqués (%s)", type(e).__name__)
+        return {"state": "approved", "restored": True, "account": self.setup.state.get("account")}
+
     def status(self) -> dict[str, Any]:
         if "router" in self.setup.vault.names():
+            if self._machine_revoked():
+                return self.forget_revoked()
             return {"state": "approved", "account": self.setup.state.get("account")}
         if not self._pending:
             return {"state": "unlinked"}  # aucun lien demandé (« expired » = un flux commencé puis échu)

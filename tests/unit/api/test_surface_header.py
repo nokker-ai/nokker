@@ -26,11 +26,12 @@ def _served(tmp_path, n=1):
     return s, ship
 
 
-def _ask(s, ship, surface=None, lang="fr", thread="th_surf"):
+def _ask(s, ship, surface=None, lang="fr", thread="th_surf", query=""):
     headers = {"X-Session-Id": thread, "Accept-Language": lang}
     if surface is not None:
         headers["X-Nokker-Surface"] = surface
-    status, _ = s.req("/v1/chat/completions", body={"messages": [{"role": "user", "content": "salut"}]}, headers=headers)
+    status, _ = s.req("/v1/chat/completions" + query, body={"messages": [{"role": "user", "content": "salut"}]},
+                      headers=headers)
     assert status == 200
     msgs = ship.seen[-1]
     return json.dumps(msgs, ensure_ascii=False), msgs
@@ -78,7 +79,9 @@ def test_absent_header_is_as_before(tmp_path):
 def test_four_languages(tmp_path, lang, fragment):
     s, ship = _served(tmp_path)
     try:
-        sent, _ = _ask(s, ship, "cli", lang=lang)
+        # Sur la surface `cli`, `Accept-Language` n'est PAS la langue de la personne (il vient du LANG du système : tests/unit/
+        # test_cli_lang.py) : le choix explicite passe par `?lang=`.
+        sent, _ = _ask(s, ship, "cli", lang=lang, query=f"?lang={lang}")
         assert fragment in sent
     finally:
         s.close()

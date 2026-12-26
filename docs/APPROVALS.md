@@ -103,6 +103,70 @@ AUCUN droit (pas de session possible) tant qu'il n'est pas confirmé par `device
 le TOTP de CE propriétaire (§3.1). Débit borné : 10 enrôlements sans preuve par 10 min, tous clients confondus.
 Une fois confirmé, son jeton de session (§3.6) vaut identité sur toute l'API, `/v1/chat/completions` compris.
 
+### 3.1ter Ajouter un appareil FORT après l'invitation (proposition du 06.12.2026, à relire avant tout code)
+
+**Constat (bêta cloud).** Seuls décident un appareil confirmé par `invitation:<id>`, `telegram:<id>`, `totp` ou `cli`.
+Un appareil ajouté ensuite par code e-mail (`email-code`) ou SSO (`sso:`) ne fait que se connecter (`LOGIN_ONLY_VIA`,
+décision du 21.10) : un testeur qui a perdu son premier appareil, ou dont l'invitation n'a pas posé de passkey, n'a plus
+AUCUN moyen d'approuver une carte forte (écriture de fichier, envoi, suppression de compte). Principe retenu : **jamais
+la seule session ouverte par e-mail ne fait un appareil fort** (un cookie volé enrôlerait sa propre passkey).
+
+**Chemin A — co-signature par un appareil fort du même compte** (cas normal).
+1. Le nouvel appareil s'enrôle comme aujourd'hui (`POST /v1/devices`, `public_key_spki` = `getPublicKey()` d'une passkey UV) :
+   `pending`, avec son `code` court. Aucun droit.
+2. Depuis une session du MÊME compte, avec l'appareil FORT choisi (`approved_via` ∈ invitation, telegram, totp, cli, device,
+   recovery) : `POST /v1/devices/{id}/cosign/challenge {"approver_device_id"}` → `200 {"challenge","nonce","exp"}`, `challenge` =
+   le JSON canonique d'un défi ordinaire `{"approval_id":"cosign:<id>","args_sha256","aud":"nokker-device-cosign","exp","nonce"}`
+   où `args_sha256` = SHA-256 (hex) de la clé publique SPKI du NOUVEL appareil (la co-signature ne vaut que pour CETTE clé :
+   une session volée ne peut pas faire signer une autre clé). TTL 120 s, nonce à usage unique (`used_nonces`).
+3. `POST /v1/devices/{id}/cosign` `{"approver_device_id","challenge","webauthn":{client_data_json,authenticator_data,
+   signature}}` : même vérification que §3.4 (origine, `rpIdHash`, UP **et UV**, `signCount` strictement croissant, signature
+   sur la clé de l'approbateur), sur `SHA-256(challenge + "." + "cosign")`. Refus (403 `strong_device_required`) si
+   l'approbateur n'est pas fort, révoqué, d'un autre compte (`device.user`), ou si l'appareil à confirmer n'est pas `pending`
+   du MÊME compte. Succès : `approved_via = "device:<approver_id>"`, l'appareil décide.
+4. Trace `device.cosigned` (journal du compte) + notification (bulle, e-mail) : « un nouvel appareil a été ajouté depuis
+   <nom de l'appareil approbateur> ».
+
+**Chemin B — récupération différée** (le compte n'a AUCUN appareil fort : perdu, ou invitation sans passkey).
+1. `POST /v1/devices/recovery/code` (session du compte) envoie un code e-mail FRAIS pour CETTE opération (distinct de celui de
+   la connexion : autre clé de stockage `recovery:<compte>`, 10 min, 5 essais, usage unique) ; puis
+   `POST /v1/devices/{id}/recovery {"email_code"}` pour un appareil `pending` du compte → `201 {id, state, effective_at,
+   device_id}`. Refus 409 (`code` dans l'erreur) : `strong_device_exists` (le compte a un appareil fort : chemin A),
+   `recovery_open`, `recovery_limit`, `device_not_pending` ; 401 `invalid_code` (journalisé `bad_code`).
+2. Le noyau crée `device_recoveries(id, device_id, user, created_at, effective_at = created_at + 24 h, state)`,
+   `state ∈ pending|cancelled|done`. **Notifications immédiates sur tous les canaux du compte** : e-mail à l'adresse du
+   compte, Telegram si relié, bulle sur tous les appareils connectés : « Un nouvel appareil veut pouvoir approuver les cartes
+   fortes ; sans action de ta part il le pourra le <date et heure>. » avec le nom, le `code` et l'IP de l'enrôlement, et un
+   lien d'annulation (`POST /v1/devices/recoveries/{id}/cancel`, avec une session du compte OU `{"token"}` : le jeton à usage unique
+   du mail, présent dans le SEUL e-mail ; il annule, n'ouvre AUCUNE session et ne confirme rien). Le mail passe par
+   `POST /internal/device/notice` de front1 (gabarit gelé FR/EN, à écrire par onboarding : `Front.send_device_notice`), Telegram
+   et l'événement SSE `device.recovery` ne portent jamais le jeton. Les `kind` de `/internal/device/notice` : `recovery_opened`, `recovery_cancelled`, `recovery_done`, `cosigned` (porte
+   `approver_device_name`, le nom de l'appareil qui a co-signé) et `recovery_code` (le code FRAIS, 6 chiffres, `ttl_minutes: 10`,
+   jamais le gabarit « code de connexion »). Formats pour la validation d'onboarding : `devices.code` = 6 hexadécimaux minuscules
+   (`[0-9a-f]{6}`), code de récupération = 6 chiffres (`\d{6}`).
+3. À `effective_at` (balayage toutes les 5 min, et au premier usage de l'appareil) : si `state = pending` et qu'aucune
+   annulation n'a eu lieu, `approved_via = "recovery:<id>"`, `state = done`, l'appareil décide, notification finale.
+   La fenêtre de 24 h n'est raccourcissable par personne (ni l'opérateur, ni un autre appareil : un appareil fort qui
+   apparaît entre-temps ne l'avance pas ; il peut l'annuler).
+4. Bornes : une récupération ouverte par compte ; 3 par 30 jours ; 5 essais de code e-mail par récupération. Pendant la
+   fenêtre, l'appareil `pending` reste sans droit ; la suppression de compte et le changement d'adresse restent réservés aux
+   appareils forts déjà en place (inchangé). Risque ACCEPTÉ et documenté : une personne qui contrôle la boîte e-mail ET reste
+   inaperçue pendant 24 h sur tous les canaux du compte obtient un appareil fort ; Telegram relié (chemin `telegram:`)
+   reste le recours immédiat, sans délai.
+
+**Inchangé.** `LOGIN_ONLY_VIA` (`email-code`, `google`, `sso:`) ne décide toujours jamais ; `approved_via` gagne deux préfixes
+qui décident, `device:` et `recovery:`. La table `devices` reste HORS RLS (tables d'authentification, lues avant de connaître
+le locataire, migrations 006) : l'isolation est applicative (`WHERE "user" = %s`), et le contrat des routes ci-dessus ajoute
+un test : tout appelant de `list_devices` fournit un compte (jamais `None`, qui rendrait toute la table).
+**Base de données.** Migration additive 098 : tables `device_events` (journal du compte pour les appareils, essais refusés et IP
+compris : cosigned, cosign_refused, recovery_opened/refused/cancelled/cancel_refused/done) et `device_recoveries`, toutes deux
+HORS RLS comme `devices` et portant `"user"` (donc couvertes par l'effacement du compte). Aucune donnée existante modifiée.
+**Tests d'acceptation (écrits avant le code).** A : compte avec un appareil fort + un navigateur `email-code` → co-signature →
+le navigateur approuve une carte forte ; co-signature d'un appareil d'un AUTRE compte, d'un appareil non fort, d'une autre clé
+(empreinte différente), d'un défi rejoué ou expiré : refusées. B : compte sans appareil fort → récupération → rien avant 24 h
+(horloge simulée), notifications émises, annulation, décision après 24 h ; refusée si un appareil fort existe, si le code est
+périmé ou déjà brûlé, au 4e essai par 30 jours.
+
 ### 3.2 Défi (approbation)
 
 `POST /v1/approvals/{id}/challenge` (identité résolue requise, §5) → `200` `{"challenge", "nonce", "exp"}` où
@@ -161,7 +225,7 @@ clé de passerelle, `typ` `nokker-approval-attest`) : `{iss, aud: <machine_id>, 
 challenge_sha256, args_sha256, decision, via: "telegram", device_id, iat, exp ≤ iat + 120 s, jti}`. La machine la vérifie
 (JWKS du lien, `aud`, `sub`, carte, défi déposé, `jti` jamais vu, non expirée) et décide :
 `BaseApprovals.decide_attested`, `decided_via` = `"telegram-attested"`. Réglage machine
-`local.remote_approvals_attested` (vrai par défaut) ; faux = attestation refusée. Refusée aussi : cartes `ops:prod*`,
+`local.remote_approvals_attested` (vrai par défaut) ; faux = attestation refusée. Refusée aussi : cartes `ops:prod*` (dont `ops:prod:session`, docs/SSH-SESSION-CARD.md),
 `pages:publish`, `household:guardian` et connecteurs relayés (clé d'appareil exigée). La machine fait donc confiance à
 nokker.ai pour cette carte (courte, à usage unique) ; une passkey (§3.4), vérifiée par la machine, n'en dépend pas.
 

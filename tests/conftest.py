@@ -28,15 +28,64 @@ import re  # noqa: E402
 import threading  # noqa: E402
 
 
+# Fils de fond qui appellent le Router après la fin d'un tour : titre automatique, capture des valeurs, primaire du juge.
+ROUTER_BACKGROUND = re.compile(r"(nokker-autotitle|nokker-capture|hedged-judge)")
+
+
+class LiveThreadWarning(UserWarning):
+    """Un fil vivant autour d'un test (avertissement d'abord : pas encore un échec)."""
+
+
+@pytest.fixture(autouse=True)
+def _live_threads_warning():
+    """Avant le test : avertit si un fil de fond qui appelle le Router est encore vivant (laissé par un test précédent).
+    Après le test et son ménage (pytest range les fixtures autouse d'un fichier par NOM : `_live…` s'installe avant
+    `_stop…`, son retour passe donc après le leur) : avertit de chaque fil né pendant le test et encore vivant, avec son NOM."""
+    import warnings
+
+    left = sorted(t.name for t in threading.enumerate() if t.is_alive() and ROUTER_BACKGROUND.match(t.name))
+    if left:
+        warnings.warn(f"fils de fond vivants avant le test : {left}", LiveThreadWarning, stacklevel=1)
+    before = {t.ident for t in threading.enumerate()}
+    yield
+    born = sorted(t.name for t in threading.enumerate() if t.is_alive() and t.ident not in before)
+    if born:
+        warnings.warn(f"fils vivants après le test : {born}", LiveThreadWarning, stacklevel=1)
+
+
+def _stop_router_background_jobs() -> None:
+    """Titres automatiques (`AutoTitler`) vidés puis fil fermé ; pools de capture des valeurs fermés après leurs tâches en
+    file. Le propriétaire est lu sur le fil lui-même (méthode liée `_loop`, ou référence faible de l'exécuteur du pool),
+    jamais en remplaçant un constructeur."""
+    for t in threading.enumerate():
+        if not t.is_alive() or t is threading.current_thread():
+            continue
+        try:
+            if t.name == "nokker-autotitle":
+                owner = getattr(getattr(t, "_target", None), "__self__", None)
+                if owner is not None and hasattr(owner, "drain") and hasattr(owner, "close"):
+                    owner.drain(2.0)
+                    owner.close(2.0)
+            elif t.name.startswith("nokker-capture"):
+                ref = (getattr(t, "_args", None) or (None,))[0]
+                pool = ref() if callable(ref) else None
+                if pool is not None and hasattr(pool, "shutdown"):
+                    pool.shutdown(wait=True)
+        except Exception:  # noqa: BLE001 — le ménage ne masque jamais le test
+            pass
+
+
 @pytest.fixture(autouse=True)
 def _stop_kernel_background_threads():
     """Un noyau construit par un test (`build_kernel` → `memory.from_config`) démarre des fils de fond. Sans arrêt, le
     contrôle de démarrage de la mémoire longue (« nouvel essai dans 15 s », 10 min) survivait à son test et pompait
-    CPU/connexions pendant toute la suite. Après chaque test : arrêt (idempotent) des fils connus."""
+    CPU/connexions pendant toute la suite. Après chaque test : arrêt (idempotent) des fils connus, dont les titres
+    automatiques et la capture des valeurs (qui appellent le Router)."""
     yield
     from nokker.memory import corthexis
 
     corthexis.stop_all_warm_ups()
+    _stop_router_background_jobs()
 
 
 @pytest.fixture(autouse=True)

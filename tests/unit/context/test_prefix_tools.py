@@ -30,7 +30,7 @@ CODE_BEFORE = "42ac0761e558ba8ac7b5c443d31cda2682cac83b575f48afb50c594af7776cfe"
 MEMORY_BEFORE = "079579d4234a21bccdd07fce9801050dcba9eb4c425bec951e5a8d093f7cc052"
 CODE_MEMORY_BEFORE = "6feed44d61e51fe44b553702575bff3602e56dea3f61b9406c4c22142fbf06ab"
 UNMARKED_BEFORE = {"prefix-lokkal-folder.md": "ec87bcab0f5485da9ec7c8aeca236cfd688f06b4bfc79a22b985e879c298b9d4",
-                   "prefix-nokker.md": "df0b988bd73b509fb723c2c801d23c57227316ea8bc21fc0f29ca1716b7213d8",
+                   "prefix-nokker.md": "89d54728c46fdf1d2f2d8ee579003f6c8f6d6bf78c0ab278fcb06227fb0b9123",
                    "prefix-young.md": "974dfcdd8b8c4606edc31759c59cedee3ec8ea4918090c9279c32e82b3668e05",
                    # invariants seuls (session `prefix: "host"`) : lignes 11 à 14 du préfixe de code, mot pour mot ; texte à geler
                    "prefix-invariants.md": "25ad5e9b472f67141a06da3e9e55046accfad43eedd76091bc7cde3aee3a8bb7"}
@@ -329,3 +329,9 @@ def test_understand_line_for_the_eight_read_x_terminal_combinations():
                 assert ("`read_file`" in line) == (rf and sf) == (both in line), hidden
                 assert "`search_files`" not in line or (rf and sf), hidden
                 assert (run in line) == term and "<!--" not in line, hidden
+
+
+def test_the_prefix_forbids_the_formal_you_even_in_titles_and_lists():
+    """QA 06.12 : le résumé des mails commençait par « Vos 3 derniers mails » puis passait au tutoiement. La règle du préfixe nomme les titres."""
+    text = (Path(__file__).resolve().parents[3] / "nokker" / "prompts" / "prefix-nokker.md").read_text(encoding="utf-8")
+    assert "titres compris" in text and "jamais « vos »" in text and len(text) <= 7800

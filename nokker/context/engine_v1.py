@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from nokker.context.engine import ContextEngineV0, date_block, estimate_tokens, render_injected
+from nokker.context.engine import ContextEngineV0, date_block, estimate_tokens, heal_unanswered_calls, render_injected
 from nokker.context.imported import IMPORT_SOURCE, render_imported
 from nokker.context.reply_language import turn_line
 from nokker.context.manager import RECALL_TOOL, ContextManager
@@ -84,7 +84,7 @@ class ContextEngineV1(ContextEngineV0):
         kept = self.images_kept(history, turn)
         for past in history:
             messages.append(self.user_message(past, self.past_user(past, mgr.replay_head(past, st), strip_recall=self.strip_past_recall), kept))
-            for m in past.messages:
+            for m in heal_unanswered_calls(past.messages):
                 d = m.to_openai(thinking=True)
                 if m.role == "tool":
                     stub = mgr.shed_stub(past.index, m.tool_call_id, st)

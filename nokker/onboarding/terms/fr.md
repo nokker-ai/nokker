@@ -1,9 +1,9 @@
 # Nokker — Conditions de la bêta privée
 
-**Version 3 — 5 novembre 2026**
+**Version 4 — 6 décembre 2026**
 
 ## 1. Qui nous sommes
-La bêta est proposée par **Ninabot Sàrl**, c/o Openest coworking SA, Chemin de Riantbosson 19, 1217 Meyrin, Suisse
+La bêta est proposée par **Ninabot Sàrl**, rue du Cardinal-Journet 27, 1217 Meyrin, Suisse
 (IDE CHE-287.575.522). Contact pour la bêta et pour vos données : beta@nokker.ai.
 
 ## 2. Ce qu'est la bêta
@@ -42,7 +42,7 @@ L'effacement de vos données (§ 7) supprime vos données brutes ; il ne modifie
 
 ## 5. Où vos données sont traitées
 - Pendant la bêta, la plateforme est hébergée **en France**, chez un hébergeur européen (OVHcloud) : votre compte, vos
-  conversations, vos connecteurs et les calculs des modèles d'IA. Les paiements éventuels passent par **Stripe**, prestataire de paiement. Les données sont chiffrées en transit et au repos.
+  conversations, vos connecteurs et votre mémoire. Les modèles d'IA tournent en Europe (Suède et France). Les paiements éventuels passent par **Stripe**, prestataire de paiement. Les données sont chiffrées en transit et au repos.
 - **Lecture à voix haute** (si vous l'utilisez) : quand vous demandez d'écouter une réponse, ou quand l'agent vous
   répond par une note vocale sur Telegram, le texte de cette réponse seulement, jamais l'historique de la conversation
   ni vos pièces jointes, est transmis à **ElevenLabs** (synthèse vocale), qui le stocke **aux États-Unis**. Ce transfert

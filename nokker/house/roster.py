@@ -78,9 +78,34 @@ COMMON_RULES = (
     "Règles de la salle : plusieurs membres du foyer lisent ce que tu écris ; réponds en français, court, à la personne "
     "qui parle. N'y recopie jamais une information personnelle d'un membre qu'il n'a pas écrite lui-même dans la salle. "
     "Un fait sur la maison (état, incident, courrier, rendez-vous) ne vient que de ce que tes outils viennent de rendre "
-    "ou de ce qu'un agent a écrit dans la salle ; sinon, dis que tu ne sais pas.")
+    "ou de ce qu'un agent a écrit dans la salle ; sinon, dis que tu ne sais pas. Ne nomme jamais un outil par son "
+    "identifiant technique (rien en snake_case) : dis l'action en mots simples (« je demande à l'agent courrier »).")
 
 UNAVAILABLE = "L'agent « {name} » n'est pas encore branché dans cette maison : il ne peut pas répondre pour l'instant."
+UNAVAILABLE_WHY = "L'agent « {name} » n'est pas disponible pour l'instant : {hint}."
+
+# POURQUOI un agent est éteint et quoi faire (06.12 : « indisponible » sans raison n'est pas acceptable). Le code
+# (`unavailable_reason`) sert l'écran ; `unavailable_hint` porte le texte en français et en anglais.
+REASON_HINTS: dict[str, dict[str, str]] = {
+    "needs_machine": {
+        "fr": "relie une machine Lokkal avec Home Assistant",
+        "en": "link a Lokkal machine with Home Assistant"},
+    "needs_machine_watch": {
+        "fr": "relie une machine Lokkal avec la passerelle maison (caméras, réseau, stockage)",
+        "en": "link a Lokkal machine with the home gateway (cameras, network, storage)"},
+    "not_yet": {
+        "fr": "le courrier du foyer arrive, partage d'abord des papiers",
+        "en": "household mail is coming, share your papers first"},
+    "needs_family_calendar": {
+        "fr": "le calendrier familial n'est pas activé sur cette instance",
+        "en": "the family calendar is not enabled on this instance"},
+    "not_configured": {
+        "fr": "cet agent n'est pas configuré sur cette instance",
+        "en": "this agent is not configured on this instance"},
+}
+# Raison par agent (code `unavailable_reason`) ; « needs_machine_watch » est montré sous le code `needs_machine`.
+AGENT_REASON = {"maison": "needs_machine", "veille": "needs_machine", "courrier": "not_yet",
+                "agenda": "needs_family_calendar"}
 
 DEFAULT_ROSTER: dict[str, AgentDef] = {
     "intendant": AgentDef("intendant", "Intendant", "oriente vers le bon agent et fait la synthèse"),
@@ -162,4 +187,4 @@ def mention_of(text: str, agents: dict[str, AgentDef]) -> str | None:
 
 
 __all__ = ["AUDIENCES", "COMMON_RULES", "DEFAULT_RIGHTS", "DEFAULT_ROSTER", "INTENDANT", "PROMPTS", "RIGHTS", "SLUGS",
-           "UNAVAILABLE", "AgentDef", "Settings", "fold", "mention_of"]
+           "REASON_HINTS", "AGENT_REASON", "UNAVAILABLE", "UNAVAILABLE_WHY", "AgentDef", "Settings", "fold", "mention_of"]

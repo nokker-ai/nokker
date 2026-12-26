@@ -4,8 +4,8 @@ Le modèle ne connaissait ni le vocabulaire de son produit ni l'endroit où il t
 sûr, c'est quoi, Lokkal ? »). Le bloc entre dans l'en-tête figé du tour (`Turn.head`, `ContextEngineV0.turn_head`) : calculé
 au premier assemblage, rejoué tel quel ensuite, jamais dans le préfixe stable (l'empreinte `prefix_sha256` ne bouge pas).
 
-Règles : au plus 5 lignes ; une information inconnue est OMISE (jamais devinée) ; aucun identifiant opaque (le nom d'une
-machine liée est parfois le hachage du conteneur : « 61d51b276e7b » devient « une machine liée »). Le canal « api » ne dit
+Règles : au plus 6 lignes ; une information inconnue est OMISE (jamais devinée) ; aucun identifiant opaque (le nom d'une
+machine liée est parfois le hachage du conteneur : « 61d51b276e7b » devient « une machine liée »). La ligne « modèle » (`core/model_line.py`, dernière du bloc) dit le modèle servi, avec nom et éditeur seulement. Le canal « api » ne dit
 pas si la personne écrit depuis l'application web, le terminal ou une requête directe : sa ligne est omise.
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ from collections.abc import Iterable
 
 from nokker.core import self_context_texts as tx
 
-PLACES = ("cloud", "local", "linked")
+PLACES = ("cloud", "local", "linked", "code")
 MAX_NAMES = 5
 NAME_MAX = 40
 
@@ -66,26 +66,38 @@ def normalize_surface(raw: object) -> str | None:
 
 
 def render(*, channel: str | None = None, place: str | None = None, local_name: str | None = None,
-           machines: Iterable[str | None] = (), lang: str | None = None) -> str:
+           machines: Iterable[str | None] | None = None, lang: str | None = None, code_dir: str = "",
+           code_mode: str = "", first_steps: bool = False, models: tuple[str | None, str | None] | None = None) -> str:
     """Le bloc, ou "" quand rien n'est connu. `place` : `cloud`, `local` ou `linked` (Lokkal atteint depuis le cloud) ;
-    `local_name` : nom de CETTE machine (Lokkal) ; `machines` : noms des machines liées au compte (cloud)."""
-    machines = list(machines)
+    `local_name` : nom de CETTE machine (Lokkal) ; `machines` : noms des machines liées au compte (cloud) ; None = non lu (aucune ligne), liste vide = lu et AUCUNE
+    machine liée (ligne dite : le modèle n'a pas à déléguer « à la machine de la personne »)."""
+    unknown = machines is None
+    machines = list(machines or [])
     lines: list[str] = []
     surface = tx.SURFACES.get(str(channel or ""))
     if surface is not None:
         lines.append(tx.pick(tx.CHANNEL, lang).format(surface=tx.pick(surface, lang)))
     name = readable_name(local_name)
     quoted = tx.pick(tx.QUOTED, lang).format(name=name) if name else ""
-    if place == "cloud":
-        lines.append(tx.pick(tx.PLACE_CLOUD, lang))
+    if place == "code":  # session de code du cloud : le bac à sable, pas « cloud sans machine » (jamais de ligne sur les machines)
+        lines.append(tx.pick(tx.PLACE_CODE, lang).format(dir=code_dir or "/workspace", mode=code_mode or "default"))
+        lines.append(tx.pick(tx.CODE_HOW, lang))
+    elif place == "cloud":
+        lines.append(tx.pick(tx.PLACE_CLOUD_FIRST_STEPS if first_steps else tx.PLACE_CLOUD, lang))  # fil Premiers pas : le bouton du panneau d'abord
         names = _names(machines, lang)
         if names:
             many = len(machines) > 1
             lines.append(tx.pick(tx.MACHINES_MANY if many else tx.MACHINES_ONE, lang).format(names=names))
+        elif not unknown and not machines:
+            lines.append(tx.pick(tx.MACHINES_NONE, lang))
     elif place == "local":
         lines.append(tx.pick(tx.PLACE_LOCAL, lang).format(name=quoted) if name else tx.pick(tx.PLACE_LOCAL_BARE, lang))
     elif place == "linked":
         lines.append(tx.pick(tx.PLACE_LINKED, lang).format(name=quoted) if name else tx.pick(tx.PLACE_LINKED_BARE, lang))
+    main, heavy = models or (None, None)
+    if main:  # dernière ligne : les lignes d'avant restent identiques ; une ligne « modèle » seule suffit à faire un bloc
+        lines.append(tx.pick(tx.MODEL_TWO, lang).format(main=main, deep=heavy) if heavy
+                     else tx.pick(tx.MODEL_ONE, lang).format(main=main))
     if not lines:
         return ""
     return "\n".join([tx.OPEN, *lines, tx.CLOSE])

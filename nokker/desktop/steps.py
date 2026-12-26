@@ -58,6 +58,7 @@ class Step:
     result: dict[str, Any] | None = None
     error: dict[str, Any] | None = None
     bubble_id: str | None = None
+    flow_sid: str | None = None   # étape du flux `task` que ce pas clôt
     event: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
@@ -155,7 +156,7 @@ class DesktopSteps:
     def _run(self, step: Step) -> None:
         try:
             if step.answer == "go":
-                task = self.svc.submit(step.node, step.op, step.args, wait_s=max(self.svc.wait_s, 60.0))
+                task = self.svc.submit(step.node, step.op, step.args, wait_s=max(self.svc.wait_s, 60.0), step_ok=True)
             else:  # self : observer la cible seule
                 obs = {k: step.args[k] for k in ("job", "window", "app", "snap_id", "ref", "expect_role",
                                                  "expect_name") if k in step.args}
@@ -175,7 +176,24 @@ class DesktopSteps:
         step.event.set()
         self._close_bubble(step, step.status)
 
+    def cancel_thread(self, thread_id: str) -> int:
+        """Arrête : le pas qui attend la personne (ou son geste) dans ce fil est abandonné, rien n'est fait."""
+        n = 0
+        with self._lock:
+            for s in self._steps.values():
+                if s.thread_id == thread_id and s.status in ("waiting", "running"):
+                    s.status, s.error = "failed", {"code": "stopped_by_person"}
+                    s.answer = s.answer or "stop"
+                    s.event.set()
+                    n += 1
+                    self._close_bubble(s, "stop")
+        return n
+
     def _close_bubble(self, step: Step, outcome: str) -> None:
+        flow = getattr(self.svc, "flow", None)
+        if flow is not None:
+            flow.end_step(step.thread_id, step.flow_sid, outcome)
+            flow.waiting(step.thread_id, False)
         if step.bubble_id and self.update_bubble is not None:
             try:
                 self.update_bubble(step.bubble_id, {"waiting": False, "answer": step.answer, "outcome": outcome}, True)

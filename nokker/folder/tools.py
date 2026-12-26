@@ -98,6 +98,21 @@ FOLDER_TOOLS = tuple(name for name, *_ in _SPECS)
 WRITE_TOOLS = {"folder_write": "ecrire", "folder_copy": "copier", "folder_move": "deplacer", "folder_trash": "corbeille"}
 
 
+def _new_tmp(final: str) -> tuple[int, str]:
+    """Fichier temporaire NEUF à côté de `final`, créé en exclusivité (`mkstemp` : O_CREAT|O_EXCL, jamais à travers un lien
+    symbolique)."""
+    import tempfile
+
+    return tempfile.mkstemp(prefix=f".{os.path.basename(final)}.", suffix=".nokker-tmp", dir=os.path.dirname(final))
+
+
+def _drop(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 class FolderError(ValueError):
     """Refus d'un geste : le message est ce que lit le modèle."""
 
@@ -457,10 +472,16 @@ class FolderToolSource:
             raise FolderError(f"{zone}/{rel} est un dossier")
         self._mkdirs(zone, os.path.dirname(rel))
         before = self.journal.keep_original(full) if os.path.isfile(full) else None
-        tmp = os.path.join(os.path.dirname(full), f".{os.path.basename(full)}.nokker-tmp")
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.replace(tmp, full)  # atomique : l'original (copié avant) n'est jamais écrit sur place
+        fd, tmp = _new_tmp(full)
+        try:
+            # mkstemp crée en 0600 : on garde les droits d'un fichier remplacé, 0644 pour un nouveau (comme avant).
+            os.fchmod(fd, (os.lstat(full).st_mode & 0o777) if before is not None else 0o644)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, full)
+        except BaseException:
+            _drop(tmp)
+            raise  # atomique : l'original (copié avant) n'est jamais écrit sur place
         after = hashlib.sha256(data).hexdigest()
         self.journal.note_write(zone, rel, before, after)
         return before, after
@@ -490,9 +511,15 @@ class FolderToolSource:
         if os.path.lexists(dst):
             raise FolderError(f"{step['vers']} existe déjà : choisis un autre nom")
         self._mkdirs(zone, os.path.dirname(rel))
-        tmp = os.path.join(os.path.dirname(dst), f".{os.path.basename(dst)}.nokker-tmp")
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
+        fd, tmp = _new_tmp(dst)
+        try:
+            with open(src, "rb") as fsrc, os.fdopen(fd, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst)
+            shutil.copystat(src, tmp)
+            os.replace(tmp, dst)
+        except BaseException:
+            _drop(tmp)
+            raise
         self.journal.note_write(zone, rel, None, sha256_file(dst))
         return self._finish(idx, {"action": "copier", "chemin": step["chemin"], "vers": step["vers"]})
 

@@ -96,3 +96,55 @@ def test_abandoned_primary_is_closed_and_shared_one_never():
     p, f = Detachable("p", delay=0.5), Fake("f")
     assert call(HedgedProvider(p, f, 0.05)) == "f:ok"
     assert p.twins and p.twins[0].closed and not p.closed
+
+
+def test_clients_are_reused_across_calls_and_never_after_an_abandon():
+    """Un appel qui aboutit rend son client propre (connexion chaude) : pas un client neuf par appel. Un primaire abandonné
+    ferme le sien et ne le rend jamais."""
+    import threading
+
+    from nokker.core.ports import Completion
+    from nokker.core.turn import Message, Usage
+    from nokker.providers.hedged import HedgedProvider
+
+    class Twin:
+        def __init__(self, parent, slow=None):
+            self.parent, self._closed, self.slow = parent, False, slow
+            self.model = "m"
+
+        def complete(self, messages, tools, *, reasoning, session_key, max_tokens=None, on_delta=None, **kw):
+            if self.parent.slow is not None:
+                self.parent.slow.wait(5)
+            return Completion(message=Message("assistant", content="ok"), usage=Usage(prompt=1, completion=1), model="m", latency_s=0)
+
+        def close(self):
+            self._closed = True
+
+    class Primary:
+        model = "m"
+
+        def __init__(self):
+            self.made, self.slow = [], None
+
+        def detached(self):
+            t = Twin(self)
+            self.made.append(t)
+            return t
+
+    class Fallback:
+        model = "f"
+
+        def complete(self, messages, tools, *, reasoning, session_key, max_tokens=None, **kw):
+            return Completion(message=Message("assistant", content="repli"), usage=Usage(prompt=1, completion=1), model="f", latency_s=0)
+
+    prim = Primary()
+    h = HedgedProvider(prim, Fallback(), hedge_after_s=2.0)
+    for _ in range(6):
+        assert h.complete([], [], reasoning=False, session_key="s").message.content == "ok"
+    assert h.detached_made == 1 and len(prim.made) == 1 and not prim.made[0]._closed  # le même client, chaud
+    prim.slow = threading.Event()
+    h2 = HedgedProvider(prim, Fallback(), hedge_after_s=0.05)
+    assert h2.complete([], [], reasoning=False, session_key="s").message.content == "repli"  # abandonné
+    abandoned = prim.made[-1]
+    prim.slow.set()
+    assert abandoned._closed and abandoned not in h2._idle  # fermé, jamais rendu

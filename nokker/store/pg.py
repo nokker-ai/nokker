@@ -85,6 +85,8 @@ def _enc_message(m: Message) -> dict[str, Any]:
          "tool_call_id": m.tool_call_id, "name": m.name}
     if m.thinking_blocks:  # JSONB : clé ajoutée seulement quand il y en a, les anciens tours se relisent à l'identique
         d["thinking_blocks"] = m.thinking_blocks
+    if m.data_class:  # idem : clé posée seulement quand une politique de classe est active
+        d["data_class"] = m.data_class
     return d
 
 
@@ -92,7 +94,7 @@ def _dec_message(d: dict[str, Any]) -> Message:
     return Message(role=d["role"], content=d.get("content", ""),
                     tool_calls=[_dec_tool_call(t) for t in d.get("tool_calls", [])],
                     tool_call_id=d.get("tool_call_id"), name=d.get("name"),
-                    thinking_blocks=list(d.get("thinking_blocks") or []))
+                    thinking_blocks=list(d.get("thinking_blocks") or []), data_class=d.get("data_class") or None)
 
 
 def _enc_call(c: LLMCall) -> dict[str, Any]:

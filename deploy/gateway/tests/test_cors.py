@@ -29,12 +29,12 @@ def preflight(origin, method="GET", headers="authorization", host="jean.nokker.a
 async def test_preflight_exact_origins_without_tunnel_or_token(env):  # noqa: F811
     _, c = env
     for origin in (APP, IOS, ANDROID):  # machine hors ligne : la pré-vérification ne passe pas par le tunnel
-        r = await c.options("/v1/threads/search", headers=preflight(origin, headers="authorization, x-session-id, x-nokker-surface"))
+        r = await c.options("/v1/threads/search", headers=preflight(origin, headers="authorization, x-session-id, x-nokker-surface, x-nokker-kinds"))
         assert r.status == 204, origin
         assert r.headers["Access-Control-Allow-Origin"] == origin and r.headers["Vary"] == "Origin"
         assert "Access-Control-Allow-Credentials" not in r.headers
         assert r.headers["Access-Control-Allow-Headers"] == (
-            "Authorization, Content-Type, X-Session-Id, X-Nokker-Stream-Tokens, Last-Event-ID, User-Agent, X-Nokker-Surface")
+            "Authorization, Content-Type, X-Session-Id, X-Nokker-Stream-Tokens, Last-Event-ID, User-Agent, X-Nokker-Surface, X-Nokker-Kinds")
         assert r.headers["Access-Control-Max-Age"] == "600"
         assert r.headers["Access-Control-Allow-Methods"] == "GET, POST, PUT, PATCH, DELETE"
     for bad in ("https://evil.example", "null", "https://app.nokker.ai.evil.example", "http://localhost",
@@ -50,9 +50,9 @@ async def test_preflight_exact_origins_without_tunnel_or_token(env):  # noqa: F8
                        ("/v1/tunnel", "relay.nokker.app"), ("/index.html", "jean.nokker.app")):
         r = await c.options(path, headers=preflight(IOS, host=host))
         assert "Access-Control-Allow-Origin" not in r.headers, (path, host)
-    # un OPTIONS qui n'est pas une pré-vérification suit le chemin ordinaire (ici : machine hors ligne, 502)
+    # un OPTIONS qui n'est pas une pré-vérification suit le chemin ordinaire (ici : machine hors ligne, 503)
     r = await c.options("/v1/threads", headers=H(Origin=IOS))
-    assert r.status == 502
+    assert r.status == 503
 
 
 async def test_responses_carry_cors_for_listed_origins_and_drop_the_machines_own(env):  # noqa: F811
@@ -79,7 +79,7 @@ async def test_responses_carry_cors_for_listed_origins_and_drop_the_machines_own
     task.cancel()
     await ws.close()
     r = await c.get("/v1/threads", headers=H(Origin=ANDROID, Authorization="Bearer a.jean.sig"))
-    assert r.status == 502 and r.headers["Access-Control-Allow-Origin"] == ANDROID  # « hors ligne », lisible
+    assert r.status == 503 and r.headers["Access-Control-Allow-Origin"] == ANDROID  # « hors ligne », lisible
 
 
 async def test_surface_header_reaches_the_machine_through_the_relay(env):  # noqa: F811
@@ -96,3 +96,17 @@ async def test_surface_header_reaches_the_machine_through_the_relay(env):  # noq
 
 def test_cors_origin_list_is_exact():
     assert R.CORS_ORIGINS == frozenset({APP, IOS, ANDROID})
+
+
+async def test_kinds_header_is_allowed_in_preflight_and_reaches_the_machine(env):  # noqa: F811
+    """X-Nokker-Kinds (kinds de bulles que le web sait afficher) : pré-vol accepté, transmis tel quel à la machine."""
+    _, c = env
+    r = await c.options("/v1/events", headers=preflight(APP, headers="authorization, x-nokker-kinds"))
+    assert r.status == 204 and "X-Nokker-Kinds" in r.headers["Access-Control-Allow-Headers"]
+    seen = []
+    ws, task = await open_tunnel(c, seen=seen, handler=cors_from_machine)
+    r = await c.get("/v1/threads", headers=H(Origin=APP, Authorization="Bearer a.jean.sig", **{"X-Nokker-Kinds": "file,page"}))
+    assert r.status == 200
+    assert {k.lower(): v for k, v in seen[0][0]["headers"]}["x-nokker-kinds"] == "file,page"
+    task.cancel()
+    await ws.close()

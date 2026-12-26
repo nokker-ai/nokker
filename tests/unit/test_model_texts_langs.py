@@ -57,7 +57,8 @@ def test_texts_keep_the_second_person_and_name_no_internal_word():
         for lang in ("en", "de", "it"):
             low = table[lang].lower()
             assert "noyau" not in low and "kernel" not in low, (key, lang)
-            assert "Sie " not in table[lang].replace("Sie die", "").replace("sie ", "") or key.startswith("tool.family"), (key, lang)
+            assert "Sie " not in table[lang].replace("Sie die", "").replace("sie ", "") or key.startswith("tool.family") \
+                or key in ("gate.url_whitespace_refused", "gate.url_not_showable"), (key, lang)  # textes gelés par HPC (26.12.2026) : « Sie » = elle (l'adresse), pas le vouvoiement
 
 
 def test_fingerprints_are_frozen_per_language():

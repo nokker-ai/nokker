@@ -22,7 +22,9 @@ for f in install.sh backup.sh; do
   # Code sans commentaires (ligne de commentaire, ou « espace # espace » en fin de ligne), hors catalogue et aide.
   sed -e '/^# >>> fr_text/,/^# <<< fr_text/d' -e "/^usage() {/,/^}/d" -e 's/^[[:space:]]*#.*$//' \
       -e 's/[[:space:]]#[[:space:]].*$//' "$src" > "$TMP/code.sh"
-  bad=$(grep -nE "(^|[^A-Za-z_])(say|warn|die|ask|msg) +[^' ]" "$TMP/code.sh" | grep -vE "(say|warn|die|ask|msg)\(\)" | grep -vF 'msg "$@"' || true)   # relais des fonctions de message
+  # Le texte des messages est vidé avant la recherche : un message qui contient « ask » ou « say » n'est pas un appel (25.12.2026, « ask for help »).
+  sed "s/'[^']*'/''/g" "$TMP/code.sh" > "$TMP/code-nomsg.sh"
+  bad=$(grep -nE "(^|[^A-Za-z_])(say|warn|die|ask|msg) +[^' ]" "$TMP/code-nomsg.sh" | grep -vE "(say|warn|die|ask|msg)\(\)" | grep -vF 'msg "$@"' || true)   # relais des fonctions de message
   [ -z "$bad" ] && ok || fail "$f : message sans format anglais entre apostrophes : $bad"
   grep -oE "(^|[^A-Za-z_])(say|warn|die|ask|msg) +'[^']*'" "$TMP/code.sh" | sed "s/^[^']*'//; s/'\$//" | sort -u > "$TMP/used"
   [ -s "$TMP/used" ] && ok || fail "$f : aucun message trouvé"
@@ -95,6 +97,7 @@ if command -v bash >/dev/null 2>&1 && tar --version 2>/dev/null | grep -q GNU; t
 case "$1 $2" in
   "volume inspect") exit 1;;
   "context inspect") echo "unix:///var/run/docker.sock";;
+  "inspect -f") echo "running:0";;   # noyau stable (core_stable)
 esac
 exit 0
 EOF
@@ -107,7 +110,7 @@ EOF
   REL="$TMP/rel"; bash "$HERE/bundle.sh" 0.0.0-test "$REL" >/dev/null 2>&1 && ok || fail "bundle.sh"
   e2e() { # e2e NOM LANGUE [ARGS…] → $OUT ; HOME et config propres à NOM
     h="$TMP/e2e-$1"; envlang=$2; shift 2   # sh n'a pas de variables locales : pas « lg », celle de la boucle
-    OUT=$(env -i HOME="$h" XDG_CONFIG_HOME="$h/.config" PATH="$FAKE:$PATH" NOKKER_LANG="$envlang" NOKKER_RELEASE_BASE="file://$REL" \
+    OUT=$(env -i HOME="$h" XDG_CONFIG_HOME="$h/.config" PATH="$FAKE:$PATH" NOKKER_STABLE_STEP=0 NOKKER_LANG="$envlang" NOKKER_RELEASE_BASE="file://$REL" \
           NOKKER_SKIP_PULL=1 NOKKER_NO_CLI=1 sh "$INST" --version 0.0.0-test --no-open --yes "$@" 2>&1); RC=$?
   }
   SH=e2e
@@ -133,10 +136,13 @@ EOF
     # --lang, l'environnement dit l'autre : la relance doit garder celle de --lang (NOKKER_LANG=$L, pas l'héritage).
     { cat "$HERE/install.sh"; echo "# autre version"; } > "$TMP/other-install.sh"; INST="$TMP/other-install.sh"
     if [ "$lg" = en ]; then other=fr; else other=en; fi
-    e2e "$lg" "$other" --update --lang "$lg"
+    # --sans-sauvegarde : la mise à jour sauvegarde d'abord (ce bac n'a pas de Postgres) ; l'option doit survivre à la relance.
+    e2e "$lg" "$other" --update --sans-sauvegarde --lang "$lg"
     [ "$RC" = 0 ] && ok || fail "e2e $lg : --update, code $RC : $OUT"
     if [ "$lg" = en ]; then expect "relance en" "installer of version 0.0.0-test"; expect "après relance en" "is ready"
-    else expect "relance fr" "installeur de la version 0.0.0-test"; expect "après relance fr" "est prêt"; fi
+      expect "sans sauvegarde en" "--no-backup: updating WITHOUT a backup"
+    else expect "relance fr" "installeur de la version 0.0.0-test"; expect "après relance fr" "est prêt"
+      expect "sans sauvegarde fr" "--sans-sauvegarde : mise à jour SANS sauvegarde"; fi
     INST="$HERE/install.sh"
     e2e "$lg" "$lg" --uninstall --purge
     [ "$RC" = 0 ] && ok || fail "e2e $lg : --uninstall --purge, code $RC : $OUT"

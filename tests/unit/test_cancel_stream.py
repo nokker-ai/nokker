@@ -85,7 +85,7 @@ def test_cancel_cuts_the_stream_at_the_next_piece_and_closes_the_response():
     assert "très longue" not in turn.reply  # texte partiel non gardé
     assert sink.resets >= 1  # le client vide le texte partiel déjà affiché
     assert any(v.rule == "loop:cancelled_stream" for v in turn.verdicts)
-    assert "th_c" not in k._cancelled  # l'annulation est consommée : le tour suivant n'en hérite pas
+    assert not k.cancel_requested("th_c")  # l'annulation est consommée : le tour suivant n'en hérite pas
 
 
 def test_cancel_through_the_hedged_provider_too():

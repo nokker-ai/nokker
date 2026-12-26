@@ -87,6 +87,21 @@ class MinorState:
     policy: Policy
 
 
+MAIL_MAX_TRIES = 4  # un envoi à l'invitation + 3 renvois : au-delà, 409 `mail_limit`
+
+
+@dataclass(frozen=True)
+class InviteMail:
+    """Tout ce que front1 reçoit pour le mail d'invitation : rien d'autre (ni l'adresse du payeur, ni son compte)."""
+
+    email: str
+    lang: str
+    inviter_first_name: str
+    household_name: str
+    invite_id: str
+    invitee_account: str = ""  # non vide quand le compte de l'invité existe déjà (front1 choisit la variante « compte existant »)
+
+
 @dataclass
 class Household:
     team: Team
@@ -104,6 +119,11 @@ class Household:
     # Palier → ses plafonds (`turns_per_day`, `turns_per_week`, `household_members`) ; posé avec `payer_plan`.
     plan_caps: Callable[[str], dict[str, Any] | None] | None = None
     clock: Callable[[], float] = field(default=time.time)
+    # Mail d'invitation (QA 06.12) : `invite_mailer(InviteMail)` demande à front1 de l'envoyer (lève en cas d'échec) ;
+    # None = pas de front1, aucun envoi tenté. `mail_dispatch` : exécute l'envoi (le serveur y met un fil d'arrière-plan,
+    # les tests l'exécutent sur place) ; l'échec n'annule JAMAIS l'invitation.
+    invite_mailer: Callable[[InviteMail], None] | None = None
+    mail_dispatch: Callable[[Callable[[], None]], None] = field(default=lambda fn: fn())
 
     @property
     def store(self) -> Any:
@@ -291,7 +311,8 @@ class Household:
     @staticmethod
     def _invite_json(i: Invite) -> dict[str, Any]:
         return {"id": i.id, "email": i.email, "first_name": i.first_name, "profile": i.profile, "state": i.state,
-                "created_at": _iso(i.created_at), "expires_at": _iso(i.expires_at), "decided_at": _iso(i.decided_at)}
+                "created_at": _iso(i.created_at), "expires_at": _iso(i.expires_at), "decided_at": _iso(i.decided_at),
+                "mail": {"state": i.mail_state, "at": _iso(i.mail_at), "error": i.mail_error}}
 
     def invite(self, actor: Any, body: dict[str, Any], *, ip: str | None = None) -> dict[str, Any]:
         p, _ = self._payer(actor)
@@ -329,7 +350,62 @@ class Household:
             self.store.add_consent(actor, Consent(id=0, household_id=p.id, guardian_account=actor.account_id,
                                                   minor_email=email, invite_id=inv.id, profile=profile,
                                                   version_sha=version, lang=lang, granted_at=now, ip=ip))
-        return self._invite_json(inv)
+        self._send_invite_mail(actor, p, inv, str(body.get("lang") or ""))
+        return self._invite_json(self.store.invite(actor, inv.id) or inv)
+
+    @staticmethod
+    def _mail_lang(value: str) -> str:
+        return "en" if str(value or "").lower().startswith("en") else "fr"  # langues du gabarit de front1
+
+    def _send_invite_mail(self, actor: Any, p: Project, inv: Invite, lang: str = "", wait: bool = False) -> str:
+        """Demande à front1 d'envoyer le mail, hors de la requête ; l'état (sent | failed + code court) est rangé sur
+        l'invitation, visible du payeur. Sans `invite_mailer` : aucun essai, rien d'inventé."""
+        mailer = self.invite_mailer
+        if mailer is None:
+            return ""
+        mail = InviteMail(email=inv.email, lang=self._mail_lang(lang or getattr(actor, "lang", "") or ""),
+                          inviter_first_name=self._first_name(actor.account_id), household_name=p.name, invite_id=inv.id,
+                          invitee_account=inv.invitee_account or "")
+
+        outcome: list[str] = []
+
+        def send() -> None:
+            try:
+                mailer(mail)
+                state, error = "sent", ""
+            except Exception as exc:  # noqa: BLE001 — le mail ne casse jamais l'invitation
+                state, error = "failed", "send_failed"
+                # Statut HTTP et code d'erreur de front1 (jamais le corps), clés et LONGUEURS du corps envoyé (jamais les valeurs) : de quoi
+                # voir quel champ la validation de front1 a refusé (prod 06.12 : 400 « invalid », prénom vide).
+                shape = {k: len(str(v or "")) for k, v in vars(mail).items()}
+                logger.warning("foyer : mail d'invitation %s non envoyé (%s, statut %s, code %s) ; champs et longueurs : %s", inv.id,
+                               exc.__class__.__name__, getattr(exc, "status", "?"), getattr(exc, "code", "?"), shape)
+            outcome.append(state)
+            try:
+                self.store.set_invite_mail(actor, inv, state, error, self.clock())
+            except Exception:  # noqa: BLE001
+                logger.warning("foyer : état du mail d'invitation %s non rangé", inv.id, exc_info=True)
+
+        if wait:  # renvoi : synchrone, la réponse dit l'état d'APRÈS (et le 502 si rien n'est parti)
+            send()
+        else:
+            self.mail_dispatch(send)
+        return outcome[0] if outcome else ""
+
+    def resend_invite(self, actor: Any, invite_id: str, lang: str = "") -> dict[str, Any]:
+        p, _ = self._payer(actor)
+        inv = self.store.invite(actor, invite_id) if tm.is_invite_id(invite_id) else None
+        if inv is None or inv.project_id != p.id:
+            raise TeamError(404, "not_found", "invitation inconnue")
+        if inv.state != "pending":
+            raise TeamError(409, "not_pending", f"invitation déjà {inv.state}")
+        if self.invite_mailer is None:
+            raise TeamError(409, "mail_unavailable", "l'envoi de mails d'invitation n'est pas disponible")
+        if inv.mail_count >= MAIL_MAX_TRIES:
+            raise TeamError(409, "mail_limit", f"{MAIL_MAX_TRIES - 1} renvois au plus par invitation")
+        if self._send_invite_mail(actor, p, inv, lang, wait=True) == "failed":
+            raise TeamError(502, "send_failed", "le mail d'invitation n'est pas parti (front1 l'a refusé ou ne répond pas)")
+        return self._invite_json(self.store.invite(actor, inv.id) or inv)
 
     def invitations(self, actor: Any) -> dict[str, Any]:
         p, _ = self._payer(actor)
@@ -376,6 +452,21 @@ class Household:
             self._no_training(actor.account_id)
         self._changed(actor.account_id)
         return self.view(actor)
+
+    def accept_from_signup(self, actor: Any, invite_id: str) -> bool:
+        """Un invité SANS compte qui vient de s'inscrire par le lien de CETTE invitation au foyer y entre dans le même geste (qa 07.12 :
+        l'inscription créait le compte puis demandait un second « Accepter » à l'écran Foyer). Adulte seulement : un profil enfant garde
+        son acceptation explicite. Jamais bloquant : l'inscription est déjà faite, l'invitation reste à accepter à l'écran Foyer."""
+        try:
+            with household_access():
+                inv = self.team._my_pending(actor, invite_id)
+            if inv.kind != hm.KIND or inv.profile in hm.MINOR_PROFILES:
+                return False
+            self.accept(actor, invite_id)
+            return True
+        except Exception:  # noqa: BLE001 — foyer plein, suspendu, déjà dans un foyer, invitation périmée : l'écran Foyer le dira
+            logger.info("foyer : acceptation à l'inscription non faite pour %s", getattr(actor, "account_id", "?"), exc_info=True)
+            return False
 
     def _adopt_first_name(self, account_id: str, first_name: str) -> None:
         """Prénom saisi à l'invitation, recopié dans le compte de l'invité s'il n'en a pas encore (il le change dans Mon

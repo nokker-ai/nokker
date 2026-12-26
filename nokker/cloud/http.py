@@ -11,6 +11,7 @@ Routes (rien d'autre n'est exposé ; `handle` rend False tant que `configure` n'
     POST /v1/link/token    {device_code}        → {state, api_key, machine_token, account, relay_host, inference_base}
     POST /v1/link/revoke   (Bearer jeton de machine)
     GET  /v1/gateway/machine (Bearer jeton de machine) → {machine_id, name, tenant, inference}  (pour le relais)
+    GET  /v1/gateway/machine/usage (Bearer jeton de machine) → {unit: turns, day, week, non_person, inference_calls}  (nombres, lecture seule)
     POST /v1/gateway/machine/load {charge} (Bearer jeton de machine) → {stored, at}  (charge de la machine, lot X5)
     POST /v1/gateway/token (session du compte) → {access_token, expires_in}  (navigateur → <nom>.nokker.app)
     GET  /v1/.well-known/jwks.json (aussi /.well-known/jwks.json en interne)
@@ -58,7 +59,7 @@ Modération des pages publiques (§7.26, point 6 ; nokker/cloud/moderation.py, m
 Deck multi-machines et agents placés (lot X15, docs/LOKKAL.md §7.19, nokker/cloud/crew.py) :
     GET  /v1/link/deck (session du compte) → toutes les machines du compte, leurs sessions, leurs agents, leurs cartes
     POST /v1/gateway/machine/deck {v, sessions, agents, threads (v2), pending_approvals} (jeton de machine) → {stored, at}
-    POST /v1/gateway/notify {kind, thread_id, title|null} (jeton de machine, 30/min, sinon 429 + Retry-After)
+    POST /v1/gateway/notify {kind, thread_id, title|null, approval_id? (awaiting_approval seul : le lien ouvre la carte si elle est connue), count? (fins regroupées)} (jeton de machine, 30/min, sinon 429 + Retry-After ; 202 envoyée, 200 {sent: false, reason: "present"|"disabled"} pour une fin supprimée)
          → 202 {queued, channels} | 400 bad_kind | bad_thread : notification SANS
          contenu aux appareils du propriétaire (docs/LOKKAL-PHONE.md §1.2 point 5)
     POST /v1/gateway/presence {online} (jeton de machine, appelé par le relais) → {stored, online}
@@ -84,7 +85,7 @@ from typing import Any
 import httpx
 
 from nokker.config import valid_client_tag
-from nokker.cloud.link import LinkService, Signer
+from nokker.cloud.link import GatewayNameError, LinkService, Signer
 
 logger = logging.getLogger("nokker.cloud.http")
 RATE_MAX, RATE_WINDOW_S = 20, 60.0
@@ -122,6 +123,7 @@ class CloudLink:
     # (locataire, machine, usage, durée s, modèle), appelé dans tenant_scope(locataire)
     record_usage: Callable[..., None] | None = None
     store: Any = None  # Store du noyau : miroir web ⇄ Lokkal (nokker/cloud/mirror.py)
+    first_name_of: Callable[[str], str] | None = None  # compte → prénom (nom de passerelle par défaut : « alex-7f2a »)
     mirror_allowed: Callable[[str], bool] | None = None  # compte → miroir permis (abonnés) ; None = miroir éteint
     gateway_auth: Any = None  # nokker.cloud.gateway_auth.GatewayAuth : connexion par la passerelle (§7.3)
     relay: Any = None  # nokker.cloud.relay.ConnectorRelay : connecteurs relayés vers Lokkal (lot X20) ; None = éteints
@@ -137,6 +139,9 @@ class CloudLink:
     # Délégation web → Lokkal (lot X21) : demandes de relais ; None = routes /v1/handoffs absentes (404).
     handoffs: Any = None
     mirror_notes: Any = None  # notes en miroir (MemoryMirrorNotes / PgMirrorNotes, migration 025)
+    # Plancher de classe du relais d'inférence : `(machine, session) -> "standard" | "confidential" | None`. Le relais ne peut
+    # jamais ABAISSER la classe annoncée par la machine : la plus stricte des deux part au Router. None = pas de plancher propre.
+    class_floor: Callable[[Any, str], str | None] | None = None
     # Pages copiées pour être servies machine éteinte (MemoryMirrorPages / PgMirrorPages, migration 033) ; None = routes
     # absentes (404). Plafond par compte, toutes machines ; clé que le relais présente pour lire une copie ("" = route
     # du relais fermée : sans clé, rien n'est servi depuis le miroir).
@@ -205,7 +210,7 @@ class CloudLink:
 _cloud: CloudLink | None = None
 
 
-_RE_MACHINE = re.compile(r"^/v1/link/machines/(mc_[0-9a-f]{16})/(revoke|pages-token)$")
+_RE_MACHINE = re.compile(r"^/v1/link/machines/(mc_[0-9a-f]{16})/(revoke|pages-token|rename)$")
 _RE_PAGE_ID = re.compile(r"^pg_[0-9a-f]{16}$")
 _RE_RELAY_CALL = re.compile(r"^/v1/gateway/connectors/([a-z_]{1,32})/call$")
 RELAY_RATE_MAX = 120  # appels relayés par minute et machine : une session lit volontiers une boîte en rafale
@@ -344,8 +349,12 @@ def handle(h: Any, method: str, path: str) -> bool:
             return True
         body = h._read_json_body()
         try:
+            try:
+                first = (c.first_name_of(account) if c.first_name_of is not None else "") or ""
+            except Exception:  # noqa: BLE001 — sans prénom : le nom déclaré par la machine (lisible) ou « machine-xxxx »
+                first = ""
             h._json(200, c.links.approve(str(body.get("user_code") or ""), account, tenant,
-                                         str(body.get("decision") or "approve")))
+                                         str(body.get("decision") or "approve"), first_name=first))
         except LookupError as e:
             _code_failed(c, account, ip)
             h._json(404, {"error": {"message": str(e)}})
@@ -402,6 +411,9 @@ def handle(h: Any, method: str, path: str) -> bool:
         _purge_pages(c, machine.tenant, machine.id)  # machine déliée : ses pages copiées partent avec le lien
         _sites_registry_unlinked(c, machine.account)
         h._json(200, {"revoked": True})
+        return True
+    if path == "/v1/gateway/machine/usage" and method == "GET":
+        _machine_usage(h, c, machine)
         return True
     if path == "/v1/gateway/machine/load" and method == "POST":
         _machine_load(h, c, machine)
@@ -575,6 +587,9 @@ def _account_machines(h: Any, c: CloudLink, method: str, path: str, m: Any) -> N
             return
         now = time.time()
         h._json(200, {"machines": [{"machine_id": x.id, "name": x.name, "host": "" if x.kind == "phone" else x.host,
+                                    "url": "" if x.kind == "phone" else f"https://{x.host}",
+                                    "name_is_default": x.kind != "phone" and x.name_is_default,
+                                    "online": _machine_online(x), "offline_at": x.offline_at,
                                     "created_at": x.created_at,
                                     "last_seen_at": x.last_seen_at, "load": x.load, "load_at": x.load_at,
                                     "load_age_s": None if x.load_at is None else max(0, int(now - x.load_at)),
@@ -584,6 +599,22 @@ def _account_machines(h: Any, c: CloudLink, method: str, path: str, m: Any) -> N
     machine_id, action = m.group(1), m.group(2)
     if method != "POST":
         h._json(404, {"error": {"message": "not found"}})
+        return
+    if action == "rename":  # docs/GATEWAY.md §4.1 : nom choisi par le compte ; l'ancien nom cesse de répondre
+        if not c.rate_ok(f"rename:{account}"):
+            h._json(429, {"error": {"code": "rate", "message": "trop de demandes"}})
+            return
+        body = h._read_json_body()
+        ip = (h.headers.get("CF-Connecting-IP") or "").strip() or (h.client_address[0] if getattr(h, "client_address", None) else None)
+        try:
+            out = c.links.rename_machine(account, machine_id, str(body.get("name") or ""), ip=ip)
+        except GatewayNameError as e:
+            h._json(e.status, {"error": {"code": e.code, "message": str(e)}})
+            return
+        if out is None:
+            h._json(404, {"error": {"message": "not found"}})
+        else:
+            h._json(200, out)
         return
     if action == "revoke":
         if c.links.revoke_machine(account, machine_id):
@@ -603,6 +634,38 @@ def _account_machines(h: Any, c: CloudLink, method: str, path: str, m: Any) -> N
         h._json(404, {"error": {"message": "not found"}})
         return
     _pages_link(h, c, machine, account, tenant, h._read_json_body())
+
+
+def _machine_online(x: Any) -> bool:
+    """En ligne : vue par le relais, et soit jamais déclarée hors ligne, soit une charge reçue APRÈS la fermeture du tunnel (même règle
+    que le deck, docs/LOKKAL.md §7.19). Un nœud téléphone n'a pas de tunnel."""
+    if x.kind == "phone" or x.last_seen_at is None:
+        return False
+    return x.offline_at is None or (x.load_at is not None and x.load_at > x.offline_at)
+
+
+def _machine_usage(h: Any, c: CloudLink, machine: Any) -> None:
+    """`GET /v1/gateway/machine/usage` (jeton de machine, comme `GET /v1/gateway/machine`) : où en est le COMPTE de la machine, en nombres :
+    tours du jour et de la semaine avec plafond et pourcentage, tours hors personne et leur part, appels relayés, heure de reprise. Lecture
+    seule, rien n'est compté ; aucun identifiant. Erreurs JSON `{"error": {"code", "message"}}` comme `GET /v1/gateway/machine`."""
+    from nokker.tenancy.context import INTERNAL_TENANT, tenant_scope
+    from nokker.tenancy.limits import day_window
+
+    if not c.rate_ok(f"usage:{machine.id}"):
+        h._json(429, {"error": {"code": "rate", "message": "trop d'appels", "retry_after_s": int(RATE_WINDOW_S)}})
+        return
+    lim = c.limits
+    if lim is None or machine.tenant == INTERNAL_TENANT:
+        h._json(200, {"unit": "turns", "limited": False})  # locataire interne ou quotas éteints : aucun plafond
+        return
+    with tenant_scope(machine.tenant):
+        out = lim.snapshot(machine.account)
+        day = day_window(lim.clock())[0].date()
+        used = lim.counter.read(machine.tenant, f"{machine.account}#inference", day, "turns")
+    out["limited"] = True
+    out["inference_calls"] = {"used": used, "cap": c.inference_calls_per_day,
+                              "percent": round(100.0 * used / c.inference_calls_per_day, 1) if c.inference_calls_per_day else None}
+    h._json(200, out)
 
 
 def _machine_load(h: Any, c: CloudLink, machine: Any) -> None:
@@ -904,6 +967,16 @@ def _machine_notify(h: Any, c: CloudLink, machine: Any) -> None:
         h._json(400, {"error": e.code, "message": str(e)})
         return
     used: list[str] = []
+    suppressed = getattr(c.notify_machine, "suppressed", None)
+    if callable(suppressed):  # une « fin » que le compte ne veut pas ou n'a pas besoin de recevoir : 200, jamais une erreur
+        try:
+            reason = suppressed(machine, event)
+        except Exception:  # noqa: BLE001
+            logger.exception("règles de notification de la machine %s en échec", machine.id)
+            reason = None
+        if reason:
+            h._json(200, {"sent": False, "reason": reason})
+            return
     if c.notify_machine is not None:
         try:
             used = list(c.notify_machine(machine, event) or [])
@@ -1367,6 +1440,34 @@ def _served_headers(upstream: Any) -> list[tuple[str, str]]:
     return [(n, v) for n, v in ((SERVED_HEADER, served), (UPSTREAM_HEADER, up)) if v and v.isascii()]
 
 
+GATE_CLASSES = ("standard", "confidential")  # liste FERMÉE des valeurs de `X-Gate-Class` relayées (docs/DATA-CLASS.md)
+
+
+def _relayed_gate_class(h: Any, c: CloudLink, machine: Any) -> tuple[str | None, str | None]:
+    """`(classe à relayer, erreur)`. Valeur du client : exactement `standard` ou `confidential`, sinon erreur (400, jamais relayée
+    brute) ; absente : rien n'est inventé (c'est le plancher de la clé côté Router). Le plancher du relais (`class_floor`, s'il
+    en a un pour ce compte ou ce fil) ne peut qu'ÉLEVER : `confidential` l'emporte toujours ; un plancher illisible vaut
+    `confidential` (échec fermé)."""
+    raw = h.headers.get("X-Gate-Class")
+    sent = None
+    if raw is not None:
+        sent = raw.strip()
+        if sent not in GATE_CLASSES:
+            return None, "X-Gate-Class : standard ou confidential"
+    floor = None
+    if c.class_floor is not None:
+        try:
+            floor = c.class_floor(machine, str(h.headers.get("X-Session-Id") or "")[:128])
+        except Exception:  # noqa: BLE001 — plancher illisible : confidentiel
+            logger.warning("relais d'inférence : plancher de classe illisible", exc_info=True)
+            floor = "confidential"
+        if floor is not None and floor not in GATE_CLASSES:
+            floor = "confidential"
+    if "confidential" in (sent, floor):
+        return "confidential", None
+    return (sent or floor), None
+
+
 def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
     """Relaie un appel compatible OpenAI au Router, avec la clé de nokker.ai ; l'usage est compté au locataire de la
     machine. Flux SSE relayé tel quel quand `stream` est demandé.
@@ -1397,6 +1498,10 @@ def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
     if not isinstance(body, dict):
         h._json(400, {"error": {"message": "objet JSON attendu"}})
         return
+    gate_class, gate_err = _relayed_gate_class(h, c, machine)
+    if gate_err is not None:
+        h._json(400, {"error": {"code": "bad_gate_class", "message": gate_err}})
+        return
     model = str(body.get("model") or c.default_model or "")
     if c.models and model not in c.models:
         h._json(400, {"error": {"code": "model_not_allowed",
@@ -1407,10 +1512,19 @@ def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
         body["model"] = model
         raw = json.dumps(body).encode()
     session = str(h.headers.get("X-Session-Id") or "")[:128]  # fil de la session Lokkal (affinité du Router)
+    turn_id = str(h.headers.get("X-Nokker-Turn") or "")[:64]
+    # Origine transmise par le Lokkal, authentifiée par le jeton de MACHINE : elle ne peut que DURCIR (jamais « personne » pour un
+    # appel que le justificatif du cloud classe autrement) ; absente (Lokkal ancien) : personne, compté sans être limité.
+    from nokker.tenancy import origin as origin_mod
+
+    origin = origin_mod.harden(origin_mod.PERSON, h.headers.get(origin_mod.HEADER))
     with tenant_scope(machine.tenant):
-        ticket = _inference_quota(c, machine, body, session)
+        ticket = _inference_quota(c, machine, body, session, turn_id, origin)
     if ticket.refused is not None:
+        _forget_turn_id(turn_id, machine.id)
         err: dict[str, Any] = {"code": "quota_exceeded", "message": ticket.refused}
+        if ticket.rule == "limits:non_person_share":
+            err["rule"] = ticket.rule  # un programme comprend que c'est SA limite (pas celle de la personne), sans lire le texte
         if ticket.retry_at is not None:  # fin de la période en cours (ISO 8601 UTC) ; absent quand elle n'est pas calculable
             err["retry_at"] = ticket.retry_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         h._json(403, {"error": err})
@@ -1421,6 +1535,8 @@ def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
     tag = str(h.headers.get("X-Nokker-Client") or "")
     if valid_client_tag(tag):  # étiquette de déploiement de la machine, relayée telle quelle ; invalide : ignorée
         headers["X-Nokker-Client"] = tag
+    if gate_class is not None:  # classe du tour (liste fermée), jamais abaissée ; absente : rien d'ajouté (plancher de la clé)
+        headers["X-Gate-Class"] = gate_class
     try:
         if body.get("stream"):
             with httpx.Client(timeout=httpx.Timeout(30.0, read=600.0)) as client, \
@@ -1430,10 +1546,11 @@ def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
                     h.send_header(name, value)
                 h.end_headers()
                 usage: dict[str, Any] = {}
+                scan = _UsageScanner()
                 for chunk in r.iter_raw():
                     h._write_chunk(chunk)
-                    if b'"usage"' in chunk:
-                        usage = _last_usage(chunk) or usage
+                    usage = scan.feed(chunk) or usage
+                usage = scan.finish() or usage
                 h._write_chunk(b"")
         else:
             r = httpx.post(url, headers=headers, content=raw, timeout=600.0)
@@ -1467,9 +1584,33 @@ def _relay_inference(h: Any, c: CloudLink, machine: Any) -> None:
                          machine.id, machine.tenant, exc_info=True)
 
 
-def _opens_turn(body: dict[str, Any]) -> bool:
-    """Un appel ouvre un tour quand son dernier message (hors système) vient de l'utilisateur ; la suite d'un tour
-    finit par un résultat d'outil ou une réponse de l'assistant."""
+_TURN_IDS_MAX = 8192
+_turn_ids_seen: dict[tuple[str, str], None] = {}  # (machine, identifiant de tour du Lokkal) déjà comptés, les plus anciens d'abord
+_TURN_ID_RE = re.compile(r"[0-9a-f]{8,64}")
+
+
+def _forget_turn_id(turn_id: str, machine_id: str) -> None:
+    """Appel refusé : son identifiant n'a PAS ouvert de tour ; une nouvelle tentative avec le même identifiant doit repasser les portes."""
+    with _turns_lock:
+        _turn_ids_seen.pop((machine_id, turn_id), None)
+
+
+def _opens_turn(body: dict[str, Any], turn_id: str = "", machine_id: str = "") -> bool:
+    """Un appel ouvre un tour.
+
+    Avec l'identifiant de tour du Lokkal (`X-Nokker-Turn`, nokker/core/turn_key.py) : UN tour par identifiant NOUVEAU pour la
+    machine, quels que soient le nombre d'appels et les messages `user` que le noyau injecte en cours de route (reprise après
+    coupure, note d'enlisement, cartes tranchées). Sans lui (Lokkal ancien, ou valeur invalide) : le dernier message (hors
+    système) vient de l'utilisateur ; la suite d'un tour finit par un résultat d'outil ou une réponse de l'assistant."""
+    if turn_id and machine_id and _TURN_ID_RE.fullmatch(turn_id):
+        key = (machine_id, turn_id)
+        with _turns_lock:
+            if key in _turn_ids_seen:
+                return False
+            _turn_ids_seen[key] = None
+            while len(_turn_ids_seen) > _TURN_IDS_MAX:
+                _turn_ids_seen.pop(next(iter(_turn_ids_seen)))
+        return True
     msgs = [m for m in (body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "system"]
     return not msgs or msgs[-1].get("role") == "user"
 
@@ -1488,6 +1629,7 @@ class _InferenceTicket:
     """Ce que garde un appel relayé admis : l'étiquette du ledger (foyer) et l'indice de tour où le ranger."""
     refused: str | None = None
     retry_at: datetime | None = None  # fin de la période du quota atteint (UTC) ; None : inconnue, jamais inventée
+    rule: str = ""  # code de machine STABLE de la règle qui refuse (« limits:non_person_share »…), non traduit ; vide : inconnu
     tag: Any = None  # nokker.ledger.attribution.SpendTag | None
     turn_index: int = 0
 
@@ -1528,7 +1670,8 @@ def _household_tag(c: CloudLink, machine: Any, opens: bool) -> tuple[Any, str | 
     return ticket.tag, None, None
 
 
-def _inference_quota(c: CloudLink, machine: Any, body: dict[str, Any], session: str = "") -> _InferenceTicket:
+def _inference_quota(c: CloudLink, machine: Any, body: dict[str, Any], session: str = "",
+                     turn_id: str = "", origin: str = "person") -> _InferenceTicket:
     """`refused` None : l'appel passe (et il est compté) ; sinon le message du refus. Appelé dans
     `tenant_scope(machine.tenant)`. Le locataire interne n'a pas de plafond (comme ses tours).
 
@@ -1537,17 +1680,20 @@ def _inference_quota(c: CloudLink, machine: Any, body: dict[str, Any], session: 
     from nokker.tenancy.context import INTERNAL_TENANT
     from nokker.tenancy.limits import day_window
 
-    opens = _opens_turn(body)
+    opens = _opens_turn(body, turn_id, machine.id)
     lim = c.limits
     if machine.tenant == INTERNAL_TENANT:
         return _InferenceTicket(turn_index=_turn_index(machine.id, session, opens))
     calls_key = f"{machine.account}#inference"  # compteur à part, même table : jamais mêlé aux tours du compte
     day = day_window(lim.clock())[0].date() if lim is not None else None
     if lim is not None and not lim.counter.take(machine.tenant, calls_key, day, "turns", c.inference_calls_per_day):
+        from nokker.tenancy import usage_stats as us
+
+        us.note(getattr(lim, "stats", None), day, us.refused_event("calls_per_day"), machine.account)
         return _InferenceTicket(
             refused=(f"Limite du jour atteinte pour l'inférence de Nokker Lokkal : {c.inference_calls_per_day} appels "
                      "par jour et par compte. Elle repart avec le compteur du jour."),
-            retry_at=day_window(lim.clock())[1])
+            retry_at=day_window(lim.clock())[1], rule="limits:calls_per_day")
 
     def give_back() -> None:
         if lim is not None:
@@ -1556,13 +1702,17 @@ def _inference_quota(c: CloudLink, machine: Any, body: dict[str, Any], session: 
     tag, refused, refused_until = _household_tag(c, machine, opens)
     if refused is not None:
         give_back()
-        return _InferenceTicket(refused=refused, retry_at=refused_until)
+        from nokker.tenancy import usage_stats as us
+
+        us.note(getattr(lim, "stats", None), day, us.refused_event("household"), machine.account)
+        return _InferenceTicket(refused=refused, retry_at=refused_until, rule="limits:household")
     if opens and lim is not None:
-        verdict = lim.check_turn(machine.account, shared=tag is not None)
+        verdict = lim.check_turn(machine.account, shared=tag is not None,
+                                 **({"origin": origin} if origin != "person" else {}))
         if verdict is not None:
             give_back()
             logger.info("inférence relayée refusée (%s) : %s", verdict.rule, verdict.reason)
-            return _InferenceTicket(refused=lim.reply(verdict), retry_at=lim.resets_at(verdict))
+            return _InferenceTicket(refused=lim.reply(verdict), retry_at=lim.resets_at(verdict), rule=verdict.rule)
     return _InferenceTicket(tag=tag, turn_index=_turn_index(machine.id, session, opens))
 
 
@@ -1603,6 +1753,46 @@ def _last_usage(chunk: bytes) -> dict[str, Any] | None:
             except json.JSONDecodeError:
                 return None
     return None
+
+
+class _UsageScanner:
+    """Dernier `usage` d'un flux SSE relayé, lu LIGNE par ligne même quand une ligne est coupée entre deux lectures réseau.
+
+    L'ancien code cherchait `"usage"` dans UN chunk réseau : la ligne finale (`data: {"usage": …}`) coupée entre deux lectures
+    n'était plus du JSON dans aucun des deux, l'usage valait `{}` et n'était pas compté au locataire (sous-comptage). Ici le
+    reste d'une ligne incomplète est gardé jusqu'à son `\n` (borné : une ligne démesurée est abandonnée, jamais accumulée)."""
+
+    MAX_PENDING = 1024 * 1024
+
+    def __init__(self) -> None:
+        self._pending = b""
+        self.dropped = 0  # lignes d'usage illisibles (comptées pour le journal)
+
+    def feed(self, chunk: bytes) -> dict[str, Any] | None:
+        *lines, self._pending = (self._pending + chunk).split(b"\n")
+        if len(self._pending) > self.MAX_PENDING:
+            self._pending = b""
+        last = None
+        for line in lines:
+            last = self._parse(line) or last
+        return last
+
+    def finish(self) -> dict[str, Any] | None:
+        """Fin du flux : la dernière ligne n'a peut-être pas de `\n` final."""
+        line, self._pending = self._pending, b""
+        return self._parse(line)
+
+    def _parse(self, line: bytes) -> dict[str, Any] | None:
+        line = line.rstrip(b"\r")
+        if not (line.startswith(b"data:") and b'"usage"' in line):
+            return None
+        try:
+            usage = json.loads(line[5:].strip()).get("usage")
+        except (json.JSONDecodeError, AttributeError):
+            self.dropped += 1
+            logger.warning("relais d'inférence : ligne d'usage illisible (%d octets)", len(line))
+            return None
+        return usage if isinstance(usage, dict) and usage else None
 
 
 __all__ = ["DEVICE_POLL_RATE_MAX", "GATEWAY_RATE_MAX", "GATEWAY_STATES", "GATEWAY_TOKEN_RATE_MAX", "LINK_CODE_FAILS_MAX",

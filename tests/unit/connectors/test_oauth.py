@@ -142,7 +142,7 @@ def test_refusals_denied_expired_bad_service_too_many_and_password_route():
     assert "code=expired" in oauth.callback({"code": "x", "state": st})
     NOW[0] -= 601
     with tenant_scope(A.tenant_id):
-        for provider, services, err in (("google", ["mail"], "bad_service"), ("yahoo", ["mail"], "provider_off"),
+        for provider, services, err in (("google", ["pages"], "bad_service"), ("yahoo", ["mail"], "provider_off"),
                                         ("google", [], "bad_service")):
             with pytest.raises(ConnectorError) as e:
                 svc.oauth_start(A, provider, {"services": services})
@@ -473,7 +473,7 @@ def test_presets_mark_the_separate_drive_grant():
     entries = oauth.presets()
     assert {"provider": "google", "services": ["files"], "enabled": True, "separate": True,
             "picker": {"developer_key": "dk", "app_id": "123"}} in entries
-    assert {"provider": "google", "services": ["calendar"], "enabled": True} in entries
+    assert {"provider": "google", "services": ["mail", "calendar"], "enabled": True} in entries
     assert all("files" not in e["services"] for e in world()[2].presets())  # Drive pas encore livré : absent
 
 
@@ -541,3 +541,57 @@ def test_connection_test_is_bounded_and_answers_unreachable(monkeypatch):
     t0 = _t.monotonic()
     r = conn_mod.test_connection("calendar", {}, "x", deadline_s=0.3)
     assert _t.monotonic() - t0 < 1.5 and r.ok is False and r.code == "unreachable"
+
+
+def test_google_refresh_invalid_grant_says_why_in_the_card_and_in_the_error():
+    """Projet Google en mode Test : le refresh token expire au bout de 7 jours (invalid_grant). Le connecteur passe à
+    « reconnect » (plus aucune tentative) et l'app le DIT : « Google demande de relier ton compte chaque semaine pendant la
+    bêta », au lieu d'un échec muet. Microsoft garde le message générique."""
+    from nokker.connectors.oauth import GOOGLE_WEEKLY
+
+    svc, store, oauth, idp = world(FakeIdp(scope="openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar"))
+    _, back, _ = link(svc, oauth, "google", ["mail", "calendar"])
+    oa = back["account"]
+    with tenant_scope(A.tenant_id):
+        oauth.access_token(oa, "calendar")
+        NOW[0] += 3600
+        idp.refresh_fails = True
+        with pytest.raises(ConnectorError) as e:
+            oauth.access_token(oa, "calendar")
+        assert e.value.code == "account_reconnect" and e.value.message == GOOGLE_WEEKLY
+        cards = svc.listing(A)["connectors"]
+    NOW[0] -= 3600
+    assert GOOGLE_WEEKLY == "Google demande de relier ton compte chaque semaine pendant la bêta"
+    assert all(c["state"] == "reconnect" and c["oauth_account"]["message"] == GOOGLE_WEEKLY for c in cards)
+    svc2, _s, oauth2, idp2 = world()
+    _, back2, _ = link(svc2, oauth2, "microsoft", ["calendar"])
+    with tenant_scope(A.tenant_id):
+        oauth2.store.set_state(back2["account"], "reconnect")
+        assert "message" not in svc2.listing(A)["connectors"][0]["oauth_account"]
+
+def test_google_mail_is_requested_with_the_imap_smtp_scope_and_creates_a_gmail_oauth_box():
+    """06.12 : le consentement Google ne demandait que l'agenda (aucun service mail) : la carte affichait « Connected for:
+    calendar ». Le mail Google passe par IMAP/SMTP XOAUTH2 (seul le scope `https://mail.google.com/` le permet, comme
+    IMAP.AccessAsUser.All chez Microsoft) ; la boîte créée est celle du préréglage gmail, authentifiée par OAuth."""
+    svc, store, oauth, idp = world(FakeIdp(scope="openid email https://mail.google.com/ https://www.googleapis.com/auth/calendar"))
+    q, back, _ = link(svc, oauth, "google", ["mail", "calendar"])
+    assert "https://mail.google.com/" in q["scope"].split() and "https://www.googleapis.com/auth/calendar" in q["scope"].split()
+    assert back["oauth"] == "done"
+    with tenant_scope(A.tenant_id):
+        cards = svc.listing(A)["connectors"]
+        cred = store.get(A.account_id, "mail")
+    assert {(c["kind"], c["auth"], c["provider"]) for c in cards} == {("mail", "oauth", "google"), ("calendar", "oauth", "google")}
+    st = cred.settings
+    assert (st["preset"], st["auth"], st["provider"], st["imap_host"], st["smtp_host"], st["smtp_port"]) == (
+        "gmail", "oauth", "google", "imap.gmail.com", "smtp.gmail.com", 465)
+    assert st["address"] == "alex@example.org" and cred.secret.startswith("oauth:")  # jamais un jeton rangé
+
+
+def test_google_mail_scope_unchecked_leaves_only_the_calendar():
+    """Case Gmail décochée sur l'écran de consentement : seul l'agenda est relié (aucune boîte créée sans son scope)."""
+    svc, store, oauth, idp = world(FakeIdp(scope="openid email https://www.googleapis.com/auth/calendar"))
+    _, back, _ = link(svc, oauth, "google", ["mail", "calendar"])
+    assert back["oauth"] == "done"
+    with tenant_scope(A.tenant_id):
+        cards = svc.listing(A)["connectors"]
+    assert {c["kind"] for c in cards} == {"calendar"}

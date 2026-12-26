@@ -280,7 +280,12 @@ def test_specs_follow_the_flag_and_effects(tmp_path, monkeypatch):
     monkeypatch.setattr(code, "_upstream_detection", lambda: Det)
     start = specs["process_start"]
     assert start.effect_for({"command": "npm run dev"}) is Effect.WRITE  # comme terminal
-    assert start.effect_for({"command": "tail -f app.log"}) is Effect.READ
+    # Durcissement de la grammaire d'effet (nokker/qa/effect_grammar.py) : `tail -f` suit sans fin, pas une lecture en v1
+    # (aucune borne de durée) → carte ; `tail -n 50` reste une lecture.
+    assert start.effect_for({"command": "tail -f app.log"}) is Effect.WRITE
+    # 23.12.2026 : un processus en arrière-plan n'est jamais une lecture sans carte (sa sortie revient par process_logs,
+    # hors du caviardage obligatoire des lectures)
+    assert start.effect_for({"command": "tail -n 50 app.log"}) is Effect.WRITE
     assert start.effect_for({"command": "rm -rf build && npm run dev"}) is Effect.DESTRUCTIVE
 
 
@@ -400,8 +405,11 @@ def test_preview_route_serves_the_port_with_sandbox_headers(tmp_path, monkeypatc
         assert status == 200 and link["url"].endswith("/") and link["port"] == dev
         status, headers, page = _get(port, link["url"])  # l'iframe : sans en-tête d'authentification
         assert status == 200 and b"bonjour" in page and headers["Content-Type"].startswith("text/html")
-        assert headers["Content-Security-Policy"].startswith("sandbox") and "allow-same-origin" not in \
-            headers["Content-Security-Policy"] and headers["X-Content-Type-Options"] == "nosniff"
+        from nokker.pages.store import PREVIEW_CSP
+        csp = headers["Content-Security-Policy"]
+        # La politique est celle de l'aperçu (PREVIEW_CSP) ; `sandbox` y est une directive, pas forcément la première.
+        assert csp == PREVIEW_CSP and "sandbox" in [d.split()[0] for d in csp.split(";") if d.strip()]
+        assert "allow-same-origin" not in csp and headers["X-Content-Type-Options"] == "nosniff"
         status, headers, css = _get(port, link["url"] + "static/s.css")  # URL relative : sous le préfixe signé
         assert status == 200 and css == b"p{color:red}" and headers["Content-Type"].startswith("text/css")
         status, headers, _ = _get(port, link["url"] + "static")  # redirection de l'appli : gardée sous le préfixe

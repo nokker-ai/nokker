@@ -43,6 +43,7 @@ class TeamStore(Protocol):
     def invite(self, actor: Actor, invite_id: str) -> Invite | None: ...
     def accept(self, actor: Actor, inv: Invite, member: Member, now: float) -> None: ...
     def set_invite_state(self, actor: Actor, inv: Invite, state: str, now: float) -> None: ...
+    def set_invite_mail(self, actor: Actor, inv: Invite, state: str, error: str, now: float) -> None: ...
     def skills(self, actor: Actor, project_id: str) -> list[Skill]: ...
     def put_skill(self, actor: Actor, skill: Skill) -> None: ...
     def delete_skill(self, actor: Actor, project: Project, name: str) -> bool: ...
@@ -182,6 +183,11 @@ class MemoryTeamStore:
             i = self.invites[inv.id]
             i.state, i.decided_at = state, now
 
+    def set_invite_mail(self, actor: Actor, inv: Invite, state: str, error: str, now: float) -> None:
+        with self._lock:
+            i = self.invites[inv.id]
+            i.mail_state, i.mail_error, i.mail_at, i.mail_count = state, error, now, i.mail_count + 1
+
     def skills(self, actor: Actor, project_id: str) -> list[Skill]:
         with self._lock:
             return sorted((copy.copy(s) for (p, _), s in self.skill_rows.items() if p == project_id),
@@ -297,7 +303,7 @@ _P_COLS = ("project_id, tenant_id, name, description, owner_account, repos, secr
            "created_at, updated_at, kind, household_policy")
 _M_COLS = "project_id, tenant_id, account_id, role, email, added_by, added_at"
 _I_COLS = ("invite_id, project_id, tenant_id, project_name, email, invitee_account, role, invited_by, state, "
-           "created_at, expires_at, decided_at, kind, profile, first_name")
+           "created_at, expires_at, decided_at, kind, profile, first_name, mail_state, mail_at, mail_error, mail_count")
 _S_COLS = "project_id, tenant_id, name, source, description, requires_local, added_by, added_at"
 _N_COLS = ("project_id, tenant_id, name, kind, title, text, sha, updated_at, author_account, author_machine, origin, "
            "derived_from, links, deleted, seq")
@@ -323,7 +329,9 @@ def _invite(r: dict[str, Any]) -> Invite:
                   project_name=r["project_name"], email=r["email"], invitee_account=r["invitee_account"],
                   role=r["role"], invited_by=r["invited_by"], state=r["state"], created_at=r["created_at"],
                   expires_at=r["expires_at"], decided_at=r["decided_at"], kind=r.get("kind") or "team",
-                  profile=r.get("profile") or "adult", first_name=r.get("first_name") or "")
+                  profile=r.get("profile") or "adult", first_name=r.get("first_name") or "",
+                  mail_state=r.get("mail_state") or "", mail_at=r.get("mail_at"), mail_error=r.get("mail_error") or "",
+                  mail_count=int(r.get("mail_count") or 0))
 
 
 def _skill(r: dict[str, Any]) -> Skill:
@@ -460,9 +468,10 @@ class PgTeamStore:
     def create_invite(self, actor: Actor, inv: Invite) -> None:
         i = inv
         with self._conn(actor) as c:
-            c.execute(f"INSERT INTO team_invites ({_I_COLS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            c.execute(f"INSERT INTO team_invites ({_I_COLS}) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                       (i.id, i.project_id, i.tenant_id, i.project_name, i.email, i.invitee_account, i.role,
-                       i.invited_by, i.state, i.created_at, i.expires_at, i.decided_at, i.kind, i.profile, i.first_name))
+                       i.invited_by, i.state, i.created_at, i.expires_at, i.decided_at, i.kind, i.profile, i.first_name,
+                       i.mail_state, i.mail_at, i.mail_error, i.mail_count))
 
     def invites_of(self, actor: Actor, project_id: str) -> list[Invite]:
         with self._conn(actor) as c:
@@ -492,6 +501,11 @@ class PgTeamStore:
     def set_invite_state(self, actor: Actor, inv: Invite, state: str, now: float) -> None:
         with self._conn(actor) as c:
             c.execute("UPDATE team_invites SET state = %s, decided_at = %s WHERE invite_id = %s", (state, now, inv.id))
+
+    def set_invite_mail(self, actor: Actor, inv: Invite, state: str, error: str, now: float) -> None:
+        with self._conn(actor) as c:
+            c.execute("UPDATE team_invites SET mail_state = %s, mail_error = %s, mail_at = %s, mail_count = mail_count + 1 "
+                      "WHERE invite_id = %s", (state, error, now, inv.id))
 
     def skills(self, actor: Actor, project_id: str) -> list[Skill]:
         with self._conn(actor) as c:

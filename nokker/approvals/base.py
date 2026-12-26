@@ -11,12 +11,14 @@ vérité pour devices/sessions/nonces/totp)."""
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import logging
+import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
@@ -27,12 +29,13 @@ from nokker.approvals.crypto import (
 )
 from nokker.approvals.errors import (
     ApprovalExpired, ApprovalNotFound, ApprovalNotPending, DeviceNotApproved, DeviceNotFound, NotLocalApproval,
-    ProofInvalid, StrongDeviceRequired,
+    ProofInvalid, RecoveryRefused, StrongDeviceRequired,
 )
 from nokker.approvals.notify import ApprovalNotifier, NullNotifier
 from nokker.approvals.target import card_target
-from nokker.approvals.types import Device, Session
+from nokker.approvals.types import DEVICE_KINDS, Device, Session
 from nokker.core.ports import Approval, Challenge, Proof
+from nokker.core.stops import note_card
 from nokker.core.turn import ToolCall, Turn, Verdict
 from nokker.tenancy.context import INTERNAL_TENANT, current_tenant_or_none, tenant_of_thread, tenant_scope
 
@@ -52,6 +55,24 @@ MIN_EXECUTING_STALE_S = 60.0  # plancher du réglage : jamais interrompre l'outi
 # Appareils nés d'une simple connexion (code e-mail, SSO OIDC d'une équipe, et Google plus tard) : ils ouvrent une
 # session, ils ne décident jamais d'une approbation (décision produit du 21.10.2026 — scope §16).
 LOGIN_ONLY_VIA = ("email-code", "google", "sso:")
+
+
+def is_deciding_device(device: Device) -> bool:
+    """Un appareil approuvé qui n'est pas « connexion seulement » : il peut signer une carte forte (docs/APPROVALS.md §3.1ter)."""
+    return device.status == "approved" and not (device.approved_via or "").startswith(LOGIN_ONLY_VIA)
+
+
+# Appareils dont la preuve peut être BIOMÉTRIQUE (cartes fortes) : Mini App Telegram (`telegram_user_id`), appareil confirmé par la
+# co-signature d'un appareil fort (`device:`) ou par une récupération (`recovery:`), appareil Telegram confirmé (`telegram:`), ou clé qui a déjà
+# présenté une assertion WebAuthn (passkey). L'appareil web d'une invitation (`invitation:<id>`) n'en est PAS un : sa clé est logicielle.
+BIOMETRIC_VIA = ("device:", "recovery:", "telegram:")
+
+
+def is_biometric_candidate(device: Device, webauthn_seen: bool = False) -> bool:
+    """Vrai si cet appareil décide d'une carte FORTE (docs/APPROVALS.md §1) : approuvé, pas « connexion seulement », et une preuve
+    biométrique possible. Sert à « Premiers pas » (étape `strong_device`) ; `is_deciding_device` reste la règle des cartes standard."""
+    return is_deciding_device(device) and (bool(device.telegram_user_id) or (device.approved_via or "").startswith(BIOMETRIC_VIA)
+                                           or webauthn_seen)
 
 
 def _require_deciding_device(device: Device) -> None:
@@ -111,6 +132,10 @@ class BaseApprovals:
     # Foyer (lot X23) : locataire d'un profil mineur → compte de son représentant légal, seul décideur des cartes
     # `household:guardian` (`Household.guardian_for_tenant`). `None` = aucune carte de ce genre ne se décide.
     guardian_of: Callable[[str], str | None] | None = None
+    # Récupération différée d'un appareil fort (docs/APPROVALS.md §3.1ter, chemin B) : `device_notice(kind, user, info)` est
+    # appelé à l'ouverture (`recovery_opened`, avec `cancel_token` en clair pour le lien du mail), à l'annulation
+    # (`recovery_cancelled`) et à l'échéance (`recovery_done`) : le serveur y branche e-mail, Telegram et bulles. `None` = silence.
+    device_notice: Callable[[str, str, dict], None] | None = None
     # Sessions de code multi-utilisateur (docs/LOKKAL.md §7.28) : fil → compte propriétaire de sa session (sous-agents
     # `<fil>/sa-<id>` compris), ou None hors session (`CodeSessions.owner_of_thread`). Une carte d'un tel fil n'est
     # décidée, listée et annoncée qu'à ce compte, pas aux autres membres du locataire. `None` = rien ne change.
@@ -119,6 +144,9 @@ class BaseApprovals:
     # (outil `pay_request`) porte un mandat : construit à la demande, lié au défi, scellé par la passkey à
     # l'approbation. `None` (défaut) = rien ne change, aucune carte n'est concernée.
     payment_mandates: Any = None
+    # Carte « périmée » dont le contexte a disparu (ex. tâche confiée à une machine hors ligne) : `stale_reason(carte)` rend le MOTIF
+    # d'expiration (texte court) ou None ; consulté avec l'échéance de 24 h à chaque lecture. `None` = rien ne change.
+    stale_reason: Callable[[Approval], str | None] | None = None
     # Une décision (locale, signée, ou venue par nokker.ai) passe la carte de `pending` à `approved|rejected` sous ce
     # verrou : deux décisions concurrentes de la même carte (le propriétaire en local ET son téléphone, lot X10) n'en
     # appliquent qu'une, jamais les deux.
@@ -187,6 +215,24 @@ class BaseApprovals:
     def _delete_device(self, device_id: str) -> None:
         raise NotImplementedError
 
+    def _append_device_event(self, event: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _store_recovery(self, rec: dict[str, Any]) -> None:
+        raise NotImplementedError
+
+    def _load_recovery(self, recovery_id: str) -> dict[str, Any] | None:
+        raise NotImplementedError
+
+    def _recoveries_of(self, user: str) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _recoveries_due(self, now: float) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
+    def _device_events(self, user: str, limit: int) -> list[dict[str, Any]]:
+        raise NotImplementedError
+
     def _load_sign_count(self, device_id: str) -> int | None:
         """Dernier `signCount` WebAuthn accepté pour cet appareil, `None` s'il n'en a jamais présenté."""
         with self._sign_lock:
@@ -221,6 +267,18 @@ class BaseApprovals:
 
     def _set_totp_last_step(self, user: str, step: int) -> None:
         raise NotImplementedError
+
+    def _last_session_at(self, device_id: str) -> float | None:
+        """Instant de la session la plus récente ouverte par cet appareil, ou None (jamais de session)."""
+        raise NotImplementedError
+
+    def device_last_used(self, device: Device) -> float:
+        """Dernière utilisation d'un appareil : sa session la plus récente, sinon sa création (jamais utilisé depuis)."""
+        try:
+            last = self._last_session_at(device.id)
+        except NotImplementedError:
+            last = None
+        return max(float(last or 0.0), float(device.created_at or 0.0))
 
     def _store_session(self, session: Session) -> None:
         raise NotImplementedError
@@ -308,6 +366,7 @@ class BaseApprovals:
             status="pending", created_at=now, expires_at=now + self.default_ttl_s, call_id=call.id or None,
             reason_code=verdict.code, target=card_target(call.name, call.arguments, self.known),
         )
+        note_card(approval.id)  # génération d'arrêt à la création : approuvée après un arrêt du fil, elle ne s'exécute pas
         self._store_approval(approval)
         self._append_event(approval.id, "requested", {"rule": approval.rule, "strength": approval.strength})
         if self._pays(approval):
@@ -325,12 +384,12 @@ class BaseApprovals:
                 and a.args_sha256 == digest]
         return min(same, key=lambda a: a.created_at) if same else None
 
-    def _observe_card(self, method: str, approval: Approval) -> None:
+    def _observe_card(self, method: str, approval: Approval, *extra: Any) -> None:
         obs = self.card_observer
         if obs is None:
             return
         try:
-            getattr(obs, method)(approval)
+            getattr(obs, method)(approval, *extra)
         except Exception:  # noqa: BLE001 — une bulle ratée ne bloque jamais la carte elle-même
             logger.exception("bulle de la carte %s non suivie (%s)", approval.id, method)
 
@@ -395,11 +454,35 @@ class BaseApprovals:
         self._store_suggestion_mark(suggestion_id, user, state, rule, provenance)
 
     def _expire_if_needed(self, approval: Approval) -> None:
-        if approval.status == "pending" and self.clock() > approval.expires_at:
-            approval.status = "expired"
-            self._store_approval(approval)
-            self._append_event(approval.id, "expired", {})
-            self._observe_card("approval_card_changed", approval)
+        if approval.status != "pending":
+            return
+        reason = None
+        if self.clock() <= approval.expires_at and self.stale_reason is not None:
+            try:
+                reason = self.stale_reason(approval)
+            except Exception:  # noqa: BLE001 — un contrôle de péremption ne casse jamais une lecture
+                reason = None
+            if not reason:
+                return
+        elif self.clock() <= approval.expires_at:
+            return
+        approval.status = "expired"
+        self._store_approval(approval)
+        self._append_event(approval.id, "expired", {"reason": str(reason)[:200]} if reason else {})
+        self._observe_card("approval_card_changed", approval)
+
+    def expire_false_positive(self, approval_id: str, reason: str) -> Approval | None:
+        """Ferme PROPREMENT une carte en attente posée à tort (faux positif, ex. lecture du plan `todo` classée en écriture, QA 06.12) :
+        statut `expired`, événement `expired` portant la raison, bulle suivie. Une carte qui n'est plus `pending` (décidée, déjà échue) n'est
+        pas touchée : rend None. Jamais une décision : rien n'est exécuté."""
+        approval = self._load_approval(approval_id)
+        if approval is None or approval.status != "pending":
+            return None
+        approval.status = "expired"
+        self._store_approval(approval)
+        self._append_event(approval.id, "expired", {"reason": str(reason)[:200], "false_positive": True})
+        self._observe_card("approval_card_changed", approval)
+        return approval
 
     def mark_executing(self, approval_id: str) -> Approval:
         """Posé par l'exécuteur au démarrage de l'outil d'une carte approuvée : `approved` → `executing` (instant dans
@@ -607,13 +690,20 @@ class BaseApprovals:
                            {"decided_by": decided_by, "decided_via": decided_via, **(extra or {})})
         return approval
 
-    def note_forwarded(self, approval: Approval) -> None:
+    def note_forwarded(self, approval: Approval, machine_id: str | None = None) -> None:
         """Carte forte déposée chez nokker.ai (lot X10, `nokker/local/remote_approvals.py`) : le lien de décision est
         parti au téléphone. `approval.forwarded {approval_id, thread_id}` dit aux clients locaux (éditeurs) où la
-        carte attend ; rien ne change dans la carte (le terminal peut toujours la décider)."""
+        carte attend ; rien ne change dans la carte (le terminal peut toujours la décider).
+        `machine_id` (`mc_<16 hex>`, l'identifiant que nokker.ai a donné à cette machine) : posé dans l'événement et dans
+        l'état de la bulle `approval`, pour que le web de nokker.ai lise et décide la carte par la route des machines
+        (`/v1/link/machines/<machine_id>/approvals/<id>`) et non par celle des cartes du compte (docs/RELAYED-CARDS-FRONT.md)."""
+        data = {"approval_id": approval.id, "thread_id": approval.thread_id}
+        if machine_id:
+            data["machine_id"] = machine_id
         with tenant_scope(self.tenant_of(approval)):
-            self._emit("approval.forwarded", {"approval_id": approval.id, "thread_id": approval.thread_id},
-                       approval.thread_id)
+            self._emit("approval.forwarded", data, approval.thread_id)
+        if machine_id:
+            self._observe_card("approval_forwarded", approval, machine_id)
 
     def _emit_decided(self, approval: Approval, host: dict[str, str] | None = None) -> None:
         if approval.status == "rejected" and self._pays(approval):  # mandat refusé avec sa carte (budget libéré)
@@ -649,6 +739,20 @@ class BaseApprovals:
                     raise ProofInvalid(str(e)) from e
             extra = self._reason_extra(decision, reason)
             approval = self._commit(approval, decision, decided_by, decided_via, extra)
+        self._emit_decided(approval, extra)
+        return approval
+
+    def dismiss(self, approval_id: str, user: str, *, reason: str | None = None) -> Approval:
+        """REFUS par la SESSION du propriétaire de la carte, sans preuve d'appareil (QA 06.12 : depuis un navigateur connecté par code, même
+        « Refuser » échouait en 403). Refuser ne fait rien d'irréversible : n'importe quelle force de carte. JAMAIS une approbation : cette
+        méthode ne sait que refuser (`decided_via` = `session-dismiss`, au journal comme toute décision)."""
+        with self._decision_lock:
+            approval = self._pending_card(approval_id, "reject")
+            who = (user or "").strip().lower()
+            if not who or not self.decider_allowed(who, self.tenant_of(approval), approval):
+                raise ProofInvalid(f"utilisateur non autorisé à refuser : {who!r}")
+            extra = self._reason_extra("reject", reason)
+            approval = self._commit(approval, "reject", who, "session-dismiss", extra)
         self._emit_decided(approval, extra)
         return approval
 
@@ -1005,6 +1109,17 @@ class BaseApprovals:
         self._store_device(device)
         return device
 
+    def has_device(self, device_id: str) -> bool:
+        """L'appareil existe (sans filtre de locataire : l'existence seule, jamais son contenu)."""
+        return self._load_device(device_id) is not None
+
+    def device_kind(self, device_id: str) -> str:
+        """Nature de l'appareil d'une session (`person` | `headless` | `background`) ; inconnu ou invalide : `person`
+        (le bon sens de l'erreur : jamais une personne limitée par méprise)."""
+        device = self._load_device(device_id)
+        kind = getattr(device, "kind", "person") if device is not None else "person"
+        return kind if kind in DEVICE_KINDS else "person"
+
     def get_device(self, device_id: str) -> Device | None:
         device = self._load_device(device_id)
         return device if device is not None and self.device_visible(device) else None
@@ -1040,12 +1155,17 @@ class BaseApprovals:
         self._store_device(device)
         return device
 
-    def confirm_device_cli(self, code: str) -> Device:
-        """`python -m nokker devices approve <code>` (nokker/cli.py) — confirmation locale sur l'hôte,
-        pas d'identité réseau à vérifier (celui qui a un shell root EST déjà un opérateur de confiance)."""
+    def confirm_device_cli(self, code: str, kind: str | None = None) -> Device:
+        """`python -m nokker devices approve <code> [--kind headless]` (nokker/cli.py) — confirmation locale sur l'hôte,
+        pas d'identité réseau à vérifier (celui qui a un shell root EST déjà un opérateur de confiance). `kind` : nature de
+        l'appareil, liste fermée (`DEVICE_KINDS`) ; absent = `person`."""
         device = self._load_device_by_code(code)
         if device is None:
             raise DeviceNotFound(f"aucun appareil en attente avec le code {code!r}")
+        if kind is not None:
+            if kind not in DEVICE_KINDS:
+                raise ValueError(f"nature d'appareil inconnue : {kind!r} ({' | '.join(DEVICE_KINDS)})")
+            device.kind = kind
         device.status, device.approved_at, device.approved_via = "approved", self.clock(), "cli"
         self._store_device(device)
         return device
@@ -1078,6 +1198,192 @@ class BaseApprovals:
         device.approved_via = f"telegram:{telegram_user_id}"
         self._store_device(device)
         return device
+
+    # ─────────────── appareil fort ajouté par co-signature (docs/APPROVALS.md §3.1ter, chemin A) ───────────────
+
+    def log_device_event(self, event: str, user: str, device_id: str, *, ip: str | None = None, detail: str = "") -> None:
+        """Journal du compte pour les appareils : essais refusés compris, avec l'IP (jamais le secret ni la signature)."""
+        try:
+            self._append_device_event({"event": event, "user": user, "device_id": device_id, "ip": ip or "",
+                                       "detail": detail[:200], "at": self.clock()})
+        except Exception:  # noqa: BLE001 — le journal ne casse jamais une preuve
+            logger.warning("journal des appareils : écriture en échec", exc_info=True)
+
+    def device_events(self, user: str, limit: int = 100) -> list[dict[str, Any]]:
+        return self._device_events(user, limit)
+
+    @staticmethod
+    def _spki_sha(device: Device) -> str:
+        return hashlib.sha256(device.public_key_spki.encode("utf-8")).hexdigest()
+
+    def _cosign_pair(self, new_device_id: str, approver_device_id: str) -> tuple[Device, Device]:
+        new = self._load_device(new_device_id)
+        approver = self._load_device(approver_device_id)
+        if new is None:
+            raise DeviceNotFound(new_device_id)
+        if approver is None:
+            raise DeviceNotFound(approver_device_id)
+        if new.status != "pending":
+            raise ProofInvalid(f"appareil {new_device_id!r} déjà {new.status} : la co-signature ne confirme qu'un appareil en attente")
+        if approver.user != new.user:
+            raise ProofInvalid("l'appareil qui co-signe doit être du même compte")
+        if not is_deciding_device(approver):
+            raise StrongDeviceRequired("strong_device_required")
+        self._require_live_account(approver)
+        return new, approver
+
+    def cosign_challenge(self, new_device_id: str, approver_device_id: str) -> Challenge:
+        """Défi de co-signature : lié à l'empreinte de la clé publique du NOUVEL appareil (`args_sha256`), 120 s, nonce à usage
+        unique. L'appareil fort le signe (WebAuthn UV) : une session volée ne peut pas faire signer une autre clé."""
+        new, _approver = self._cosign_pair(new_device_id, approver_device_id)
+        nonce = new_nonce()
+        exp = self.clock() + self.challenge_ttl_s
+        scope = f"cosign:{new.id}"
+        self._reserve_nonce(nonce, scope, exp)
+        return Challenge(approval_id=scope, args_sha256=self._spki_sha(new), nonce=nonce, exp=exp,
+                         aud="nokker-device-cosign")
+
+    def cosign(self, new_device_id: str, approver_device_id: str, challenge: str, webauthn: dict[str, str],
+               *, ip: str | None = None) -> Device:
+        """Confirme `new_device_id` (en attente) par la signature WebAuthn UV de `approver_device_id` (fort, même compte)."""
+        user = ""
+        try:
+            new, approver = self._cosign_pair(new_device_id, approver_device_id)
+            user = new.user
+            try:
+                obj = json.loads(challenge)
+            except json.JSONDecodeError as e:
+                raise ProofInvalid(f"défi illisible : {e}") from e
+            scope = f"cosign:{new.id}"
+            if obj.get("approval_id") != scope or obj.get("aud") != "nokker-device-cosign" \
+                    or obj.get("args_sha256") != self._spki_sha(new):
+                raise ProofInvalid("défi de co-signature invalide pour cet appareil (clé ou appareil différent)")
+            nonce = obj.get("nonce")
+            if not nonce or not self._consume_nonce(nonce, scope):
+                raise ProofInvalid("nonce de co-signature invalide, expiré, ou déjà utilisé")
+            if not self.webauthn_origin:
+                raise ProofInvalid("vérification WebAuthn non configurée côté serveur (origine attendue absente)")
+            expected = hashlib.sha256(f"{challenge}.cosign".encode("utf-8")).digest()
+            try:
+                count = verify_webauthn_assertion(
+                    approver.public_key_spki, (webauthn or {}).get("client_data_json", ""),
+                    (webauthn or {}).get("authenticator_data", ""), (webauthn or {}).get("signature", ""),
+                    expected_challenge=expected, expected_origin=self.webauthn_origin, require_uv=True,
+                    expected_rp_id=_rp_id_of(self.webauthn_origin))
+            except WebAuthnError as e:
+                raise ProofInvalid(str(e)) from e
+            self._check_sign_count(approver, count)
+        except (ProofInvalid, DeviceNotFound) as e:
+            self.log_device_event("cosign_refused", user, new_device_id, ip=ip, detail=type(e).__name__ + ": " + str(e))
+            raise
+        new.status, new.approved_at, new.approved_via = "approved", self.clock(), f"device:{approver.id}"
+        self._store_device(new)
+        self.log_device_event("cosigned", new.user, new.id, ip=ip, detail=f"approver={approver.id}")
+        self._notice("cosigned", new.user, {"device_name": new.name, "code": new.code, "approver_device_name": approver.name,
+                                             "ip": ip or ""})
+        return new
+
+    # ─────────────── récupération différée (docs/APPROVALS.md §3.1ter, chemin B) ───────────────
+
+    RECOVERY_DELAY_S = 24 * 3600.0
+    RECOVERY_MAX_PER_30D = 3
+
+    def _notice(self, kind: str, user: str, info: dict[str, Any]) -> None:
+        if self.device_notice is None:
+            return
+        try:
+            self.device_notice(kind, user, info)
+        except Exception:  # noqa: BLE001 — une notification en panne ne casse jamais la récupération (journal, autres canaux)
+            logger.warning("notification d'appareil %s en échec", kind, exc_info=True)
+
+    def has_biometric_device(self, user: str) -> bool:
+        """Le compte a-t-il un appareil qui peut signer une carte FORTE (passkey, Mini App Face ID) ? Voir `is_biometric_candidate`."""
+        return any(is_biometric_candidate(d, self._load_sign_count(d.id) is not None) for d in self._list_devices(user))
+
+    def has_deciding_device(self, user: str) -> bool:
+        return any(is_deciding_device(d) for d in self._list_devices(user))
+
+    def recovery_open(self, device_id: str, user: str, *, ip: str | None = None) -> tuple[dict[str, Any], str]:
+        """Ouvre la récupération de `device_id` (en attente, du compte `user`) : décide après 24 h incompressibles si personne
+        n'annule. L'APPELANT a déjà vérifié le code e-mail FRAIS de cette opération. Rend `(récupération, jeton d'annulation en
+        clair)` ; le jeton ne sert qu'au lien du mail (usage : annuler, jamais ouvrir une session)."""
+        user = (user or "").strip().lower()
+        try:
+            device = self._load_device(device_id)
+            if device is None:
+                raise RecoveryRefused("not_found", "appareil inconnu")
+            if device.user != user:
+                raise RecoveryRefused("wrong_account", "cet appareil n'appartient pas à ce compte")
+            if device.status != "pending":
+                raise RecoveryRefused("device_not_pending", f"appareil déjà {device.status}")
+            if self.has_deciding_device(user):
+                raise RecoveryRefused("strong_device_exists",
+                                      "le compte a déjà un appareil fort : confirme le nouvel appareil depuis celui-là")
+            now = self.clock()
+            mine = self._recoveries_of(user)
+            if any(r["state"] == "pending" for r in mine):
+                raise RecoveryRefused("recovery_open", "une récupération est déjà en cours pour ce compte")
+            if sum(1 for r in mine if r["created_at"] > now - 30 * 86400) >= self.RECOVERY_MAX_PER_30D:
+                raise RecoveryRefused("recovery_limit", f"{self.RECOVERY_MAX_PER_30D} récupérations par 30 jours au plus")
+        except RecoveryRefused as e:
+            self.log_device_event("recovery_refused", user, device_id, ip=ip, detail=e.code)
+            raise
+        token = secrets.token_urlsafe(24)
+        rec = {"id": "rc_" + secrets.token_hex(8), "device_id": device_id, "user": user, "created_at": now,
+               "effective_at": now + self.RECOVERY_DELAY_S, "state": "pending", "ip": ip or "",
+               "cancel_sha256": hashlib.sha256(token.encode("utf-8")).hexdigest()}
+        self._store_recovery(rec)
+        self.log_device_event("recovery_opened", user, device_id, ip=ip, detail=rec["id"])
+        self._notice("recovery_opened", user, {"recovery_id": rec["id"], "device_name": device.name, "code": device.code,
+                                               "ip": ip or "", "effective_at": rec["effective_at"], "cancel_token": token})
+        return dict(rec), token
+
+    def recovery_cancel(self, recovery_id: str, *, user: str | None = None, token: str | None = None,
+                        ip: str | None = None) -> dict[str, Any]:
+        """Annule une récupération en cours : depuis une session du compte (`user`) OU par le jeton à usage unique du mail
+        (`token`). N'ouvre AUCUNE session et ne confirme rien : elle annule, c'est tout."""
+        rec = self._load_recovery(recovery_id)
+        ok = False
+        if rec is not None and rec["state"] == "pending":
+            if user is not None and user.strip().lower() == rec["user"]:
+                ok = True
+            elif token and hmac.compare_digest(hashlib.sha256(token.encode("utf-8")).hexdigest(), rec["cancel_sha256"]):
+                ok = True
+        if not ok:
+            self.log_device_event("recovery_cancel_refused", (rec or {}).get("user", user or ""), (rec or {}).get("device_id", ""),
+                                  ip=ip, detail=recovery_id)
+            raise RecoveryRefused("not_found", "récupération inconnue, déjà terminée, ou jeton invalide")
+        rec["state"] = "cancelled"
+        self._store_recovery(rec)
+        self.log_device_event("recovery_cancelled", rec["user"], rec["device_id"], ip=ip, detail=recovery_id)
+        self._notice("recovery_cancelled", rec["user"], {"recovery_id": recovery_id})
+        return dict(rec)
+
+    def recovery_sweep(self, user: str | None = None) -> list[dict[str, Any]]:
+        """Termine les récupérations échues : l'appareil devient fort (`approved_via = "recovery:<id>"`). Appelé par un balayage
+        périodique et au premier usage ; une récupération annulée entre-temps n'est jamais appliquée."""
+        done: list[dict[str, Any]] = []
+        for rec in self._recoveries_due(self.clock()):
+            if user is not None and rec["user"] != user.strip().lower():
+                continue
+            with self._decision_lock:  # un seul balayeur applique : l'état est relu sous verrou
+                cur = self._load_recovery(rec["id"])
+                if cur is None or cur["state"] != "pending" or cur["effective_at"] > self.clock():
+                    continue
+                cur["state"] = "done"
+                self._store_recovery(cur)
+            device = self._load_device(cur["device_id"])
+            if device is not None and device.status == "pending":
+                device.status, device.approved_at, device.approved_via = "approved", self.clock(), f"recovery:{cur['id']}"
+                self._store_device(device)
+                self.log_device_event("recovery_done", cur["user"], device.id, ip=cur.get("ip"), detail=cur["id"])
+                self._notice("recovery_done", cur["user"], {"recovery_id": cur["id"], "device_name": device.name})
+                done.append(dict(cur))
+        return done
+
+    def recoveries(self, user: str) -> list[dict[str, Any]]:
+        self.recovery_sweep(user)
+        return [{k: v for k, v in r.items() if k != "cancel_sha256"} for r in self._recoveries_of(user.strip().lower())]
 
     def confirm_device_by_email_code(self, device_id: str) -> Device:
         """Confirme un appareil après un code e-mail valide (nokker/onboarding/emailcode.py, qui a vérifié et brûlé le
@@ -1186,11 +1492,30 @@ class BaseApprovals:
         self._store_session(session)
         return session
 
+    def _device_gone(self, session: Session) -> bool:
+        """L'appareil de la session n'existe plus, ou son statut est `revoked` : la session ne vaut plus rien (une session ne survit jamais
+        à son appareil). Lit la table des appareils, hors RLS comme `_load_session`."""
+        device = self._load_device(session.device_id)
+        return device is None or device.status == "revoked"
+
     def verify_session(self, token: str) -> Session | None:
         session = self._load_session(token)
         if session is None or self.clock() > session.expires_at:
             return None
+        if self._device_gone(session):  # révocation : invalide aussi les sessions DÉJÀ orphelines, sans écriture en base
+            return None
         return session
+
+    def revoked_among(self, tokens: Iterable[str]) -> set[str]:
+        """Parmi ces jetons de session, ceux dont la session est absente OU l'appareil absent / révoqué : réponse CERTAINE. Une base qui
+        ne répond pas LÈVE (l'appelant garde alors ce qu'il a : jamais « révoqué » par défaut). Une requête pour tous (surchargé en Postgres)."""
+        return {t for t in set(tokens) if self.session_revoked(t)}
+
+    def session_revoked(self, token: str) -> bool:
+        """Pour un flux déjà ouvert : la session a été supprimée, ou son appareil supprimé / révoqué. L'EXPIRATION n'en fait pas partie
+        (un flux ouvert n'est pas coupé par l'horloge, comme avant) : seule la révocation le coupe."""
+        session = self._load_session(token)
+        return session is None or self._device_gone(session)
 
 
 __all__ = ["BaseApprovals", "CHALLENGE_TTL_S", "DEFAULT_TTL_S", "SESSION_TTL_S"]

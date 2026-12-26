@@ -83,6 +83,9 @@ class RoomAudio:
     # None (défaut, drapeau `speak_lexicon` éteint) : texte inchangé. `speak_scope` : le foyer de la pièce (Lokkal).
     prepare: Callable[..., str] | None = None
     speak_scope: Any = None
+    # Garde de classe de la voix (`voice/class_gate.py`) : None (politique inerte, défaut) = comportement d'avant. Armée : le texte
+    # d'une pièce n'a pas de fil connu, donc il n'est pas synthétisé (classe incalculable) ; la phrase neutre fixe passe.
+    class_gate: Any = None
     now: Callable[[], dt.datetime] = lambda: dt.datetime.now().astimezone()
     clock: Callable[[], float] = time.time
     _guests_until: float = field(default=0.0, repr=False)
@@ -151,11 +154,13 @@ class RoomAudio:
 
     def _speak_neutral(self, room: str, lang: str, reason: str) -> SayResult:
         text = NEUTRAL[lang]
-        return self._speak(room, text, lang, SayResult("neutral", room, reason, text))
+        return self._speak(room, text, lang, SayResult("neutral", room, reason, text), fixed=True)
 
-    def _speak(self, room: str, text: str, lang: str, ok: SayResult) -> SayResult:
+    def _speak(self, room: str, text: str, lang: str, ok: SayResult, fixed: bool = False) -> SayResult:
         if self.tts is None:
             return self._log(SayResult("failed", room, "tts"))
+        if self.class_gate is not None and not fixed and not self.class_gate.speech_ok(None, text):
+            return self._log(SayResult("skipped", room, "class"))  # le texte ne part pas chez le fournisseur de voix
         try:
             audio = self.tts.synthesize(text, lang)
         except TTSError:

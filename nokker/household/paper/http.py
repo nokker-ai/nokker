@@ -137,6 +137,12 @@ def _dispatch(svc: Paper, h: Any, method: str, parts: list[str]) -> Any:
             body = body if isinstance(body, dict) else {}
             doc = svc.file(parts[1], kind=body.get("kind"), person=body.get("person"), year=body.get("year"),
                            title=body.get("title"))
+            if body.get("audience") == "private":  # retrait du partage au foyer : tout de suite, sans carte (§10)
+                svc.unshare_household(parts[1])
+                doc = svc.document(parts[1])
+            elif body.get("audience") == "household":  # le partage passe par une CARTE (outil paper_share_household), jamais par la route
+                return 409, {"error": {"code": "card_required",
+                                       "message": "le partage au foyer demande une carte : demande à Nina de partager ce papier"}}
             return 200, {"document": svc.brief(doc)}
         if method == "DELETE":
             return 200, {"deleted": svc.delete(parts[1])}

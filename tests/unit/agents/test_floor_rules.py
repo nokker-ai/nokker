@@ -35,11 +35,13 @@ def test_floor_rules_are_the_ssh_ones_and_the_local_mailbox_send():
     from nokker.home.source import STRONG_RULE as HOME_STRONG_RULE
     from nokker.homewatch.source import STRONG_RULE as HOME_WATCH_RULE
 
-    assert eng._FLOOR_RULES == {PROD_RULE, TRUST_RULE, LOCAL_STRONG_RULE, GUARDIAN_RULE, HOME_STRONG_RULE,
-                                HOME_WATCH_RULE}
+    from nokker.tools.secret_env import RULE as SECRET_ENV_RULE
+
+    assert eng._FLOOR_RULES == {PROD_RULE, "ops:prod:session", TRUST_RULE, SECRET_ENV_RULE, LOCAL_STRONG_RULE, GUARDIAN_RULE,
+                                HOME_STRONG_RULE, HOME_WATCH_RULE}
 
 
-@pytest.mark.parametrize("rule", [PROD_RULE, TRUST_RULE, "permissions:local_connector_strong",
+@pytest.mark.parametrize("rule", [PROD_RULE, "ops:prod:session", TRUST_RULE, "permissions:local_connector_strong",
                                   "household:guardian", "home:strong", "home_watch:strong"])
 def test_agent_rule_never_lifts_a_floor_card(rule):
     gates = AgentRunGates(inner=Inner(rule), rules=[Rule.parse("ssh_run"), Rule.parse("ssh_trust")])

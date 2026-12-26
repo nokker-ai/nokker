@@ -1,9 +1,9 @@
 # Nokker — Private beta terms
 
-**Version 3 — 5 November 2026**
+**Version 4 — 6 December 2026**
 
 ## 1. Who we are
-The beta is offered by **Ninabot Sàrl**, c/o Openest coworking SA, Chemin de Riantbosson 19, 1217 Meyrin, Switzerland
+The beta is offered by **Ninabot Sàrl**, rue du Cardinal-Journet 27, 1217 Meyrin, Switzerland
 (company ID CHE-287.575.522). Contact for the beta and for your data: beta@nokker.ai.
 
 ## 2. What the beta is
@@ -40,7 +40,7 @@ data (§ 7) deletes your raw data; it does not change models that have already b
 
 ## 5. Where your data is processed
 - During the beta, the platform is hosted **in France**, with a European provider (OVHcloud): your account, your
-  conversations, your connectors and the computations of the AI models. Any payments go through **Stripe**, a payment provider. Data is encrypted in transit and at rest.
+  conversations, your connectors and your memory. The AI models run in Europe (Sweden and France). Any payments go through **Stripe**, a payment provider. Data is encrypted in transit and at rest.
 - **Reading aloud** (if you use it): when you ask to listen to a reply, or when the agent replies to you with a voice
   note on Telegram, the text of that reply only, never the conversation history or your attachments, is sent to
   **ElevenLabs** (speech synthesis), which stores it **in the United States**. This transfer is governed by the

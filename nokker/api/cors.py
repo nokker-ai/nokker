@@ -26,9 +26,10 @@ ORIGINS: frozenset[str] = DEFAULT_ORIGINS
 METHODS = "GET, POST, PUT, PATCH, DELETE"
 # En-têtes que le SDK pose (contrat C1 : Authorization, Content-Type, X-Session-Id, X-Nokker-Stream-Tokens,
 # Last-Event-ID ; User-Agent aussi, qu'un WebView peut lister dans la pré-vérification ; X-Nokker-Surface : surface du
-# client, lue par le bloc d'environnement)
+# client, lue par le bloc d'environnement ; X-Nokker-Kinds : kinds de bulles que le client sait afficher, `file,…`, négociés
+# par nokker/api/kinds.py : un client sans l'en-tête ne reçoit jamais le kind « file »)
 ALLOW_HEADERS = ("Authorization", "Content-Type", "X-Session-Id", "X-Nokker-Stream-Tokens", "Last-Event-ID",
-                 "User-Agent", "X-Nokker-Surface")
+                 "User-Agent", "X-Nokker-Surface", "X-Nokker-Kinds", "X-Nokker-Lang")
 _ALLOWED_LOWER = frozenset(h.lower() for h in ALLOW_HEADERS)
 EXPOSE_HEADERS = "Retry-After"
 MAX_AGE_S = 600

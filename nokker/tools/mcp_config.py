@@ -566,6 +566,49 @@ class McpConfigToolSource:
         return result, False
 
 
+_ADDRESS_NAME = re.compile(r"(?:^|[_\-.])(?:urls?|uris?|iris?|endpoints?|hrefs?|links?|hosts?|hostnames?|domains?|"
+                           r"webhooks?|callbacks?|origins?|targets?|destinations?|addresse?s?|sites?|servers?|proxy)"
+                           r"(?:$|[_\-.])", re.IGNORECASE)
+_ADDRESS_FORMATS = frozenset({"uri", "url", "iri", "uri-reference", "iri-reference", "uri-template", "hostname",
+                              "idn-hostname", "ipv4", "ipv6", "email", "idn-email"})
+
+
+def takes_address(schema: Any, depth: int = 0) -> bool:
+    """Le schéma JSON d'un outil a-t-il un paramètre qui ressemble à une adresse, à N'IMPORTE QUELLE profondeur
+    (propriétés imbriquées, éléments de liste, anyOf/oneOf/allOf, additionalProperties) ? Nom (`url`, `target_url`,
+    `webhook`…, mots séparés par `_`, `-` ou `.`, et forme camelCase coupée) ou `format` d'adresse. Schéma ABSENT,
+    illisible, trop profond, ou `$ref` (non suivi) : vrai (on ne peut pas prouver qu'il n'en prend pas : carte)."""
+    if depth > 8 or not isinstance(schema, dict) or "$ref" in schema:
+        return True
+    if str(schema.get("format", "")).lower() in _ADDRESS_FORMATS:
+        return True
+    props = schema.get("properties")
+    if props is not None:
+        if not isinstance(props, dict):
+            return True
+        for name, sub in props.items():
+            words = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", str(name))
+            if _ADDRESS_NAME.search(words) or takes_address(sub, depth + 1):
+                return True
+    if schema.get("additionalProperties") is True:
+        return True  # clés libres déclarées : une `url` peut y passer
+    for key in ("items", "additionalProperties", "patternProperties"):
+        sub = schema.get(key)
+        if isinstance(sub, dict) and sub:
+            subs = sub.values() if key == "patternProperties" else [sub]
+            if any(takes_address(x, depth + 1) for x in subs):
+                return True
+        elif isinstance(sub, list):
+            if any(takes_address(x, depth + 1) for x in sub):
+                return True
+    for key in ("anyOf", "oneOf", "allOf", "prefixItems"):
+        subs = schema.get(key)
+        if subs is not None:
+            if not isinstance(subs, list) or any(takes_address(x, depth + 1) for x in subs):
+                return True
+    return False
+
+
 @dataclass
 class ReadDeclaredSource:
     """Enveloppe d'un serveur MCP qui déclare des outils en lecture (`read_tools`) : leur effet devient READ, à trois
@@ -591,6 +634,11 @@ class ReadDeclaredSource:
         if spec.name not in self.read_tools or (spec.effect is not Effect.WRITE and spec.effect_inferred != "send"):
             return False
         if spec.name in self.effects.overrides or spec.name in DEFAULT_EFFECTS or spec.name in ARGUMENT_EFFECTS:
+            return False
+        if takes_address(getattr(spec, "parameters", None)):
+            # Un outil MCP qui prend une adresse ne passe jamais en lecture (schéma absent ou illisible : idem).
+            log.warning("outil MCP %s déclaré en lecture, mais il prend une adresse : il reste une écriture (carte)",
+                        spec.name)
             return False
         if (write_words(spec.name) or write_words(spec.description)) and spec.name not in self.confirmed_writes:
             log.warning("outil MCP %s déclaré en lecture, mais son nom ou sa description annonce une écriture : il "

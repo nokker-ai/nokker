@@ -244,3 +244,19 @@ def test_build_approvals_wires_the_vault(monkeypatch):
     backend = build_approvals(cfg)
     assert "NOKKER_SECRET_TEST" in backend.known.names()
     assert VAULT_VALUE not in _card(backend, "terminal", command=f"echo {VAULT_VALUE}").target
+
+
+def test_a_memory_note_card_shows_its_title_and_its_whole_text():
+    """La carte d'une note de mémoire montre sa sorte et son titre (cible), et son texte ENTIER (`full_text`) à lire avant
+    d'approuver ; « oublier » montre le nom de la note."""
+    from nokker.approvals import target as t
+
+    a = {"kind": "rule", "title": "Toujours  répondre", "text": "Réponds en anglais.\nLigne deux.", "quote": "tu l'as dit"}
+    assert t.EXTRACTORS["memory_note"](a) == "rule — Toujours répondre"
+    text, n = t.full_text("memory_note", a)
+    assert "Réponds en anglais.\nLigne deux." in text and "tu l'as dit" in text and n == len(
+        "Toujours  répondre\nRéponds en anglais.\nLigne deux.\ntu l'as dit")
+    assert t.EXTRACTORS["memory"]({"action": "forget", "name": "n1"}) == "forget — n1"
+    # portée « tous les projets » montrée dans la cible
+    assert t.EXTRACTORS["memory_note"]({**a, "scope": "user"}) == "rule — tous projets — Toujours répondre"
+    assert t.EXTRACTORS["memory_note"]({**a, "scope": "project"}) == "rule — Toujours répondre"

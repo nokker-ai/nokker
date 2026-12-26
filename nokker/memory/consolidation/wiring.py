@@ -44,7 +44,8 @@ def build(config: Any, long_service: Any, *, dsn: str | None, episodes: Any = No
     else:
         log.info("consolidation : sans Postgres ou sans never clear — ni résumé d'épisodes ni leçons")
     return Consolidator(store=store, settings=settings, complete=complete, model_name=model, signals=signals,
-                        embed=getattr(long_service, "_embed_doc", None), scrub=scrub, notify=notify, ledger=ledger)
+                        embed=getattr(long_service, "_embed_doc", None), scrub=scrub, notify=notify, ledger=ledger,
+                        tombstones=getattr(long_service, "tombstones", None))
 
 
 def notifier(hub: Any, delivery: Any) -> Any:

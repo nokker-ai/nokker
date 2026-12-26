@@ -41,9 +41,11 @@ def base_thread(thread_id: str) -> str:
 
 
 def _delegate_effect(args: dict[str, Any]) -> Effect:
-    """WRITE seulement confiné à des worktrees jetables (`isolate`, défaut vrai : refusé à l'appel sans dépôt git) ;
-    DESTRUCTIVE quand l'enfant travaille dans le dossier de la session."""
-    return Effect.DESTRUCTIVE if args.get("isolate", True) is False else Effect.WRITE
+    """WRITE tracé, sans carte forte, avec ou sans worktree (06.12, QA : « écris poeme.md » en session de code cloud sans dépôt levait une
+    carte FORTE « destructive : il travaille directement dans le dossier » impossible à approuver). Une session de code du cloud
+    est un BAC À SABLE (pod, volume du compte, sortie par le proxy) : c'est lui l'unité d'isolation, le worktree n'ajoute que de l'hygiène
+    de branche ; chaque appel d'outil de l'enfant repasse par les portes de la voix (mode de la session, points de retour, cartes)."""
+    return Effect.WRITE
 
 
 _PROTO = DelegateToolSource(lambda *a: None, None, background=True, routable=False)  # schéma d'avant, toujours
@@ -66,6 +68,20 @@ class SessionCode:
         if found is None:
             raise LookupError("pas de session de code sur ce fil")
         return found[1].workspace(found[0].thread_id)
+
+    def path_exists(self, thread_id: str, path: str) -> bool:
+        """`CodeToolSource.path_exists` de la session du fil (jamais par le shell persistant du bac)."""
+        found = self.sessions.source_for_thread(base_thread(thread_id))
+        if found is None:
+            raise LookupError("pas de session de code sur ce fil")
+        return bool(found[1].path_exists(found[0].thread_id, path))
+
+    def fresh_command(self, thread_id: str, command: str, timeout: int = 60) -> tuple[int, str]:
+        """`CodeToolSource.fresh_command` de la session du fil (processus neuf, jamais le shell persistant du bac)."""
+        found = self.sessions.source_for_thread(base_thread(thread_id))
+        if found is None:
+            raise LookupError("pas de session de code sur ce fil")
+        return found[1].fresh_command(found[0].thread_id, command, timeout)
 
     def scoped(self, subdir: str) -> ChildCode:
         return ChildCode(self.sessions, subdir)

@@ -241,7 +241,7 @@ def test_tester_escalation_names_nobody_internal(rig):
 
 def test_packaged_product_prefix():
     text = PRODUCT_PREFIX_PATH.read_text(encoding="utf-8")
-    assert 4000 <= len(text) <= 7000  # 6500 avant le vocabulaire produit Lokkal / cloud du 17.11.2026, 6800 puis 7000 (marge)
+    assert 4000 <= len(text) <= 7800  # 6500 avant le vocabulaire produit Lokkal / cloud du 17.11.2026, 6800 puis 7000 (marge), 7400 : règle « mémoire du compte » du 06.12.2026, 7800 : règles machine liée et noms d'outils (QA 06.12)
     for word in ("Atlas", "Alice", "Bruno", "ninabot", "hote21", "hote", "Vaultwarden", "memory_search"):
         assert word.lower() not in text.lower()
     for tool in ("tool_find", "recall_context", "clarify", "escalate_to_human"):
@@ -289,8 +289,9 @@ def test_out_of_scope_everything_raises_no_tenant(rig):
 
 def test_turn_limit_answers_without_model_and_keeps_history(rig):
     kernel, memory, provider = rig(tenant_limits={"mode": "hard", "turns_per_day": 2, "deep_per_day": 1})
-    for text in ("un", "deux"):
-        assert _turn(kernel, TESTER, text).reply == "D'accord."
+    assert _turn(kernel, TESTER, "un").reply == "D'accord."
+    second = _turn(kernel, TESTER, "deux").reply  # 2 sur 2 : passé 80 % -> la notice du compteur (texte gelé), une fois
+    assert second.startswith("D'accord.\n\n— Tu as utilisé 2 de tes 2 messages du jour, tous par toi.")
     calls = len(provider.seen)
     over = _turn(kernel, TESTER, "trois")
     assert len(provider.seen) == calls and over.calls == []

@@ -30,6 +30,7 @@ class Account:
     created_at: datetime | None = None
     first_name: str = ""  # prénom tel que saisi (migration 072) ; vide : nom montré = partie locale de l'adresse
     invitation_id: str | None = None  # invitation front1 dont le compte est né (coupon bêta par compte, 088)
+    notify_turn_done: bool = True  # « notifications de fin : oui/non » (migration 106) ; défaut oui (docs/NOTIFY-RULES.md)
 
 
 def _new_id(prefix: str) -> str:
@@ -70,6 +71,8 @@ class Tenancy(Protocol):
     def set_first_name(self, account_id: str, first_name: str) -> Account | None: ...
 
     def set_lang(self, account_id: str, lang: str | None) -> Account | None: ...
+
+    def set_notify_turn_done(self, account_id: str, value: bool) -> Account | None: ...
 
 
 @dataclass
@@ -130,6 +133,20 @@ class MemoryTenancy:
             self.accounts[account_id] = acc
             return acc
 
+    def set_notify_turn_done(self, account_id: str, value: bool) -> Account | None:
+        """Interrupteur « notifications de fin » du compte (booléen strict, sinon ValueError)."""
+        import dataclasses
+
+        if not isinstance(value, bool):
+            raise ValueError("booléen attendu")
+        with self._lock:
+            acc = self.accounts.get(account_id)
+            if acc is None:
+                return None
+            acc = dataclasses.replace(acc, notify_turn_done=value)
+            self.accounts[account_id] = acc
+            return acc
+
     def account_by_email(self, email: str) -> Account | None:
         return self.account_for_identity("email", _norm_email(email))
 
@@ -182,7 +199,7 @@ class PgTenancy:
             return None
         return Account(tenant_id=row["tenant_id"], account_id=row["id"], email=row["email"], lang=row["lang"],
                        status=row["status"], created_at=row["created_at"], first_name=row.get("first_name") or "",
-                       invitation_id=row.get("invitation_id"))
+                       invitation_id=row.get("invitation_id"), notify_turn_done=row.get("notify_turn_done") is not False)
 
     def create_account(self, email: str, lang: str | None = None, invitation_id: str | None = None) -> Account:
         import psycopg
@@ -221,6 +238,14 @@ class PgTenancy:
         with self._key(account_id) as conn:
             return self._acc(conn.execute("UPDATE accounts SET lang = %s WHERE id = %s RETURNING *",
                                           (lang, account_id)).fetchone())
+
+    def set_notify_turn_done(self, account_id: str, value: bool) -> Account | None:
+        """Interrupteur « notifications de fin » (migration 106), par la clé du compte ; booléen strict, sinon ValueError."""
+        if not isinstance(value, bool):
+            raise ValueError("booléen attendu")
+        with self._key(account_id) as conn:
+            return self._acc(conn.execute("UPDATE accounts SET notify_turn_done = %s WHERE id = %s RETURNING *",
+                                          (value, account_id)).fetchone())
 
     def suspend_for_deletion(self, account_id: str, approval_id: str) -> None:
         """Compte et locataire suspendus (plus aucune requête), ligne dans la file d'effacement (migration 017) : une

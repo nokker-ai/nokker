@@ -33,6 +33,11 @@ _USER_AGENT = "nokker-previews/1 (+https://nokker.ai; apercus pour les bulles)"
 ClientFactory = Callable[[ResolvedHop, float], httpx.Client]  # (hop vérifié, timeout restant) -> client
 
 
+class UrlRefused(SsrfBlocked):
+    """Redirection refusée par le contrôle d'adresse sortante (`url_check`, rc.9.47) : le message est le texte de refus rendu
+    au modèle (`tools/url_guard.refusal_text`), jamais l'adresse refusée."""
+
+
 class FetchError(RuntimeError):
     """Échec de récupération qui n'est PAS un refus de politique (timeout, transport, trop gros)."""
 
@@ -54,7 +59,8 @@ def _default_client_factory(hop: ResolvedHop, timeout_s: float) -> httpx.Client:
 def guarded_get(url: str, *, max_bytes: int, timeout_s: float = TIMEOUT_S, max_redirects: int = MAX_REDIRECTS,
                 client_factory: Callable[[ResolvedHop, float], httpx.Client] | None = None,
                 resolver=socket.getaddrinfo, check_pii: bool = True, user_agent: str | None = None,
-                accept: str | None = None, extra_headers: dict[str, str] | None = None) -> FetchResult:
+                accept: str | None = None, extra_headers: dict[str, str] | None = None,
+                url_check: Callable[[str], str | None] | None = None) -> FetchResult:
     """GET gardé : PII sur l'URL (chaque hop), SSRF (`resolve_and_check`, chaque hop, connexion
     pinglée à l'IP vérifiée), ≤ `max_redirects` redirections, ≤ `max_bytes` (vérifié dès l'en-tête
     `Content-Length` quand il est présent, ET en streaming — un serveur qui mentirait sur
@@ -64,7 +70,8 @@ def guarded_get(url: str, *, max_bytes: int, timeout_s: float = TIMEOUT_S, max_r
 
     `user_agent` / `accept` : en-têtes propres à l'appelant (outils Essentiels, docs/ESSENTIALS.md) ; absents, ceux des
     aperçus, inchangés. `extra_headers` : en-têtes de plus (jeton d'une API, adresse de contact exigée par une source),
-    jamais journalisés.
+    jamais journalisés. `url_check` (web_fetch, rc.9.47) : contrôle de CHAQUE `Location` avant le saut (motif → `UrlRefused`,
+    aucune requête vers l'hôte cible) ; l'adresse de départ est contrôlée par l'appelant.
 
     Lève `SsrfBlocked` (politique : schéma, IP interdite, PII, trop de redirections, redirection
     sans `Location`) ou `FetchError` (transport, délai dépassé, corps trop gros)."""
@@ -96,7 +103,14 @@ def guarded_get(url: str, *, max_bytes: int, timeout_s: float = TIMEOUT_S, max_r
                         redirects += 1
                         if redirects > max_redirects:
                             raise SsrfBlocked(f"trop de redirections (> {max_redirects})")
-                        current_url = urljoin(current_url, location)
+                        next_url = urljoin(current_url, location)
+                        if url_check is not None:
+                            why = url_check(next_url)
+                            if why is not None:
+                                from nokker.tools.url_guard import refusal_text
+
+                                raise UrlRefused(refusal_text(why))
+                        current_url = next_url
                         continue
                     declared = response.headers.get("content-length")
                     if declared is not None:
@@ -125,4 +139,4 @@ def guarded_get(url: str, *, max_bytes: int, timeout_s: float = TIMEOUT_S, max_r
             client.close()
 
 
-__all__ = ["ClientFactory", "FetchError", "FetchResult", "guarded_get"]
+__all__ = ["ClientFactory", "FetchError", "FetchResult", "UrlRefused", "guarded_get"]

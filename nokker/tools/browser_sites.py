@@ -63,6 +63,8 @@ def build_sites_browser(config: Any) -> SitesBrowserSource | None:
     """Source `browser_*` de Lokkal, ou None (drapeau éteint, ou sites-chrome absent)."""
     if not getattr(config, "sites_browser_generic", False):
         return None
+    if getattr(config, "local", None) is not None:
+        return None  # Lokkal 9.48.2 : navigateur générique RETIRÉ (le noyau force le drapeau à faux ; ceci couvre une config modifiée après coup)
     url = os.environ.get("NOKKER_SITES_BROWSER_URL", "")
     if not url:
         return None

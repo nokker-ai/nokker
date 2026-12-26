@@ -37,10 +37,14 @@ MODEL = "qwen/qwen3.5-397b-a17b"
 NOW = datetime(2026, 10, 26, 13, 0, tzinfo=UTC)
 
 
-def _post(port, body, token, session: str | None = None):
+def _post(port, body, token, session: str | None = None, turn: str | None = None, origin: str | None = None):
     headers = {"Content-Type": "application/json", "Authorization": f"Bearer {token}"}
     if session:
         headers["X-Session-Id"] = session
+    if turn:
+        headers["X-Nokker-Turn"] = turn
+    if origin:
+        headers["X-Nokker-Origin"] = origin
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/inference/chat/completions",
                                  data=json.dumps(body).encode(), headers=headers)
     try:
@@ -250,3 +254,68 @@ def test_server_hands_the_household_quota_to_the_relay(monkeypatch):
         household_http.configure(None)
         team_http.configure(None)
         onboarding_http.configure_minors(None)
+
+
+def test_relayed_refusals_count_distinct_accounts_in_the_usage_stats(world):
+    from nokker.tenancy.usage_stats import UsageStats
+
+    w = world
+    stats = UsageStats()
+    w.cloud.limits.stats = stats
+    w.cloud.inference_calls_per_day = 1
+    ot = _machine(w, w.out)
+    assert _post(w.port, _opens(), ot)[0] == 200
+    for _ in range(3):  # le même compte refusé 3 fois : UN compte, jamais son identifiant
+        assert _post(w.port, _opens(), ot)[0] != 200
+    seen = {event: n for day in stats.summary(NOW.date(), 3).values() for event, n in day.items()}
+    assert seen["refused:calls_per_day"] == 1 and seen["warned80:day"] == 1  # (plafond du jour 1 : le 1er tour passe déjà 80 %)
+
+
+def test_a_user_message_injected_mid_turn_is_not_a_second_turn_when_the_lokkal_sends_its_turn_id(world):
+    w = world
+    mt = _machine(w, w.out)  # hors foyer : compteur du compte
+    lim = w.cloud.limits
+    with tenant_scope(w.out.tenant_id):
+        before = lim.counter.read(w.out.tenant_id, w.out.account_id, lim._keys()[0][0].date(), "turns")
+    turn = "ab" * 12
+    assert _post(w.port, _opens(), mt, "th_x", turn)[0] == 200
+    assert _post(w.port, _opens("reprends"), mt, "th_x", turn)[0] == 200  # même tour : dernier message `user` injecté par le noyau
+    with tenant_scope(w.out.tenant_id):
+        after = lim.counter.read(w.out.tenant_id, w.out.account_id, lim._keys()[0][0].date(), "turns")
+    assert after - before == 1  # un seul tour compté (plafond du jour de ce banc : 1)
+    assert _post(w.port, _opens("suite"), mt, "th_x", "cd" * 12)[0] == 403  # un VRAI 2e tour : refusé par le plafond
+
+
+def test_the_relayed_origin_can_only_harden_and_the_share_spares_the_person(world):
+    w = world
+    mt = _machine(w, w.out)
+    w.cloud.limits.non_person_share = 0.5  # plafond du jour de ce banc : 1 tour -> 0 tour hors personne
+    status, body = _post(w.port, _opens(), mt, "th_h", "ef" * 12, "headless")
+    assert status == 403 and body["error"]["code"] == "quota_exceeded" and body["error"]["rule"] == "limits:non_person_share"  # banc : refusé, règle lisible
+    assert body["error"]["message"].startswith("Limite des programmes atteinte") and "retry_at" in body["error"]
+    assert _post(w.port, _opens(), mt, "th_h", "ef" * 12, "root")[0] == 200  # valeur inconnue : une personne, jamais limitée
+
+
+def _get_usage(port, token):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/gateway/machine/usage", headers={"Authorization": f"Bearer {token}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read() or b"{}")
+
+
+def test_machine_usage_route_gives_numbers_for_the_machine_account_only(world):
+    w = world
+    mt = _machine(w, w.out)
+    assert _get_usage(w.port, "faux")[0] == 401
+    status, before = _get_usage(w.port, mt)
+    assert status == 200 and before["unit"] == "turns" and before["day"]["used"] == 0 and before["day"]["cap"] == 1
+    assert _post(w.port, _opens(), mt, "th_u", "aa" * 12)[0] == 200
+    _, after = _get_usage(w.port, mt)
+    assert after["day"]["used"] == 1 and after["day"]["percent"] == 100.0 and after["day"]["resets_at"].endswith("Z")
+    assert after["inference_calls"] == {"used": 1, "cap": 50, "percent": 2.0} and after["non_person"]["used"] == 0
+    other = _get_usage(w.port, _machine(w, w.mem))[1]  # une autre machine, un autre compte : ses propres nombres
+    assert other["day"]["used"] == 0
+    blob = json.dumps(after)
+    assert w.out.account_id not in blob and w.out.email not in blob

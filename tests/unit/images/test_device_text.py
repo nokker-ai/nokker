@@ -28,7 +28,7 @@ from tests.unit.images.test_text_attachments import GH, _start
 
 # Empreinte des textes de l'appareil vus par le modèle (gabarits, consigne, notes, en-tête suspect) : à mettre à jour
 # avec docs/CONTEXT-FORMAT.md, après relecture des textes.
-DEVICE_TEXTS_SHA256 = "51956450c1ff138cfff2d927b120178bba7d8bc2824e0e3974d6b28e91e484c1"
+DEVICE_TEXTS_SHA256 = "75d4f2079b6ac66ffa583fec422f2a513c0f2a1798d583350d6451f365320868"
 
 
 def ocr(text, name="facture.png", **kw):

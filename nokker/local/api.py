@@ -320,10 +320,25 @@ class SessionCodeTools:
     # portée `user` du coffre local ; None = éteint (environnement d'origine).
     egress: Any = None
     egress_provider: Any = None
+    # Caviardage OBLIGATOIRE des lectures sans carte (`nokker/tools/read_output_guard.py`) : câblé par le serveur
+    # (`tool_scrubber(invariants.redact_result)`) ; None = toute lecture du terminal passe par une carte.
+    scrubber: Any = None
+    scrub_enabled: bool = True
+    _read_guard: Any = field(default=None, init=False, repr=False)
     _by_thread: dict[str, CodeToolSource] = field(default_factory=dict, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _stop: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
     _reaper: threading.Thread | None = field(default=None, init=False, repr=False)
+
+    def read_guard(self) -> Any:
+        """Garde PARTAGÉ par les sources des fils et par celle qui porte les schémas (le classement ne dit pas de quel
+        fil il vient) : une commande dont la sortie n'a pas pu être caviardée devient une carte pour tous."""
+        with self._lock:
+            if self._read_guard is None:
+                from nokker.tools.read_output_guard import ReadOutputGuard
+
+                self._read_guard = ReadOutputGuard(provider=lambda: (self.scrubber, self.scrub_enabled))
+            return self._read_guard
 
     def check(self) -> None:
         """Backend docker : le bac répond-il ? `SandboxUnavailable` sinon, AVANT d'ouvrir le fil (jamais de repli sur
@@ -346,7 +361,7 @@ class SessionCodeTools:
             extra["volume"], extra["volume_subpath"] = volume, ("" if sub == "." else sub.replace(os.sep, "/"))
         src = CodeToolSource(root=cwd, backend=self.backend, image=self.image, network_name=self.network_name,
                              network=self.network, memory_mb=self.memory_mb, cpus=self.cpus, host_root=host, instance=self.instance, background=self.background,
-                             state_dir=self.state_dir, lsp=self.lsp, **extra)
+                             state_dir=self.state_dir, lsp=self.lsp, read_guard=self.read_guard(), **extra)
         with self._lock:
             old = self._by_thread.pop(thread_id, None)
             self._by_thread[thread_id] = src
@@ -426,7 +441,8 @@ class SessionCodeTools:
 
     def specs(self) -> list[ToolSpec]:
         # Les schémas ne dépendent pas du dossier : ceux d'une source quelconque (dossier courant, jamais ouvert).
-        return CodeToolSource(root=os.getcwd(), backend="local", background=self.background, lsp=self.lsp).specs()
+        return CodeToolSource(root=os.getcwd(), backend="local", background=self.background, lsp=self.lsp,
+                              read_guard=self.read_guard()).specs()
 
     def for_thread(self, thread_id: str) -> CodeToolSource | None:
         """La source du fil ; un fil de sous-agent `<fil>/sa-<id>` (delegate) a celle de son
@@ -670,6 +686,8 @@ class LocalApi:
     # Bureau (docs/DESKTOP.md) : `local.desktop.enabled`, éteint par défaut ; None = ni outils, ni routes
     # `/v1/local/desktop*` ni `/v1/desktop/node/*`.
     desktop: Any = None
+    # Atelier (docs/ATELIER.md) : `local.atelier.enabled`, éteint par défaut ; None = ni outils, ni routes `/v1/local/atelier*`.
+    atelier: Any = None
     _pages: Any = None
     _preview: Any = None
     # Bulles `artifact` d'une page changée hors d'un tour (`BubbleHub.page_changed`), posé par le serveur.
@@ -694,6 +712,9 @@ class LocalApi:
     # Ops (lot X11, docs/LOKKAL.md §7.14) : `local.ops` ; None = éteint (ni outils ssh, ni bloc `ops`, ni journal).
     ssh: Any = None  # nokker.tools.ssh.SshToolSource
     audit: Any = None  # nokker.ledger.audit.AuditLog
+    # `terminal_secret_env` (nokker/tools/secret_env.py) : liaisons déclarées dans `local.code.secret_env` ; None = aucune
+    # liaison, pas d'outil.
+    secret_env: Any = None  # nokker.tools.secret_env.SecretEnvToolSource
     # Délégation web → Lokkal (lot X21, docs/LOKKAL.md §7.16) : inventaire des ressources `local` par noms
     # (nokker.local.resources.Inventory) et sessions ouvertes par un jeton de délégation (nokker.local.delegation).
     inventory: Any = None
@@ -725,10 +746,71 @@ class LocalApi:
     # `nokker.ledger.session_budget.SessionBudgets` posé par serve. None = éteint : `…/budget` en 404 (route absente),
     # `budget` ignoré à l'ouverture d'une session.
     session_budget: Any = None
+    # Enregistrement des sessions sur disque (`<state_dir>/local-sessions.json`, nokker/local/session_registry.py,
+    # docs/HOST-EMBED.md §4.1) : armé par `restore_sessions()` (serve, au démarrage). None : rien n'est persisté.
+    session_registry: Any = None
 
     def _emit(self, name: str, payload: dict[str, Any]) -> None:
         if self.emit is not None:
             self.emit(name, payload)
+
+    def restore_sessions(self) -> None:
+        """Démarrage : relit l'enregistrement des sessions EN LECTURE SEULE et RÉAPPLIQUE aux registres en mémoire les
+        contraintes qui restreignent chaque fil persisté (`deny_tools`, `memory`, classe de passerelle, `escalate: false`,
+        plafond), SANS ouvrir ni bac ni racine : les outils de code restent refusés tant que l'hôte n'a pas rouvert la
+        session. À appeler une fois les rappels posés (`on_session_deny`, `session_budget`). Une contrainte qui ne peut
+        pas être réappliquée refuse tout outil du fil (échec fermé)."""
+        from nokker.local.session_registry import FILE_NAME, SessionRegistry
+
+        if self.session_registry is None:
+            self.session_registry = SessionRegistry(Path(self.state_dir) / FILE_NAME if self.state_dir is not None
+                                                    else None)
+        reg = self.session_registry
+        reg.load()
+        for thread_id, rec in reg.records().items():
+            try:
+                self._reapply_constraints(thread_id, rec)
+            except Exception:  # noqa: BLE001 — jamais une valeur au journal ; le fil est refusé
+                logger.warning("session locale %.64s : contraintes non réappliquées ; tout outil refusé sur ce fil",
+                               thread_id)
+                reg.block(thread_id)
+
+    def _reapply_constraints(self, thread_id: str, rec: dict[str, Any]) -> None:
+        from nokker.local.session_registry import GATE_CLASS_HEADER
+        from nokker.memory import session_mode as _memory
+        from nokker.providers import gate as _gate
+
+        if rec["deny_tools"]:
+            if self.on_session_deny is None:
+                raise RuntimeError("deny_tools sans mécanisme")
+            self.on_session_deny(thread_id, list(rec["deny_tools"]))
+        _memory.registry().set(thread_id, rec["memory"])
+        up = rec["upstream_headers"]
+        if up is not None and up["class"] is not None:
+            _gate.registry().set(thread_id, {GATE_CLASS_HEADER: up["class"]})
+        if rec["escalate"] is False:
+            _session_opts.escalate_registry().set(thread_id, False)
+        if rec["budget"] is not None:
+            if self.session_budget is None:
+                raise RuntimeError("plafond sans mécanisme")
+            self.session_budget.restore(thread_id, rec["budget"])
+
+    def session_floor(self, call: Any, spec: Any, turn: Any) -> Any:
+        """Plancher des portes (`PermissionGates.floors`, en tête) : refuse TOUT outil d'un fil dont l'enregistrement de
+        session est illisible, ou de tout fil non rouvert quand le fichier entier l'est (échec fermé). None sinon."""
+        reg = self.session_registry
+        if reg is None or not reg.blocked(getattr(turn, "thread_id", None)):
+            return None
+        from nokker.core.turn import Decision, Gate, Verdict
+        from nokker.qa.permissions import NO_CODE_SESSION
+
+        return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="permissions:session_registry",
+                       reason=mt.pick(mt.PERM_NO_CODE_SESSION), subject=getattr(call, "id", None), code=NO_CODE_SESSION)
+
+    def code_thread_ids(self) -> frozenset[str]:
+        """Fils de session de code : ouverts, et persistés à rouvrir (le web les montre en « session de code »)."""
+        reg = self.session_registry
+        return frozenset([*self.code.sessions(), *(reg.to_reopen() if reg is not None else [])])
 
     def __post_init__(self) -> None:
         if self.link is not None and getattr(self.link, "on_approved", 1) is None:
@@ -757,9 +839,18 @@ class LocalApi:
         if not token or not self.relay_host:
             return False
         self.tunnel = Tunnel(url=relay_url, machine_token=token, local_base=local_base, web_base=web_base,
-                             on_up=self.load.kick if self.load is not None else None)  # charge envoyée à la connexion
+                             on_up=self.load.kick if self.load is not None else None,  # charge envoyée à la connexion
+                             on_revoked=self.machine_revoked)
         self.tunnel.start()
         return True
+
+    def machine_revoked(self) -> None:
+        """Le relais a dit « machine révoquée » (« Délier » côté compte, fermeture 4003) : lien local retiré, tunnel arrêté ; `link/status` rend « unlinked »."""
+        if self.link is not None and hasattr(self.link, "forget_revoked"):
+            self.link.forget_revoked()
+        tunnel, self.tunnel, self.relay_host = self.tunnel, None, None
+        if tunnel is not None:
+            tunnel.stop()
 
     def stop_tunnel(self) -> None:
         """Ferme le tunnel (lien retiré) : le Host `<nom>.nokker.app` n'est plus accepté."""
@@ -854,6 +945,14 @@ class LocalApi:
                                          background=bool(local.get("background_processes", False)),
                                          state_dir=str(state_dir), lsp=_lsp_manager(local),
                                          egress=_egress(code), egress_provider=vault.user))
+        from nokker.tools.secret_env import DEFAULT_DENY_ARGS, SecretEnvToolSource, parse_bindings, parse_deny_args
+
+        bindings = parse_bindings(code.get("secret_env"))  # erreur de config = arrêt au démarrage
+        if bindings:
+            api.secret_env = SecretEnvToolSource(bindings=bindings, resolver=vault.resolver(), known=vault.known,
+                                                 resolve=api.code.for_thread,
+                                                 deny_args=parse_deny_args(code.get("secret_env_deny_args"))
+                                                 if code.get("secret_env_deny_args") is not None else DEFAULT_DENY_ARGS)
         if api.code.lsp is not None:
             api.code.lsp.emit = api._emit  # `lsp.diagnostics` sur le bus, comme `checkpoint.created`
         from nokker.learning.wiring import local_learning
@@ -878,6 +977,13 @@ class LocalApi:
             if env_mode in ("virtual", "session"):
                 desktop_conf = {**desktop_conf, "mode": env_mode}
             api.desktop = build_desktop(desktop_conf, state_dir)
+        atelier_conf = local.get("atelier") if isinstance(local.get("atelier"), dict) else {}
+        if atelier_conf.get("enabled") is True:  # scripts planifiés (docs/ATELIER.md) : sur choix explicite seulement
+            from nokker.atelier.wiring import build_atelier, start_scheduler
+
+            api.atelier = build_atelier(atelier_conf, state_dir)
+            if atelier_conf.get("scheduler", True) is not False:
+                start_scheduler(api.atelier)
         if local.get("ops"):
             api.enable_ops(local)
         from nokker.local.connectors import FILE_NAME, LocalConnectors
@@ -907,6 +1013,16 @@ class LocalApi:
                                  egress_allow_path=Path(local.get("egress_allow_path")
                                                         or conf / "egress" / "ssh-hosts.json").expanduser())
         self.audit = AuditLog(Path(local.get("audit_path") or default_path(self.state_dir or conf)).expanduser())
+        # Session de diagnostic en lecture seule (docs/SSH-SESSION-CARD.md) : `local.ops.diag_session`, ÉTEINT par défaut ;
+        # allumé, ses valeurs sont validées ICI (une erreur de configuration arrête le démarrage). Éteint : ni outil, ni
+        # plancher, ni route.
+        from nokker.tools import ssh_session
+
+        ops = local.get("ops")
+        diag_cfg = ssh_session.DiagConfig.from_setting(ops.get("diag_session") if isinstance(ops, dict) else None)
+        ssh_session.configure(diag_cfg)
+        if diag_cfg is not None:
+            self.ssh.diag = ssh_session.DiagSessions(cfg=diag_cfg, emit=lambda name, payload: self._emit(name, payload))
 
     def tool_sources(self) -> list[Any]:
         """Sources d'outils d'une session locale : outils de code par fil enveloppés par les points de retour
@@ -930,6 +1046,8 @@ class LocalApi:
             from nokker.context.project_memory import ProjectMemoryTools
 
             memory = [ProjectMemoryTools(self.project_memory)]
+        if self.secret_env is not None:  # hors de l'enveloppe des points de retour : il n'écrit que par le balayage
+            memory.append(self.secret_env)
         if self.ssh is not None:
             # Ops (X11), hors de l'enveloppe des points de retour : seul `ssh_copy` avec `local_path` écrit dans le
             # dossier, sans photo avant (limite connue) ; il passe au journal d'audit comme tout appel à effet.
@@ -947,6 +1065,10 @@ class LocalApi:
             from nokker.desktop.service import DesktopToolSource
 
             memory.append(DesktopToolSource(self.desktop))
+        if self.atelier is not None:  # atelier (docs/ATELIER.md), `local.atelier.enabled`
+            from nokker.atelier.wiring import AtelierToolSource
+
+            memory.append(AtelierToolSource(self.atelier))
         if not self.pages_enabled:
             return [wrapper, checkpoints, skills, *memory]
         # Pages (§10) : l'enveloppe des pages autour de celle des points de retour (photo avant, version de page après).
@@ -1074,7 +1196,7 @@ class LocalApi:
             return True
         return self.delegated is not None and self.delegated.allows(method, path, session_id, claims)
 
-    def _session_row(self, thread_id: str, cwd: str) -> dict[str, Any]:
+    def _session_row(self, thread_id: str, cwd: str | None) -> dict[str, Any]:
         """Une ligne de `GET /v1/local/sessions` (§7.4.1) : `{thread_id, cwd}` d'origine, plus `title`, `last_turn_at`,
         `working`, `pending_approvals` donnés par `describe_session` (posé par `make_handler`) ; sans lui, ou s'il lève,
         les valeurs par défaut (aucun tour connu)."""
@@ -1194,6 +1316,12 @@ class LocalApi:
             logger.warning("plafond de la session %s illisible", thread_id, exc_info=True)
             return 503, {"error": {"code": "session_budget_unavailable", "message": "ledger illisible"}}
         if method == "PUT":
+            if self.session_registry is not None:  # le plafond de l'enregistrement suit (le fichier des plafonds fait foi)
+                try:
+                    self.session_registry.update_budget(thread_id, budgets.public_limits_of(thread_id))
+                except OSError as e:
+                    logger.warning("session locale %s : plafond non reporté dans l'enregistrement (%s)", thread_id,
+                                   type(e).__name__)
             self._emit("session.budget", out)
         return 200, out
 
@@ -1258,6 +1386,18 @@ class LocalApi:
     def handle(self, method: str, path: str, authorization: str | None,
                body: dict[str, Any], relayed: bool = False, agent: str = "") -> tuple[int, dict[str, Any]] | None:
         """(statut, corps) pour une route `/v1/local/*`, ou None si la route n'existe pas (404 par l'appelant)."""
+        out = self._handle(method, path, authorization, body, relayed, agent)
+        if out is not None and out[0] == 503 and path.split("?", 1)[0].startswith("/v1/local/sessions"):
+            # Tout 503 des sessions a son motif au journal : le code et le message d'erreur de la réponse (textes du noyau,
+            # jamais le corps reçu, une valeur d'en-tête ni un secret). La cause technique est journalisée là où elle naît.
+            err = out[1].get("error") if isinstance(out[1], dict) else None
+            err = err if isinstance(err, dict) else {}
+            logger.warning("503 %s %s : code=%s motif=%s", method, path.split("?", 1)[0][:200], err.get("code") or "?",
+                           str(err.get("message") or "?")[:300])
+        return out
+
+    def _handle(self, method: str, path: str, authorization: str | None,
+                body: dict[str, Any], relayed: bool = False, agent: str = "") -> tuple[int, dict[str, Any]] | None:
         if not path.startswith("/v1/local/"):
             return None
         access = self._access_route(method, path, authorization, body, relayed, agent)
@@ -1436,7 +1576,8 @@ class LocalApi:
             try:
                 self.code.check()
             except SandboxUnavailable as e:  # rien n'est ouvert, rien n'est exécuté
-                logger.warning("session de code refusée : bac à sable indisponible (%s)", e.detail)
+                logger.warning("session de code refusée : bac à sable indisponible (code=sandbox_unavailable cause=%s: %s)",
+                               type(e).__name__, e.detail or "aucun détail")
                 mark_session_refused(chosen)
                 return 503, {"error": {"code": "sandbox_unavailable", "message": str(e)}}
             thread_id = chosen or f"th_{uuid.uuid4().hex[:16]}"
@@ -1457,7 +1598,8 @@ class LocalApi:
             try:
                 self.code.open(thread_id, os.path.realpath(cwd), root)
             except SandboxUnavailable as e:  # plafond demandé non posé : session refusée, bac supprimé
-                logger.warning("session de code refusée : %s", e)
+                logger.warning("session de code refusée à l'ouverture du bac (code=sandbox_unavailable cause=%s: %s)",
+                               type(e).__name__, e.detail or "aucun détail")
                 mark_session_refused(thread_id)
                 return 503, {"error": {"code": "sandbox_unavailable", "message": str(e)}}
             clear_session_refused(thread_id)
@@ -1503,6 +1645,25 @@ class LocalApi:
             if budget is not None:
                 extra = {**(extra if isinstance(extra, dict) else {}),
                          "budget": self.session_budget.set(thread_id, budget)}
+            if self.session_registry is not None:
+                # Ce qui RESTREINT le fil survit au redémarrage ; ce qui relâche n'est jamais écrit (docs/HOST-EMBED.md §4.1).
+                # L'enregistrement du fil est REMPLACÉ : la nouvelle ouverture fait foi.
+                from nokker.local import session_registry as _sr
+
+                try:
+                    self.session_registry.put({
+                        "thread_id": thread_id, "cwd": os.path.realpath(cwd), "root": root, "opened_at": _sr.now_iso(),
+                        "deny_tools": list(denied), "memory": memory_mode,
+                        "upstream_headers": _sr.upstream_record(upstream),
+                        "escalate": False if escalate_choice is False else None,
+                        "budget": self.session_budget.public_limits_of(thread_id)
+                        if self.session_budget is not None else None})
+                except (OSError, ValueError) as e:
+                    # Non gardée, la session perdrait ses contraintes au prochain redémarrage : elle n'est pas ouverte.
+                    logger.error("session locale %s non enregistrée (%s) : session fermée", thread_id, type(e).__name__)
+                    self.code.close_thread(thread_id)
+                    return 503, {"error": {"code": "session_registry_unavailable",
+                                           "message": "enregistrement de la session impossible : session non ouverte"}}
             created = {**(extra if isinstance(extra, dict) else {}), "thread_id": thread_id,
                        "cwd": os.path.realpath(cwd), "workspace": self.code.mount_of(thread_id)}
             if chosen_model is not None:
@@ -1562,8 +1723,16 @@ class LocalApi:
             return self._session_budget(method, path[len("/v1/local/sessions/"):-len("/budget")], body)
         if path == "/v1/local/sessions" and method == "GET":
             # `roots` : où une session peut s'ouvrir (le web propose ces dossiers ; un `cwd` hors racine → 403).
-            return 200, {"sessions": [self._session_row(t, c) for t, c in self.code.sessions().items()],
-                         "roots": list(self.roots)}
+            live = self.code.sessions()
+            rows = [{**self._session_row(t, c), "kind": "code", "state": "open"} for t, c in live.items()]
+            reg = self.session_registry
+            if reg is None:
+                return 200, {"sessions": rows, "roots": list(self.roots)}
+            # Sessions persistées pas encore rouvertes dans ce processus (redémarrage) : dossier d'origine, aucun bac ;
+            # un enregistrement illisible n'a pas de dossier (`cwd: null`, rien n'est recopié de ce qui est illisible).
+            rows += [{**self._session_row(t, reg.cwd_of(t)), "kind": "code", "state": "to_reopen"}
+                     for t in reg.to_reopen() if t not in live]
+            return 200, {"sessions": rows, "roots": list(self.roots), "registry": reg.state}
         if method == "DELETE" and path.startswith("/v1/local/sessions/") and path.count("/") == 4:
             # Fin d'une session de code : son bac docker est supprimé (le dossier de travail reste). Le fil et son
             # historique ne sont pas touchés (`DELETE /v1/threads/{fil}` les supprime, et ferme aussi le bac).
@@ -1585,7 +1754,15 @@ class LocalApi:
             from nokker.context import host_blocks as _host_blocks
 
             _host_blocks.registry().clear(thread_id)
-            if not self.code.close_thread(thread_id):
+            removed = False
+            if self.session_registry is not None:  # l'enregistrement du fil est retiré (fil à rouvrir compris)
+                try:
+                    removed = self.session_registry.remove(thread_id)
+                except OSError as e:
+                    logger.error("session locale %s : enregistrement non retiré (%s)", thread_id, type(e).__name__)
+                    return 503, {"error": {"code": "session_registry_unavailable",
+                                           "message": "enregistrement de la session impossible à retirer"}}
+            if not self.code.close_thread(thread_id) and not removed:
                 return 404, {"error": {"message": "session inconnue", "code": "session_not_found"}}
             return 200, {"closed": True, "thread_id": thread_id}
         if path.startswith("/v1/local/setup") and self.setup is not None:
@@ -1621,6 +1798,12 @@ class LocalApi:
             from nokker.desktop.http import owner_route
 
             return owner_route(self.desktop, method, path, relayed)
+        if path.split("?", 1)[0].rstrip("/") == "/v1/local/atelier" or path.startswith("/v1/local/atelier/"):
+            from nokker.atelier.wiring import owner_route as atelier_route
+
+            if relayed:
+                return 403, {"error": {"code": "local_only", "message": "sur la machine seulement (jeton local)"}}
+            return atelier_route(self.atelier, method, path)
         if path == "/v1/local/resources" and method == "GET":
             # Ce que la machine publie à nokker.ai (X21) : noms seulement, comme envoyé.
             return 200, self.inventory.collect() if self.inventory is not None else {"v": 1}
@@ -2034,6 +2217,8 @@ class LocalApi:
                     st = {**st, "pages_public": bool(self.link.pages_public())}  # droit de publier (§7.26), caché 5 min
                     self.sync_moderation()  # lue dans la même réponse de nokker.ai (§7.26 point 6)
                 return 200, st
+            if path == "/v1/local/link/restore" and method == "POST":
+                return 200, self.link.restore_revoked(None)
             if path == "/v1/local/link" and method == "DELETE":
                 out = self.link.unlink()
                 self.stop_tunnel()

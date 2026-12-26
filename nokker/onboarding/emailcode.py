@@ -36,6 +36,7 @@ logger = logging.getLogger("nokker.onboarding.emailcode")
 
 TTL = timedelta(minutes=10)
 MAX_ATTEMPTS = 5
+MAX_LOGIN_DEVICES = 5  # appareils de simple connexion gardés par compte (les plus anciens partent)
 # Limites (fenêtre glissante) : par adresse pour les envois, par IP pour tout. Un seul pod noyau en bêta : en mémoire.
 START_PER_EMAIL, START_PER_IP, VERIFY_PER_IP, WINDOW_S = 3, 10, 30, 900.0
 _LANGS = ("fr", "en")  # langues du gabarit de front1 (site/beta-api/authcodes.py)
@@ -44,7 +45,7 @@ _LANGS = ("fr", "en")  # langues du gabarit de front1 (site/beta-api/authcodes.p
 class CodeError(Exception):
     """`invalid_code` (401, uniforme), `invalid_key` (400), `rate` (429)."""
 
-    STATUS = {"invalid_code": 401, "invalid_key": 400, "rate": 429}
+    STATUS = {"invalid_code": 401, "invalid_key": 400, "rate": 429, "send_failed": 502}
 
     def __init__(self, code: str):
         super().__init__(code)
@@ -99,8 +100,21 @@ class PgCodes:
         import psycopg
         return psycopg.connect(self.dsn)
 
+    @staticmethod
+    def _split(key: str) -> tuple[str, str] | None:
+        """« <usage>:<compte> » (ex. `recovery:us_…`) → (usage, compte) ; une clé de connexion (le compte seul) → None."""
+        purpose, sep, account = key.partition(":")
+        return (purpose, account) if sep else None
+
     def put(self, account_id: str, code_sha: str, expires_at: datetime) -> None:
         with self._conn() as conn:
+            sp = self._split(account_id)
+            if sp is not None:  # code à usage précis : table dédiée (clé (compte, usage)), jamais la colonne liée à accounts
+                conn.execute("INSERT INTO auth_email_purpose_codes (account_id, purpose, code_sha256, expires_at) VALUES (%s,%s,%s,%s) "
+                             "ON CONFLICT (account_id, purpose) DO UPDATE SET code_sha256 = EXCLUDED.code_sha256, "
+                             "expires_at = EXCLUDED.expires_at, attempts = 0, created_at = now()",
+                             (sp[1], sp[0], code_sha, expires_at))
+                return
             conn.execute("INSERT INTO auth_email_codes (account_id, code_sha256, expires_at) VALUES (%s,%s,%s) "
                          "ON CONFLICT (account_id) DO UPDATE SET code_sha256 = EXCLUDED.code_sha256, "
                          "expires_at = EXCLUDED.expires_at, attempts = 0, created_at = now()",
@@ -109,13 +123,22 @@ class PgCodes:
     def attempt(self, account_id: str) -> tuple[str, datetime, int] | None:
         # Compté AVANT la comparaison, atomiquement : deux essais simultanés ne passent pas sous la limite.
         with self._conn() as conn:
-            row = conn.execute("UPDATE auth_email_codes SET attempts = attempts + 1 WHERE account_id = %s "
-                               "RETURNING code_sha256, expires_at, attempts", (account_id,)).fetchone()
+            sp = self._split(account_id)
+            if sp is not None:
+                row = conn.execute("UPDATE auth_email_purpose_codes SET attempts = attempts + 1 WHERE account_id = %s AND purpose = %s "
+                                   "RETURNING code_sha256, expires_at, attempts", (sp[1], sp[0])).fetchone()
+            else:
+                row = conn.execute("UPDATE auth_email_codes SET attempts = attempts + 1 WHERE account_id = %s "
+                                   "RETURNING code_sha256, expires_at, attempts", (account_id,)).fetchone()
         return (row[0], row[1], row[2]) if row else None
 
     def burn(self, account_id: str) -> None:
         with self._conn() as conn:
-            conn.execute("DELETE FROM auth_email_codes WHERE account_id = %s", (account_id,))
+            sp = self._split(account_id)
+            if sp is not None:
+                conn.execute("DELETE FROM auth_email_purpose_codes WHERE account_id = %s AND purpose = %s", (sp[1], sp[0]))
+            else:
+                conn.execute("DELETE FROM auth_email_codes WHERE account_id = %s", (account_id,))
 
 
 class _Limiter:
@@ -175,6 +198,48 @@ class EmailCodes:
             self.dispatch(send)
         return {"sent": True}
 
+    # ── code FRAIS pour la récupération d'un appareil fort (docs/APPROVALS.md §3.1ter, chemin B) ──
+    # Distinct du code de connexion : autre clé de stockage (`recovery:<compte>`), 10 minutes, 5 essais, usage unique. Le mail
+    # part par le gabarit DÉDIÉ `recovery_code` de front1 (`send_device_notice`), jamais par celui de la connexion.
+    RECOVERY_TTL = timedelta(minutes=10)
+
+    def start_recovery(self, account_id: str, email: str, lang: str, ip: str | None) -> None:
+        if not self._limits.ok(f"rcv-start:{account_id}", START_PER_EMAIL):
+            raise CodeError("rate")
+        code = f"{secrets.randbelow(10**6):06d}"
+        key = f"recovery:{account_id}"
+        # SYNCHRONE (rare : 3 par fenêtre et par compte) : la réponse dit la vérité. Avant le 06.12 le code partait dans un fil de fond et
+        # la route répondait « sent: true » même quand le stockage ou l'envoi échouait (rien n'est parti en prod : clé étrangère).
+        try:
+            self.store.put(key, _sha(key, code), self.now() + self.RECOVERY_TTL)
+            # Gabarit DÉDIÉ (`recovery_code`, /internal/device/notice) : jamais le gabarit « code de connexion », trompeur
+            # pour la récupération d'un appareil fort. Pas de repli sur `send_code`.
+            self.front.send_device_notice(email, lang if lang in _LANGS else "fr", "recovery_code",
+                                          {"code": code, "ttl_minutes": int(self.RECOVERY_TTL.total_seconds() // 60)})
+        except Exception as e:  # noqa: BLE001
+            logger.exception("envoi du code de récupération en échec (compte %s) : %s", account_id, type(e).__name__)
+            try:
+                self.store.burn(key)  # pas de code vivant que la personne n'a pas reçu
+            except Exception:  # noqa: BLE001
+                pass
+            raise CodeError("send_failed") from None
+
+    def check_recovery(self, account_id: str, code: str) -> bool:
+        """Vrai (et code brûlé) si `code` est le code FRAIS de récupération de ce compte ; faux sinon. Brûlé aussi après
+        MAX_ATTEMPTS essais ou à l'expiration."""
+        key = f"recovery:{account_id}"
+        row = self.store.attempt(key)
+        if row is None:
+            return False
+        code_sha, expires_at, attempts = row
+        good = hmac.compare_digest(code_sha, _sha(key, (code or "").strip()))
+        if attempts > MAX_ATTEMPTS or expires_at < self.now() or not good:
+            if attempts >= MAX_ATTEMPTS or expires_at < self.now():
+                self.store.burn(key)
+            return False
+        self.store.burn(key)
+        return True
+
     def _mail_lang(self, account: Any, email: str, received: str) -> str:
         """Langue du mail du code : celle du compte, sinon celle de l'invitation, sinon celle reçue (le navigateur).
         Lue seulement pour un compte actif (aucun mail sinon) : la réponse et le délai n'en dépendent pas."""
@@ -218,6 +283,9 @@ class EmailCodes:
             raise CodeError("invalid_code")
         self.store.burn(account.account_id)  # usage unique, avant de créer quoi que ce soit
         with tenant_scope(account.tenant_id):
+            same = self._login_device_of(account.account_id, public_key_spki)
+            if same is not None:  # même navigateur (même clé) : on réutilise son appareil, pas un de plus dans « Mon compte »
+                return {"device_id": same.id, "user": account.account_id}
             device = self.approvals.enroll_device(account.account_id, (name or "Mon appareil")[:80], public_key_spki)
             try:
                 self.approvals.confirm_device_by_email_code(device.id)
@@ -225,7 +293,30 @@ class EmailCodes:
             except Exception:
                 self.approvals.delete_device(device.id)
                 raise
+            self._prune_login_devices(account.account_id, keep=device.id)
         return {"device_id": device.id, "user": account.account_id}
 
+    def _login_devices(self, user: str) -> list:
+        """Appareils de SIMPLE connexion du compte (`approved_via` « email-code ») : jamais un appareil qui décide."""
+        return [d for d in self.approvals.list_devices(user)
+                if d.status == "approved" and str(d.approved_via or "").startswith("email-code")]
 
-__all__ = ["MAX_ATTEMPTS", "TTL", "CodeError", "EmailCodes", "MemoryCodes", "PgCodes"]
+    def _login_device_of(self, user: str, public_key_spki: str):
+        for d in self._login_devices(user):
+            if d.public_key_spki == public_key_spki:
+                return d
+        return None
+
+    def _prune_login_devices(self, user: str, keep: str) -> None:
+        """Au plus MAX_LOGIN_DEVICES appareils de connexion par compte : les plus INACTIFS partent d'abord (dernière session la plus ancienne ;
+        un appareil qui ouvre encore des sessions, comme la sonde de qa, ne part pas). Un appareil qui décide (invitation, Telegram, TOTP,
+        co-signature…) n'est JAMAIS touché ; chaque connexion par code en créait un de plus, sans fin."""
+        old = sorted((d for d in self._login_devices(user) if d.id != keep), key=self.approvals.device_last_used)
+        for d in old[:max(0, len(old) + 1 - MAX_LOGIN_DEVICES)]:
+            try:
+                self.approvals.delete_device(d.id)
+            except Exception:  # noqa: BLE001 — le ménage ne casse jamais une connexion
+                logger.warning("appareil de connexion non retiré", exc_info=True)
+
+
+__all__ = ["MAX_ATTEMPTS", "MAX_LOGIN_DEVICES", "TTL", "CodeError", "EmailCodes", "MemoryCodes", "PgCodes"]

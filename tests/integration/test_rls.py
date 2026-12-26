@@ -100,8 +100,10 @@ KEYED = {"accounts": ("id", "email"), "billing_customers": ("stripe_customer",),
          "lokkal_machines": ("id", "token_sha256", "host", "account_id"), "sso_domain_claims": ("domain",),
          "sso_flows": ("state_sha256",), "oauth_flows": ("state_sha256",), "sso_routes": ("connection_id",), "thread_share_tokens": ("token_sha256",),
          "ambient_displays": ("id", "token_sha256", "pair_sha256", "account_id")}
-OUT_OF_RLS = {"tenants", "account_identities", "telegram_pairing", "operators", "admin_audit", "beta_applications",
-              "devices", "sessions", "totp_secrets", "used_nonces", "auth_email_codes",  # authentification : lues avant le locataire
+OUT_OF_RLS = {"usage_distinct",  # compteur de comptes distincts (108) : aucune colonne de locataire, écrit seulement par le noyau, lu en agrégat ; `who` = HMAC (effacé avec le compte)
+              "usage_salt",  # sel global du compteur (108) : une ligne, aucun compte ; lecture seule pour nokker_app
+              "tenants", "account_identities", "telegram_pairing", "operators", "admin_audit", "beta_applications",
+              "devices", "device_events", "device_recoveries", "sessions", "totp_secrets", "used_nonces", "auth_email_codes", "auth_email_purpose_codes",  # authentification : lues avant le locataire (098 : device_recoveries hors RLS comme devices)
               "lokkal_link_requests",  # lien Lokkal (014) : demande d'appareil, aucun locataire avant l'approbation
               "billing_events",  # webhook Stripe (010) : idempotence, lue avant de connaître le locataire
               "lokkal_relay_used_jti",  # jti des jetons de pages présentés au relais (035) : par empreinte, sans locataire

@@ -17,7 +17,9 @@
 #   --workspace DIR     dossier(s) de travail montés dans les bacs à sable, séparés par « : » (défaut : ~/nokker)
 #   --dir DIR           dossier d'installation (défaut : ~/.nokker)
 #   --yes               ne pose aucune question (installation de Docker comprise, sous Linux)
-#   --update            garde .env et l'état, change de version, relance
+#  --update            sauvegarde d'abord (si elle échoue, rien n'est mis à jour), garde .env et l'état, change de version, relance
+#  --sans-sauvegarde   avec --update : met à jour sans sauvegarde, sans vérifier le retour et sans confirmation (à vos risques ; jamais par défaut) ; même chose que --no-backup
+#  --sans-retour       avec --update : met à jour même si aucun retour vers la version précédente n'a été trouvé (jamais par défaut) ; même chose que --no-return
 #   --uninstall         arrête et retire les containers ; --purge efface aussi l'état et la base
 #   --no-open           n'ouvre pas le navigateur
 #   --vault             coffre OpenBao pour les secrets du noyau (profil compose vault), descellé automatiquement
@@ -44,7 +46,7 @@
 set -eu
 
 REPO=nokker-ai/nokker
-VERSION="${NOKKER_VERSION:-}"; WORKSPACE=""; DIR="${HOME}/.nokker"; YES=0; SITES=0; DESKTOP=0; DESKTOP_MODE=""; MODE=install; PURGE=0; OPEN=1; VAULT=""; LLM=0; LLM_MODEL=""; HOME_BRIDGE=0; HOME_MDNS=0; HOME_LAN_IP=""
+VERSION="${NOKKER_VERSION:-}"; WORKSPACE=""; DIR="${HOME}/.nokker"; YES=0; SITES=0; DESKTOP=0; DESKTOP_MODE=""; MODE=install; NOBACKUP=0; NORETURN=0; WEBEXT=""; PURGE=0; OPEN=1; VAULT=""; LLM=0; LLM_MODEL=""; HOME_BRIDGE=0; HOME_MDNS=0; HOME_LAN_IP=""
 CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/nokker"
 
 # ------------------------------------------------------------------------------------------------- langue des messages
@@ -116,6 +118,32 @@ fr_text() {
     'package signature verified (cosign)') f="signature du paquet vérifiée (cosign)";;
     'cosign signature of the package invalid or missing: aborted') f="signature cosign du paquet invalide ou absente : abandon";;
     'installer of version %s') f="installeur de la version %s";;
+    'backing up before the update (if the backup fails, nothing is updated)') f="sauvegarde avant la mise à jour (si elle échoue, rien n'est mis à jour)";;
+    'backup kept: %s') f="sauvegarde gardée : %s";;
+    'cosign is not installed: the package SIGNATURE WAS NOT VERIFIED (only its sha256, served from the same place).') f="cosign n'est pas installé : la SIGNATURE du paquet N'A PAS été vérifiée (seulement son sha256, servi au même endroit).";;
+    'To verify it: install cosign (https://docs.sigstore.dev/cosign/system_config/installation/), then run this command again.') f="Pour la vérifier : installez cosign (https://docs.sigstore.dev/cosign/system_config/installation/), puis relancez cette commande.";;
+    'NOKKER_REQUIRE_SIGNATURE=1: aborted') f="NOKKER_REQUIRE_SIGNATURE=1 : abandon";;
+    'the core does not stay up (it stops or restarts): Nokker Lokkal is NOT working. Logs: docker compose -p %s logs core') f="le noyau ne reste pas démarré (il s'arrête ou redémarre) : Nokker Lokkal ne fonctionne PAS. Journaux : docker compose -p %s logs core";;
+    'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"') f="pour revenir en arrière : d'abord sh \"%s\" --update --version %s --dir \"%s\", puis sh \"%s\" restore \"%s\" --dir \"%s\"";;
+    'the way back cannot be shown safely for this folder or file name: keep this backup, and ask for help before going back') f="le retour ne peut pas être affiché sans risque pour ce nom de dossier ou de fichier : gardez cette sauvegarde, et demandez de l'aide avant de revenir en arrière";;
+    '%s: web search through outside services is not available in this version; the update continues without it') f="%s : la recherche web par des services extérieurs n'est pas disponible dans cette version ; la mise à jour continue sans elle";;
+    'previous version unknown: keep this backup, and ask for help before going back') f="version précédente inconnue : gardez cette sauvegarde, et demandez de l'aide avant de revenir en arrière";;
+    'backup failed: nothing was updated (fix the cause shown above, or use --no-backup to update without a backup)') f="la sauvegarde a échoué : rien n'a été mis à jour (corrigez la cause indiquée plus haut, ou utilisez --sans-sauvegarde pour mettre à jour sans sauvegarde)";;
+    'the package of version %s could not be downloaded and checked: without it, you cannot go back on your own. Keep this backup.') f="le paquet de la version %s n'a pas pu être téléchargé ni vérifié : sans lui, vous ne pourrez pas revenir en arrière seul. Gardez cette sauvegarde.";;
+    'Lokkal is stopped: starting only its database for the backup (Lokkal itself is started after the update, with the new version)') f="Lokkal est arrêté : seule sa base de données est démarrée pour la sauvegarde (Lokkal lui-même démarre après la mise à jour, avec la nouvelle version)";;
+    'the database did not start. Nothing was changed and Lokkal stays stopped. Try once more; if it fails again, write to us before going further: beta@nokker.ai') f="la base de données n'a pas démarré. Rien n'a été changé et Lokkal reste arrêté. Réessayez une fois ; si cela échoue encore, écrivez-nous avant d'aller plus loin : beta@nokker.ai";;
+    'the database is stopped again, as before') f="la base de données est arrêtée de nouveau, comme avant";;
+    'version %s has a known security defect: if you go back to it, stop Lokkal whenever you do not need it, and update again as soon as you can.') f="la version %s a un défaut de sécurité connu : si vous y revenez, arrêtez Lokkal quand vous n'en avez pas besoin, et remettez-le à jour dès que possible.";;
+    'config/config.yaml: %s set to false, so that an older version you go back to starts with it off (backup: %s)') f="config/config.yaml : %s mis à false, pour qu'une version plus ancienne à laquelle vous reviendriez démarre avec ce réglage éteint (copie : %s)";;
+    'web reading: closed, because the previous config.yaml had web_search_enabled turned off (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)') f="lecture du web : fermée, car l'ancien config.yaml avait web_search_enabled éteint (pour rouvrir : mettre NOKKER_WEB_READ=1 dans %s, puis lancer : docker compose -f %s up -d)";;
+    'web reading: closed, because the previous config.yaml had an empty list of search engines (web_search_engines: []) (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)') f="lecture du web : fermée, car l'ancien config.yaml avait une liste de moteurs de recherche vide (web_search_engines: []) (pour rouvrir : mettre NOKKER_WEB_READ=1 dans %s, puis lancer : docker compose -f %s up -d)";;
+    'web reading: closed, because the previous config.yaml could not be read with certainty (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)') f="lecture du web : fermée, car l'ancien config.yaml n'a pas pu être lu avec certitude (pour rouvrir : mettre NOKKER_WEB_READ=1 dans %s, puis lancer : docker compose -f %s up -d)";;
+    'checking that version %s can be downloaded again (for the way back)') f="vérification que la version %s peut être retéléchargée (pour le retour)";;
+    'Without a way back, you cannot undo this update yourself. Update anyway?') f="Sans retour possible, vous ne pourrez pas annuler cette mise à jour seul. Mettre à jour quand même ?";;
+    'nothing was updated: no way back was found, and this run cannot ask for confirmation (use --no-return to update anyway)') f="rien n'a été mis à jour : aucun retour n'a été trouvé, et cette exécution ne peut pas demander de confirmation (utilisez --sans-retour pour mettre à jour quand même)";;
+    'nothing was updated (the backup is kept)') f="rien n'a été mis à jour (la sauvegarde est gardée)";;
+    '--no-return: updating without a way back') f="--sans-retour : mise à jour sans retour possible";;
+    '--no-backup: updating WITHOUT a backup') f="--sans-sauvegarde : mise à jour SANS sauvegarde";;
     'config/%s updated') f="config/%s mis à jour";;
     'config/%s changed locally: kept; new version delivered as config/%s.new') f="config/%s modifié localement : gardé ; nouvelle version livrée dans config/%s.new";;
     '--update: no install in %s') f="--update : aucune installation dans %s";;
@@ -147,6 +175,8 @@ fr_text() {
     'downloading the images (first time: a few minutes)') f="téléchargement des images (première fois : quelques minutes)";;
     'sandbox image not pulled (%s): the first turn will pull it') f="image des bacs à sable non tirée (%s) : le premier tour la tirera";;
     'OpenBao vault') f="coffre OpenBao";;
+    'OpenBao vault: external (NOKKER_VAULT_EXTERNAL=1), left untouched') f="coffre OpenBao : externe (NOKKER_VAULT_EXTERNAL=1), laissé tel quel";;
+    'COMPOSE_PROFILES still includes the vault profile: compose will also start its own (empty) OpenBao. Remove vault from COMPOSE_PROFILES to use the external vault.') f="COMPOSE_PROFILES contient encore le profil vault : compose démarrera aussi son propre OpenBao (vide). Retirez vault de COMPOSE_PROFILES pour utiliser le coffre externe.";;
     'the vault does not start') f="le coffre ne démarre pas";;
     'vault initialised without an AppRole in %s/vault/approle: the core will not have access (LOKKAL section 7, generate-root)') f="coffre initialisé sans AppRole dans %s/vault/approle : le noyau n'y aura pas accès (LOKKAL §7, generate-root)";;
     'vault initialisation failed (docker compose -p %s logs openbao)') f="initialisation du coffre échouée (docker compose -p %s logs openbao)";;
@@ -222,6 +252,21 @@ remote_hint() { # remote_hint PORT : installation faite par ssh → le lien en 1
   _h=$(printf '%s\n' "${SSH_CONNECTION:-}" | awk '{print $3}'); [ -n "$_h" ] || _h=$(hostname 2>/dev/null || uname -n)
   say 'remote machine? From your computer: ssh -L %s:127.0.0.1:%s %s, then open the link' "$1" "$1" "$(id -un)@$_h"
 }
+# Versions À DÉFAUT DE SÉCURITÉ CONNU : toute version strictement plus ancienne que la première sans défaut (écrite, jamais devinée). Une version
+# dont le nom ne se lit pas (« 0.1.0-rc.<numéros> ») n'est pas jugée : aucun avis.
+FIRST_SAFE_VERSION=0.1.0-rc.9.48.2
+version_has_defect() { # $1 = version → 0 si elle est antérieure à FIRST_SAFE_VERSION
+  case "$1" in 0.1.0-rc.[0-9]*) ;; *) return 1;; esac
+  case "$1" in *[!0-9.rc-]*) return 1;; esac
+  awk -v a="${1#0.1.0-rc.}" -v b="${FIRST_SAFE_VERSION#0.1.0-rc.}" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, "."); k = (n > m ? n : m)
+    for (i = 1; i <= k; i++) { u = x[i] + 0; v = y[i] + 0; if (u < v) exit 0; if (u > v) exit 1 }
+    exit 1 }'
+}
+defect_notice() { # $1 = version qu'on garde ou à laquelle on revient
+  version_has_defect "$1" || return 0
+  say 'version %s has a known security defect: if you go back to it, stop Lokkal whenever you do not need it, and update again as soon as you can.' "$1"
+}
 ask()  { # ask FORMAT [VALEURS…] → 0 si oui (o/oui/y/yes, dans les deux langues), 1 si non, 2 sans terminal pour demander
   [ "$YES" = 1 ] && return 0
   tty_ok || return 2
@@ -241,7 +286,9 @@ Options :
   --workspace DIR     dossier(s) de travail montés dans les bacs à sable, séparés par « : » (défaut : ~/nokker)
   --dir DIR           dossier d'installation (défaut : ~/.nokker)
   --yes               ne pose aucune question (installation de Docker comprise, sous Linux)
-  --update            garde .env et l'état, change de version, relance
+  --update            sauvegarde d'abord (si elle échoue, rien n'est mis à jour), garde .env et l'état, change de version, relance
+  --sans-sauvegarde   avec --update : met à jour sans sauvegarde, sans vérifier le retour et sans confirmation (à vos risques ; jamais par défaut) ; même chose que --no-backup
+  --sans-retour       avec --update : met à jour même si aucun retour vers la version précédente n'a été trouvé (jamais par défaut) ; même chose que --no-return
   --uninstall         arrête et retire les containers ; --purge efface aussi l'état et la base
   --no-open           n'ouvre pas le navigateur
   --vault             coffre OpenBao pour les secrets du noyau, descellé automatiquement
@@ -268,7 +315,9 @@ Options:
   --workspace DIR     work folder(s) mounted in the sandboxes, separated by ":" (default: ~/nokker)
   --dir DIR           install folder (default: ~/.nokker)
   --yes               asks no question (Docker install included, on Linux)
-  --update            keeps .env and the state, changes the version, restarts
+  --update            backs up first (if the backup fails, nothing is updated), keeps .env and the state, changes the version, restarts
+  --no-backup         with --update: updates without a backup, without checking the way back and without asking (at your own risk; never the default); same as --sans-sauvegarde
+  --no-return         with --update: updates even if no way back to the previous version was found (never the default); same as --sans-retour
   --uninstall         stops and removes the containers; --purge also erases the state and the database
   --no-open           does not open the browser
   --vault             OpenBao vault for the secrets of the core, unsealed automatically
@@ -294,6 +343,9 @@ while [ $# -gt 0 ]; do
     --dir) DIR=${2:?}; shift 2;;
     --yes|-y) YES=1; shift;;
     --update) MODE=update; shift;;
+    --sans-sauvegarde|--no-backup) NOBACKUP=1; shift;;
+    --sans-retour|--no-return) NORETURN=1; shift;;
+    --web-externe|--external-web) WEBEXT=$1; shift; [ $# -eq 0 ] || shift;;
     --uninstall) MODE=uninstall; shift;;
     --purge) PURGE=1; shift;;
     --no-open) OPEN=0; shift;;
@@ -598,8 +650,9 @@ if ! docker_ok; then
   fi
   ask 'Docker is not installed. Install it now (official get.docker.com script, asks for sudo)?' \
     || die 'Docker is required: https://docs.docker.com/engine/install/'
-  curl -fsSL https://get.docker.com -o /tmp/get-docker.sh
-  sudo sh /tmp/get-docker.sh; rm -f /tmp/get-docker.sh
+  gd=$(mktemp "${TMPDIR:-/tmp}/get-docker.XXXXXX")   # nom tiré au hasard
+  curl -fsSL https://get.docker.com -o "$gd"
+  sudo sh "$gd"; rm -f "$gd"
   sudo usermod -aG docker "$(id -un)" 2>/dev/null || true
   if ! docker info >/dev/null 2>&1; then
     # Le groupe docker ne vaut qu'aux sessions suivantes : on se relance sous ce groupe (sg) au lieu de demander de
@@ -679,6 +732,10 @@ sig=0; verify_sig "$PKG" || sig=$?   # set -e : le code doit être capté, sinon
 case $sig in
   0) say 'package signature verified (cosign)';;
   1) die 'cosign signature of the package invalid or missing: aborted';;
+  # signature non vérifiée : dit à voix haute
+  2) warn 'cosign is not installed: the package SIGNATURE WAS NOT VERIFIED (only its sha256, served from the same place).'
+     warn 'To verify it: install cosign (https://docs.sigstore.dev/cosign/system_config/installation/), then run this command again.'
+     [ "${NOKKER_REQUIRE_SIGNATURE:-0}" = 1 ] && die 'NOKKER_REQUIRE_SIGNATURE=1: aborted';;
 esac
 
 # ------------------------------------------------------------------------------------------------- pose des fichiers
@@ -694,9 +751,15 @@ tar -xzf "$TMP/$PKG" -C "$TMP"
 if [ "$MODE" = update ] && [ -z "${NOKKER_INSTALL_REEXEC:-}" ] && ! cmp -s "$0" "$TMP/nokker/install.sh"; then
   cp "$TMP/nokker/install.sh" "$TMP.install.sh"; rm -rf "$TMP"; trap - EXIT
   say 'installer of version %s' "$VERSION"
+  defect_notice "$VERSION"
   set -- --update --version "$VERSION" --dir "$DIR" --no-open
   [ "$YES" = 1 ] && set -- "$@" --yes
-  [ "$VAULT" = auto ] && set -- "$@" --vault
+  # Seulement vers un installeur qui connaît l'option : un installeur plus ancien la refuserait (« unknown option ») et s'arrêterait ;
+  # il ne sauvegarde pas non plus, donc rien n'est perdu à ne pas la lui passer.
+  [ "$NOBACKUP" = 1 ] && grep -q -e '--sans-sauvegarde' "$TMP.install.sh" && set -- "$@" --sans-sauvegarde
+  [ "$NORETURN" = 1 ] && grep -q -e '--sans-retour' "$TMP.install.sh" && set -- "$@" --sans-retour
+  [ -n "$WEBEXT" ] && grep -q -e 'the update continues without it' "$TMP.install.sh" && set -- "$@" "$WEBEXT" non
+    [ "$VAULT" = auto ] && set -- "$@" --vault
   [ "$VAULT" = manual ] && set -- "$@" --vault-manual
   [ -n "$LLM_MODEL" ] && set -- "$@" --local-llm-model "$LLM_MODEL"
   [ "$LLM" = 1 ] && [ -z "$LLM_MODEL" ] && set -- "$@" --local-llm
@@ -709,10 +772,152 @@ if [ "$MODE" = update ] && [ -z "${NOKKER_INSTALL_REEXEC:-}" ] && ! cmp -s "$0" 
   NOKKER_LANG=$L NOKKER_INSTALL_REEXEC="$TMP.install.sh" exec sh "$TMP.install.sh" "$@"
 fi
 [ -n "${NOKKER_INSTALL_REEXEC:-}" ] && rm -f "$NOKKER_INSTALL_REEXEC"
+# UPDATE-BACKUP-BEGIN (extrait par tests/update-backup.sh)
+# Mise à jour : sauvegarde AVANT tout remplacement de fichier, par le backup.sh de la version cible (il relit les dumps).
+# Un échec arrête la mise à jour, rien n'est touché ; --sans-sauvegarde seul l'évite.
+# Une commande de retour qu'on sait fausse ne s'affiche pas : le paquet de la version précédente doit être téléchargeable ET vérifié (somme, et
+# signature si cosign est là), comme le ferait le retour. Hors ligne, version jamais publiée, signature fausse : pas de retour.
+rb_get() { # $1 = base, $2 = pièce, $3 = destination
+  case "$1" in file://*) cp "${1#file://}/$2" "$3";; *) curl -fsSL -m 120 "$1/$2" -o "$3";; esac
+}
+rollback_ok() { # $1 = version précédente ; 0 si son paquet se télécharge et se vérifie
+  _v=$1; _p=nokker-lokkal-$_v.tar.gz; _w=$(mktemp -d) || return 1
+  _b=${NOKKER_RELEASE_BASE:-https://github.com/$REPO/releases/download/lokkal-v$_v}
+  _r=1
+  if rb_get "$_b" "$_p" "$_w/$_p" 2>/dev/null && rb_get "$_b" "$_p.sha256" "$_w/$_p.sha256" 2>/dev/null \
+     && [ "$(sha256 "$_w/$_p")" = "$(cut -d' ' -f1 "$_w/$_p.sha256")" ]; then
+    _r=0
+    if need cosign; then
+      rb_get "$_b" "$_p.sigstore.json" "$_w/$_p.sigstore.json" 2>/dev/null \
+        && cosign verify-blob --bundle "$_w/$_p.sigstore.json" --certificate-identity-regexp "$ID_RE" \
+             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$_w/$_p" >/dev/null 2>&1 || _r=1
+    fi
+  fi
+  rm -rf "$_w"; return $_r
+}
+# Sans retour, la personne ne peut pas annuler seule : confirmation explicite. --yes ne vaut PAS confirmation (il répond à d'autres questions) ;
+# seule --sans-retour confirme sans terminal. NOKKER_TTY : terminal de remplacement, pour les tests.
+confirm_no_return() {
+  if [ "$NORETURN" = 1 ]; then warn '--no-return: updating without a way back'; return 0; fi
+  _t=${NOKKER_TTY:-/dev/tty}
+  ( : < "$_t" ) 2>/dev/null || die 'nothing was updated: no way back was found, and this run cannot ask for confirmation (use --no-return to update anyway)'
+  printf '%s%s' "$(msg 'Without a way back, you cannot undo this update yourself. Update anyway?')" "$(msg ' [y/N] ')" >> "$_t"
+  read -r _a < "$_t" || _a=""
+  case "$_a" in o|O|oui|Oui|y|Y|yes|Yes) return 0;; esac
+  die 'nothing was updated (the backup is kept)'
+}
+# Lokkal ARRÊTÉ (consigne « arrêtez Nokker jusqu'à la mise à jour ») : la sauvegarde a besoin de Postgres seulement. On démarre CE service, et
+# lui seul : ni le noyau ni le relais de l'ancienne version (seule la version cible redémarre) ; le coffre n'a pas besoin de tourner (sa copie se lit
+# par --volumes-from, backup.sh). Le noyau qui démarre ensuite est celui de la version cible (plus bas), avec ses fermetures. Postgres qui ne
+# démarre pas : arrêté de nouveau, refus net, rien n'est changé. Sauvegarde en échec : Postgres est remis à l'arrêt comme avant.
+_dbstarted=0
+start_db_for_backup() {
+  compose ps --status running --services 2>/dev/null | grep -qx postgres && return 0
+  say 'Lokkal is stopped: starting only its database for the backup (Lokkal itself is started after the update, with the new version)'
+  if compose up -d --wait postgres >/dev/null 2>&1; then _dbstarted=1; return 0; fi
+  compose stop postgres >/dev/null 2>&1 || true
+  die 'the database did not start. Nothing was changed and Lokkal stays stopped. Try once more; if it fails again, write to us before going further: beta@nokker.ai'
+}
+stop_db_again() { # sauvegarde en échec : la base démarrée pour elle est remise à l'arrêt
+  [ "$_dbstarted" = 1 ] || return 0
+  compose stop postgres >/dev/null 2>&1 || true; _dbstarted=0
+  say 'the database is stopped again, as before'
+}
+update_backup() { # $1 = backup.sh de la version cible
+  [ -f "$DIR/.env" ] || return 0   # pas d'installation : l'erreur propre vient plus bas
+  if [ "$NOBACKUP" = 1 ]; then warn '--no-backup: updating WITHOUT a backup'; return 0; fi
+  _old=$(sed -n 's/^NOKKER_VERSION=//p' "$DIR/VERSION" 2>/dev/null || true)
+  _res=$(mktemp); _arc=""
+  start_db_for_backup
+  say 'backing up before the update (if the backup fails, nothing is updated)'
+  if NOKKER_BACKUP_RESULT_FILE="$_res" sh "$1" backup --dir "$DIR" --lang "$L"; then _arc=$(cat "$_res"); fi
+  rm -f "$_res"
+  [ -n "$_arc" ] || { stop_db_again; die 'backup failed: nothing was updated (fix the cause shown above, or use --no-backup to update without a backup)'; }
+  say 'backup kept: %s' "$_arc"
+  _abs=$(cd "$DIR" 2>/dev/null && pwd) || _abs=$DIR   # chemin absolu : la commande se rejoue de n'importe où
+  # Un guillemet double, un $, un accent grave, une barre oblique inverse ou un saut de ligne dans un chemin casserait la ligne recopiée
+  # (et $ ou ` pourraient exécuter quelque chose) : pas de commande, le texte « version inconnue » (garder la sauvegarde, demander de l'aide).
+  _safe=1
+  case "$_abs$_arc$_old" in *'"'*|*'$'*|*'`'*|*'\'*|*'
+'*) _safe=0;; esac
+  # Version précédente inconnue, ou chemin qui ne peut pas s'écrire sans danger : le texte 3b. Version connue mais paquet non vérifiable
+  # (jamais publiée, hors ligne, panne : on ne distingue pas) : le texte 3c. Dans les deux cas, confirmation avant de mettre à jour.
+  if [ -z "$_old" ]; then
+    say 'previous version unknown: keep this backup, and ask for help before going back'; confirm_no_return
+  else
+    say 'checking that version %s can be downloaded again (for the way back)' "$_old"
+    if ! rollback_ok "$_old"; then
+      say 'the package of version %s could not be downloaded and checked: without it, you cannot go back on your own. Keep this backup.' "$_old"; confirm_no_return
+    elif [ "$_safe" = 1 ]; then
+      say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_abs/backup.sh" "$_arc" "$_abs"
+      defect_notice "$_old"
+    else
+      say 'the way back cannot be shown safely for this folder or file name: keep this backup, and ask for help before going back'; confirm_no_return
+    fi
+  fi
+}
+# UPDATE-BACKUP-END
+[ "$MODE" = update ] && update_backup "$TMP/nokker/backup.sh"
 # Fichiers du paquet remplacés ; .env et state/ jamais touchés. config/ est à l'utilisateur : voir install_config.
 for f in docker-compose.yml initdb sql web VERSION install.sh backup.sh; do rm -rf "${DIR:?}/$f"; cp -R "$TMP/nokker/$f" "$DIR/$f"; done
 # Kiosque HDMI : lanceur et unit livrés dans ~/.nokker/kiosk/, jamais installés ni démarrés ici (docs/KIOSK.md §4)
 if [ -d "$TMP/nokker/kiosk" ]; then rm -rf "${DIR:?}/kiosk"; cp -R "$TMP/nokker/kiosk" "$DIR/kiosk"; chmod 755 "$DIR/kiosk/nokker-kiosk.sh"; fi
+# Lecteur de l'ANCIEN config.yaml : un VRAI lecteur YAML (PyYAML, comme load_config), puis la même conversion que la version précédente (`if not
+# config.web_search_enabled` = bool() Python de la valeur). On n'imite pas : on pose la question au même chargeur. Rend « open », « closed » ou « doubt » ;
+# Rend « open », « closed » (la version précédente lisait FAUX : elle coupait son web) ou « doubt » (valeur inattendue, YAML cassé, clé en DOUBLE, pas de lecteur :
+# on ferme ET on le dit, avec le texte du doute).
+# Clé absente ou fichier vide : « open » (le défaut de la version précédente est vrai).
+web_search_state() {
+  _wpy=$(cat <<'PY'
+import sys
+out = "doubt"
+try:
+    import yaml
+    text = sys.stdin.read()
+    node = yaml.compose(text, Loader=yaml.SafeLoader)
+    if node is None:
+        out = "open"
+    elif isinstance(node, yaml.MappingNode):
+        keys = [k for k, _ in node.value if isinstance(k, yaml.ScalarNode) and k.value == "web_search_enabled"]
+        if not keys:
+            out = "open"
+        elif len(keys) == 1:
+            val = yaml.safe_load(text)["web_search_enabled"]
+            if not val:
+                out = "closed"      # la version précédente lisait FAUX (False, None, 0, "", [], {}) : elle coupait tout son web
+            elif isinstance(val, (bool, int, float, str)):
+                out = "open"
+            # sinon (liste ou dictionnaire non vide) : valeur inattendue = doute
+    if out == "open":  # `web_search_engines: []` ferme aussi la recherche et le repli ; une mise à jour ne rouvre jamais ce que la personne a fermé ainsi
+        eng = yaml.safe_load(text).get("web_search_engines", None) if isinstance(node, yaml.MappingNode) else None
+        if isinstance(eng, list) and not eng:
+            out = "closed-engines"  # état distinct : le message dit la vraie cause
+except BaseException:
+    out = "doubt"
+print(out)
+PY
+)
+  _wf=$1; _wr=""
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+    _wr=$(python3 -I -c "$_wpy" < "$_wf" 2>/dev/null)
+  elif command -v docker >/dev/null 2>&1; then
+    # Paquet épinglé par empreinte : la MÊME référence que le compose (dépôt@sha256:…), si elle est déjà là ; une image tirée par
+    # empreinte n'a pas d'étiquette. Puis, comme avant, les images locales étiquetées -lokkal (anciennes versions, paquet non épinglé).
+    _wp=$(sed -n 's/^[[:space:]]*image: \${NOKKER_IMAGE:-\([^}]*@sha256:[0-9a-f]\{64\}\)}[[:space:]]*$/\1/p' "$DIR/docker-compose.yml" 2>/dev/null | head -1)
+    [ -n "$_wp" ] && docker image inspect "$_wp" >/dev/null 2>&1 || _wp=""
+    for _wi in $_wp $(docker image ls --format '{{.Repository}}:{{.Tag}}' "${NOKKER_IMAGE:-ghcr.io/nokker-ai/nokker}" 2>/dev/null | grep -- '-lokkal$'); do
+      _wr=$(docker run --rm -i --network none --entrypoint python "$_wi" -I -c "$_wpy" < "$_wf" 2>/dev/null) && [ -n "$_wr" ] && break
+      _wr=""
+    done
+  fi
+  case "$_wr" in open|closed|closed-engines) echo "$_wr";; *) echo doubt;; esac
+}
+# L'état est relevé AVANT install_config : un config.yaml non modifié est REMPLACÉ par le gabarit livré (web_search_enabled: false), qui ne dit rien de ce que la personne a choisi.
+remember_web_state() {
+  OLD_WEB_STATE=""
+  [ -f "$DIR/config/config.yaml" ] && OLD_WEB_STATE=$(web_search_state "$DIR/config/config.yaml")
+  return 0
+}
 # config/ : un fichier que l'utilisateur n'a pas touché (identique à la version livrée précédente, gardée dans
 # .dist/config) suit la nouvelle version ; un fichier modifié reste tel quel, la nouvelle version est posée à côté
 # en <fichier>.new. Sans .dist (installation ≤ 0.1.0-rc.8.1), config.yaml est reconnu non modifié par son empreinte
@@ -732,6 +937,7 @@ install_config() {
     cp "$src" "$base"
   done
 }
+remember_web_state
 install_config
 # local.code.require_sandbox (bac exigé, défaut du code : false) : un config.yaml modifié localement est gardé tel quel
 # par install_config, donc une installation mise à jour n'aurait jamais la clé. Ajoutée SI ABSENTE, une seule ligne sous
@@ -825,6 +1031,24 @@ legacy_reap() {
   # shellcheck disable=SC2086
   docker rm -f $_ids >/dev/null 2>&1 || warn 'could not remove the old sandboxes: docker rm -f %s' "${_ids# }"
 }
+core_stable() { # noyau EN MARCHE, même nombre de redémarrages et /healthz à 200, trois fois de
+  # suite à 5 s d'écart, en 120 s au plus. Un noyau qui redémarre en boucle peut répondre un instant : ce n'est pas sain.
+  _ok=0; _prev=""; _n=0
+  while [ $_n -lt 24 ]; do
+    _cid=$(compose ps -q core 2>/dev/null | head -n 1)
+    _st=$(docker inspect -f '{{.State.Status}}:{{.RestartCount}}' "$_cid" 2>/dev/null || true)
+    _hz=$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$API_PORT/healthz" || true)
+    if [ "${_st%%:*}" = running ] && [ "$_hz" = 200 ]; then
+      if [ "$_st" = "$_prev" ]; then _ok=$((_ok + 1)); else _ok=1; fi
+      [ "$_ok" -ge 3 ] && return 0
+    else
+      _ok=0
+    fi
+    _prev=$_st; _n=$((_n + 1)); sleep "${NOKKER_STABLE_STEP:-5}"   # tests : 0
+  done
+  return 1
+}
+
 start_stack() { # compose up ; si le noyau a refusé la clé posée par CETTE exécution : copie remise, up relancé une fois
   up_kept --remove-orphans >/dev/null 2>"$TMP/up.log" && return 0
   rs_restore_if_refused && up_kept --remove-orphans >/dev/null 2>"$TMP/up.log" && return 0
@@ -922,6 +1146,63 @@ ensure_reply_lang() {
   say 'config/config.yaml: %s: true added (reply language of Lokkal; backup: %s)' "$(echo $_add | sed 's/ /, /')" "${bak##*/}"
 }
 ensure_reply_lang
+# Services web externes (Exa, Parallel, Firecrawl, Keenable) : PAS offerts dans cette version (le noyau force web_external_engines à faux sur Lokkal, quelle que soit la
+# source). Plus de question. `--web-externe`/`--external-web` : accepté, dit « pas disponible », on continue. Rien n'est écrit dans .env. Une clé
+# web_external_engines laissée dans config.yaml par un essai est retirée (la version précédente la refuse : TypeError au chargement).
+choose_web_external() {
+  [ -f "$DIR/.env" ] || return 0
+  # la recherche web par services extérieurs n'est PAS offerte (le noyau force `web_external_engines` à faux sur Lokkal). Plus de question ;
+  # l'option est acceptée et dit « pas disponible », puis on continue ; RIEN n'est écrit dans .env.
+  [ -z "$WEBEXT" ] || say '%s: web search through outside services is not available in this version; the update continues without it' "$WEBEXT"
+  # Une clé écrite dans config.yaml par une version de test : retirée (la version précédente ne la connaît pas), copie datée avant.
+  _cf="$DIR/config/config.yaml"
+  if [ -f "$_cf" ] && grep -q '^web_external_engines:' "$_cf"; then
+    cp -p "$_cf" "$_cf.before-web-external-$(date -u +%Y%m%dT%H%M%SZ)"; grep -v '^web_external_engines:' "$_cf" > "$_cf.tmp" && cat "$_cf.tmp" > "$_cf"; rm -f "$_cf.tmp"
+  fi
+}
+# LECTURE WEB (NOKKER_WEB_READ=1|0 dans .env, passé au noyau par le compose ; 0 coupe TOUTE lecture web : web_fetch direct, pièces jointes d'adresse, recherche et
+# repli). RÈGLE : une mise à jour ne rouvre JAMAIS en silence ce que la personne a fermé. Le TÉMOIN est NOKKER_WEB_READ lui-même : présent, il n'est jamais
+# réécrit (la personne le change à la main : 1 rouvre, 0 ferme ; une deuxième mise à jour ne confond pas le false écrit par l'installeur avec le sien).
+# Absent : installation neuve -> 1 ; mise à jour -> on lit l'ANCIEN config.yaml AVANT pin_return_safe_config : la version précédente livrait web_search_enabled: true, donc
+# un false explicite vient de la personne -> 0, dit en une ligne avec la façon de rouvrir ; sinon -> 1.
+decide_web_read() {
+  [ -f "$DIR/.env" ] || return 0
+  [ -z "$(getv NOKKER_WEB_READ)" ] || return 0
+  if [ -z "${ENV_NEW:-}" ] && [ "${OLD_WEB_STATE:-}" = closed ]; then
+    setv NOKKER_WEB_READ 0
+    say 'web reading: closed, because the previous config.yaml had web_search_enabled turned off (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)' "$DIR/.env" "$DIR/docker-compose.yml"
+  elif [ -z "${ENV_NEW:-}" ] && [ "${OLD_WEB_STATE:-}" = closed-engines ]; then
+    setv NOKKER_WEB_READ 0
+    say 'web reading: closed, because the previous config.yaml had an empty list of search engines (web_search_engines: []) (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)' "$DIR/.env" "$DIR/docker-compose.yml"
+  elif [ -z "${ENV_NEW:-}" ] && [ "${OLD_WEB_STATE:-}" = doubt ]; then
+    setv NOKKER_WEB_READ 0
+    say 'web reading: closed, because the previous config.yaml could not be read with certainty (to reopen: set NOKKER_WEB_READ=1 in %s, then run: docker compose -f %s up -d)' "$DIR/.env" "$DIR/docker-compose.yml"
+  else
+    setv NOKKER_WEB_READ 1
+  fi
+}
+# config.yaml ÉCRIT « fermé » pour la version PRÉCÉDENTE : si on y revient (le retour garde ce fichier), elle démarre avec le web externe et les aperçus
+# éteints : web_search_enabled: false (dans une version antérieure, il coupe TOUT le web : recherche et lecture) et previews_enabled: false, deux clés
+# qu'elle connaît. Dans la version courante, la recherche par services extérieurs n'est pas offerte ; la lecture directe de
+# web_fetch reste offerte (nokker/api/server.py::_web_sources_for). AUCUNE clé inconnue d'une version publiée : elle ne démarrerait pas.
+pin_return_safe_config() {
+  _cf="$DIR/config/config.yaml"; [ -f "$_cf" ] || return 0
+  _todo=""
+  # UNE seule ligne `false` par clé : une clé en double (false puis true, true puis false, trois fois…) est lue par une ancienne version sur sa DERNIÈRE ligne ;
+  # absente ou illisible aussi : rien n'est laissé au hasard. Toutes les occurrences sont retirées, une ligne `false` est écrite.
+  for _k in web_search_enabled previews_enabled; do
+    [ "$(grep -c "^$_k:" "$_cf")" = 1 ] && [ "$(sed -n "s/^$_k:[[:space:]]*\([A-Za-z]*\).*/\1/p" "$_cf")" = false ] || _todo="$_todo $_k"
+  done
+  [ -n "$_todo" ] || return 0
+  _bak="$_cf.before-closed-$(date -u +%Y%m%dT%H%M%SZ)"; cp -p "$_cf" "$_bak"
+  cp "$_bak" "$_cf.tmp"
+  for _k in $_todo; do
+    grep -v "^$_k:" "$_cf.tmp" > "$_cf.tmp2"; mv "$_cf.tmp2" "$_cf.tmp"
+    { cat "$_cf.tmp"; [ -z "$(tail -c 1 "$_cf.tmp")" ] || echo; echo "$_k: false   # fermé par l'installeur (retour sans risque)"; } > "$_cf.tmp2" && mv "$_cf.tmp2" "$_cf.tmp"
+  done
+  cat "$_cf.tmp" > "$_cf"; rm -f "$_cf.tmp"
+  say 'config/config.yaml: %s set to false, so that an older version you go back to starts with it off (backup: %s)' "$(echo $_todo | sed 's/ /, /')" "${_bak##*/}"
+}
 chmod -R go-w "$DIR"; chmod 755 "$DIR/initdb" "$DIR/sql" "$DIR/web" "$DIR/config"
 chmod 644 "$DIR"/initdb/* "$DIR"/sql/* "$DIR"/web/* "$DIR"/config/*; chmod 700 "$DIR/install.sh" "$DIR/backup.sh"
 # Coffre (profil vault) : scripts remplacés, part et AppRole (vault/unseal, vault/approle) jamais touchés. Les deux
@@ -948,6 +1229,7 @@ RESERVED=""
 
 
 if [ ! -f "$DIR/.env" ]; then
+  ENV_NEW=1   # installation neuve : pas de choix antérieur de la personne dans config.yaml (decide_web_read)
   [ "$MODE" = update ] && die '--update: no install in %s' "$DIR"
   WORKSPACE=${WORKSPACE:-$HOME/nokker}
   ws=""; IFS_=$IFS; IFS=:
@@ -985,6 +1267,11 @@ fi
 # Clé des identifiants de connecteurs (Fernet, rc.9.4) : sans elle l'étape Connecteurs de /setup échoue (403). Posée à
 # l'installation ; ajoutée à la mise à jour d'une installation qui ne l'a pas, jamais remplacée (secrets déjà chiffrés).
 [ -n "$(getv NOKKER_CONNECTOR_KEY)" ] || setv NOKKER_CONNECTOR_KEY "$(fernet)"
+# Clé du canal de contrôle du proxy de sortie du noyau (docker-compose.egress-nokker.yml, docs/EGRESS-SECRETS.md §9) :
+# aléatoire, posée dans .env (0600) à l'installation et à la mise à jour, jamais affichée ni remplacée.
+[ -n "$(getv NOKKER_EGRESS_CONTROL_KEY)" ] || setv NOKKER_EGRESS_CONTROL_KEY "$(rand 32)"
+# Le même secret en fichier (compose `file:` : seule source admise par un service en lecture seule), 0400, réécrit à chaque passage.
+( umask 077; printf '%s' "$(getv NOKKER_EGRESS_CONTROL_KEY)" > "$DIR/state/egress-control.key.tmp" ) && chmod 400 "$DIR/state/egress-control.key.tmp" && mv -f "$DIR/state/egress-control.key.tmp" "$DIR/state/egress-control.key"
 # Langue de repli du noyau (turn-lang-5a) : posée à l'installation et ajoutée à la mise à jour d'une installation qui ne
 # l'a pas ; jamais remplacée (un choix de l'utilisateur, ou une valeur éditée à la main, est gardé).
 [ -n "$(getv NOKKER_LANG)" ] || setv NOKKER_LANG "$KLANG"
@@ -1114,6 +1401,9 @@ HOMEYAML
   say 'home gateway: listening on %s:8801/8802; destinations in %s/home/home.yaml (empty)' "$HOME_LAN_IP" "$DIR"
 fi
 chmod 600 "$DIR/.env"; chmod 700 "$DIR/state"
+choose_web_external
+decide_web_read
+pin_return_safe_config
 WEB_PORT=$(getv NOKKER_PORT); API_PORT=$(getv NOKKER_API_PORT)
 
 cat > "$CONF_DIR/lokkal.json" <<EOF
@@ -1132,7 +1422,14 @@ if [ "${NOKKER_SKIP_PULL:-0}" != 1 ]; then
   SB_IMAGE=$(getv NOKKER_SANDBOX_IMAGE); SB_IMAGE=${SB_IMAGE:-ghcr.io/nokker-ai/sandbox:$(getv NOKKER_VERSION)}
   docker pull -q "$SB_IMAGE" >/dev/null 2>&1 || warn 'sandbox image not pulled (%s): the first turn will pull it' "$SB_IMAGE"
 fi
-if [ "$(getv NOKKER_SECRETS_PROVIDER)" = openbao ]; then
+# VAULT-BLOCK-BEGIN (testé par deploy/lokkal/tests/vault-external.sh)
+if [ "$(getv NOKKER_SECRETS_PROVIDER)" = openbao ] && [ "$(getv NOKKER_VAULT_EXTERNAL)" = 1 ]; then
+  # Coffre EXTERNE (NOKKER_VAULT_EXTERNAL=1 dans .env : OpenBao tenu hors de ce compose, par exemple scellé par un KMS) : ni démarré, ni
+  # initialisé, ni descellé ici. Sans cela, une MAJ lançait vault-init sur un coffre neuf du volume docker et RÉÉCRIVAIT vault/approle,
+  # coupant le noyau de son vrai coffre (22.12.2026). L'AppRole (vault/approle) et le coffre appartiennent à l'opérateur.
+  say 'OpenBao vault: external (NOKKER_VAULT_EXTERNAL=1), left untouched'
+  case ",$(getv COMPOSE_PROFILES)," in *,vault,*) warn 'COMPOSE_PROFILES still includes the vault profile: compose will also start its own (empty) OpenBao. Remove vault from COMPOSE_PROFILES to use the external vault.';; esac
+elif [ "$(getv NOKKER_SECRETS_PROVIDER)" = openbao ]; then
   # Coffre d'abord, initialisé HORS du noyau (vault-init), pour que core démarre avec son AppRole.
   say 'OpenBao vault'
   compose up -d openbao vault-unseal >/dev/null 2>"$TMP/up.log" || { cat "$TMP/up.log" >&2; die 'the vault does not start'; }
@@ -1145,6 +1442,7 @@ if [ "$(getv NOKKER_SECRETS_PROVIDER)" = openbao ]; then
   [ "$(getv NOKKER_VAULT_UNSEAL)" = manual ] && ! compose exec -T openbao bao status >/dev/null 2>&1 \
     && warn 'vault sealed (manual mode): docker compose -p %s exec openbao bao operator unseal' "$PROJECT"
 fi
+# VAULT-BLOCK-END
 say 'starting'
 [ "$MODE" = update ] && KEEP_STOPPED=$(stopped_optional)
 legacy_reap
@@ -1161,6 +1459,13 @@ until [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$API_PO
   if [ $((i % 5)) = 0 ] && rs_restore_if_refused; then compose restart core >/dev/null 2>&1 || true; i=0; fi
   sleep 3
 done
+if ! core_stable; then
+  warn 'the core does not stay up (it stops or restarts): Nokker Lokkal is NOT working. Logs: docker compose -p %s logs core' "$PROJECT"
+  if [ "$MODE" = update ] && [ "${_safe:-0}" = 1 ] && [ -n "${_old:-}" ]; then
+    say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_abs/backup.sh" "$_arc" "$_abs"
+  fi
+  exit 1
+fi
 for p in $RESERVED; do rmdir "$PORT_RES/$p" 2>/dev/null || true; done   # ports publiés : réservation rendue
 if [ "$SITES" = 1 ]; then
   if sites_enable && up_kept >/dev/null 2>"$TMP/up.log"; then say 'connected sites on: Connectors > Connected sites'

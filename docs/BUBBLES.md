@@ -230,7 +230,8 @@ Tranché au plus simple là où le contrat ci-dessus ne disait rien :
   pas ; le service met à jour par `BubbleHub.update_from_kernel`.
 - **Événements** : `turn.delta` est UNIQUE par tour (réponse complète juste avant `turn.done`) — y compris depuis
   le streaming du 19.10.2026 : les jetons en direct ne passent QUE par le SSE de `/v1/chat/completions`, sur opt-in
-  `X-Nokker-Stream-Tokens: 1` (docs/CLIENT-API.md §Streaming), pas par `/v1/events`. `turn_id` =
+  `X-Nokker-Stream-Tokens: 1` (docs/CLIENT-API.md §Streaming), pas par `/v1/events` — SAUF les événements additifs `turn.chunk` (morceaux déjà
+  caviardés, `seq` par tour, `reset`) et `turn.thinking` (`start`/`end`, sans texte), du 23.12.2026 (docs/CLIENT-API.md) ; `turn.delta` reste unique et fait foi. `turn_id` =
   `<thread_id>:<index du tour>` ; `tool.call.args_preview` ≤ 200 caractères, caviardé. Filtrage : chaque événement
   fils/bulles a une audience (membres du fil, + membres/fils de `shared_with`, + ancienne audience pour un
   `move`/`share`) ; `approval.*` ET `agent.created` (§9.4) restent diffusés à toute identité vérifiée (pas filtrés
@@ -652,10 +653,9 @@ le contrat entre le noyau et les clients.
   autonome, elle marche hors ligne telle quelle) ; en local la signature couvre le téléchargement (`dl=1`), par la
   passerelle le relais redirige vers `/<page_id>?dl=1` et laisse passer l'en-tête.
 - En-têtes posés par le noyau lui-même (défense en profondeur, le relais les pose aussi) : `Content-Security-Policy:
-  sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads` (la même que le relais ; origine opaque : ni cookie, ni stockage, ni appel authentifié à
+  default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox` (la même que le relais ; origine opaque : ni cookie, ni stockage, ni appel authentifié à
   l'API, même servie depuis `127.0.0.1` à côté de l'interface locale), `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. Côté client : `<iframe sandbox="allow-scripts allow-forms
-  allow-popups allow-modals allow-downloads">`, jamais `allow-same-origin`.
+  `Referrer-Policy: no-referrer`, `Cache-Control: no-store`. Côté client : `<iframe sandbox="">`, jamais `allow-same-origin`.
 - **Par la passerelle** : l'interface (servie par `<nom>.nokker.app`) appelle la MÊME route `POST /v1/pages/{id}/link
   {embed?}` ; le Lokkal, qui a vérifié le jeton d'accès du compte, demande le lien à nokker.ai avec son jeton de machine
   (`POST /v1/gateway/pages-token {page_id, embed?}`) et le rend tel quel. Depuis app.nokker.ai (« mes machines ») :

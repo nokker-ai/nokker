@@ -170,9 +170,9 @@ def test_tools_call_checkpoints_only_on_own_session(api_tools):
     for who in ("ben", "cam"):  # même locataire autre utilisateur, autre locataire : la session n'existe pas
         assert call("POST", url, {"name": "checkpoint_list", "arguments": {}}, who=who)[0] == 404
     assert len(calls) == 1
+    n_calls = len(calls)
     s, out = call("POST", url, {"name": "todo", "arguments": {}}, who="ana")  # lecture seule (§7.4.8)
-    assert s == 200 and calls[-1][1:3] == ("todo", {})
-    calls.pop()
+    assert s == 200 and len(calls) == n_calls  # 06.12 : la lecture du plan ne passe PAS par les portes (jamais une carte)
     answer["out"] = ToolResult(call_id="c", name="checkpoint_create", is_error=True, reason="plan_mode",
                                content="Refusé : mode plan, lecture seule.")
     s, out = call("POST", url, {"name": "checkpoint_restore", "arguments": {"hash": "abc"}}, who="ana")

@@ -16,6 +16,12 @@ from collections.abc import Callable
 from typing import Any
 
 MAX_LEN = 200
+# Titre d'une carte déposée sur nokker.ai (`local/remote_approvals.py`, `cloud/approvals.py`) : coupé à TITLE_MAX. Un titre qui ATTEINT la
+# limite peut avoir été coupé : la commande n'est pas lisible en entier à distance (au doute compris).
+TITLE_MAX = MAX_LEN  # UNE constante : la coupe de la cible, la limite du titre déposé et `{visible}` du texte modèle
+# Limite HAUTE de l'écran local : une commande de shell plus longue est REFUSÉE D'OFFICE (règle `command:too_long`), jamais coupée en
+# silence ni proposée. 8 000 caractères ≈ 5 pages de terminal ; le journal d'outils garde au moins autant (`ledger/audit.py`).
+LOCAL_COMMAND_MAX = 8000
 _SEP = " — "
 _ELLIPSIS = "…"
 
@@ -42,6 +48,13 @@ def _command(a: dict[str, Any]) -> str | None:
     return _s(a, "command") or None
 
 
+def _secret_env(a: dict[str, Any]) -> str | None:
+    """`terminal_secret_env` : `programme args — secrets : <liaisons>` (nokker/tools/secret_env.py ; jamais une valeur)."""
+    from nokker.tools.secret_env import card_text
+
+    return card_text(a)
+
+
 def _path(a: dict[str, Any]) -> str | None:
     return _s(a, "path") or None
 
@@ -58,6 +71,93 @@ def _url(a: dict[str, Any]) -> str | None:
     return _s(a, "url") or None
 
 
+# Terminal du Bureau (docs/DESKTOP-DIRECT.md §2.3) : la carte montre la saisie ou la touche COMPLÈTE ; un avertissement
+# en tête dit ce que la commande risque (il s'ajoute à la carte, qui reste due pour toute commande).
+_TERMINAL_RISK = {
+    "rm_recursive": "supprime des fichiers en bloc", "dd": "écrit directement sur un disque ou un fichier",
+    "mkfs": "formate ou partitionne un disque", "chmod_r": "change les droits de tout un dossier",
+    "pipe_sh": "télécharge puis exécute du code", "sudo": "s'exécute avec les droits d'administrateur",
+    "redirect": "peut écraser un fichier", "shred": "détruit ou tronque des fichiers",
+    "fork_bomb": "peut bloquer la machine", "kill_all": "arrête des programmes en bloc",
+    "shutdown": "éteint ou redémarre la machine", "git_force": "peut perdre du travail dans git",
+}
+
+
+def _desktop_act(a: dict[str, Any]) -> str | None:
+    """`desktop_act` : une cible seulement pour un TERMINAL (les autres cartes du Bureau gardent leur forme)."""
+    from nokker.desktop.policy import is_terminal, terminal_risks
+
+    if not is_terminal(a.get("app")):
+        return _desktop_send(a)
+    from nokker.desktop.policy import terminal_input_problem
+
+    app = _s(a, "app")[:40]
+    # Le titre d'une fenêtre est fixé par le programme (séquence OSC) : il peut mentir. La ligne et l'avertissement viennent EN
+    # PREMIER, le titre en dernier, étiqueté, nettoyé (sans Cc/Cf) et borné : il ne précède ni ne ressemble jamais à l'avertissement.
+    title = "".join(c for c in _s(a, "window_title") if unicodedata.category(c) not in ("Cc", "Cf")).strip()[:60]
+    suffix = f" — fenêtre « {title} »" if title else ""
+    where = f"Terminal ({app})"
+    if terminal_input_problem(a) is not None:  # sera refusée avant tout geste : la carte ne montre PAS une commande
+        return f"{where} : saisie refusée (une seule ligne, sans caractère de contrôle){suffix}"
+    if a.get("action") == "press":
+        return f"{where} : touche ctrl+c (interrompt la commande en cours){suffix}"
+    typed = a["text"]
+    risks = terminal_risks(typed)
+    head = f"⚠ Commande à risque ({' ; '.join(_TERMINAL_RISK[r] for r in risks)})" if risks else ""
+    return _join(head, f"{where} : {typed} ⏎{suffix}")
+
+
+def _desktop_send(a: dict[str, Any]) -> str | None:
+    """`desktop_act` avec `send: true` (Entrée ou texte sur plusieurs lignes) : la carte d'ENVOI montre le texte COMPLET (sauts de
+    ligne en ⏎, jamais tronqué), puis l'appli, puis le titre réel de la fenêtre EN DERNIER (étiqueté, nettoyé). Les autres cartes
+    du Bureau gardent leur forme."""
+    from nokker.desktop.policy import is_enter_key, line_break_in
+
+    if a.get("send") is not True or not (is_enter_key(_s(a, "keys")) or line_break_in(a.get("text"))):
+        return None
+    app = _s(a, "app")[:40]
+    title = "".join(c for c in _s(a, "window_title") if unicodedata.category(c) not in ("Cc", "Cf")).strip()[:60]
+    suffix = f" — fenêtre « {title} »" if title else ""
+    text = a.get("text")
+    if isinstance(text, str) and text:
+        shown = text.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n").replace("\u0085", "\n")
+        shown = " ⏎ ".join(shown.split("\n"))
+        return f"Envoi dans {app} : {shown}{' ⏎' if is_enter_key(_s(a, 'keys')) else ''}{suffix}"
+    return f"Envoi dans {app} : touche {_s(a, 'keys')}{suffix}"
+
+
+def _desktop_do(a: dict[str, Any]) -> str | None:
+    """`desktop_do` : la suite COMPLÈTE sur la carte (jamais tronquée : un pas dangereux ne doit pas se cacher à la fin)."""
+    from nokker.desktop.policy import do_steps
+
+    steps, code = do_steps(a.get("steps"))
+    if not steps:
+        return None
+    parts = []
+    for i, s in enumerate(steps, 1):
+        what = {"launch": "ouvrir", "wait": "attendre une fenêtre", "focus": "passer au premier plan"}.get(s["op"], s["op"])
+        tgt = " ".join(x for x in (s.get("role"), f"« {s['name']} »" if s.get("name") else "") if x)
+        val = f" ← {s['text']}" if isinstance(s.get("text"), str) else (f" {s['keys']}" if s.get("keys") else "")
+        parts.append(" ".join(f"{i}. {what} {tgt}{val}".split()))
+    head = f"{len(steps)} actions dans {steps[0]['app']}" + (" (refusée : un pas exige sa propre carte)" if code else "")
+    return _join(head, " ; ".join(parts))
+
+
+def _atelier_install(a: dict[str, Any]) -> str | None:
+    """`atelier_install` : la carte d'installation d'un script planifié (docs/ATELIER.md §3) montre son nom et son objet
+    (une phrase) ; les domaines, l'horaire, le budget, l'alerte sont dans `arguments.card`, posés par le noyau."""
+    card = a.get("card") if isinstance(a.get("card"), dict) else {}
+    return _join(_s(card, "name"), _s(card, "purpose"))
+
+
+def _ssh_session(a: dict[str, Any]) -> str | None:
+    """`ssh_session_open` (docs/SSH-SESSION-CARD.md) : hôtes, durée, nombre maximal de commandes, liste des commandes
+    admises et raison caviardée du modèle ; jamais tronquée (la raison vient en dernier, déjà bornée)."""
+    from nokker.tools.ssh_session import card_target
+
+    return card_target(a)
+
+
 def _mail(a: dict[str, Any]) -> str | None:
     """`mail_send` / `mail_draft` (nokker/connectors/mail.py) : `to` (obligatoire) et `subject`."""
     return _join(_s(a, "to").strip(), _s(a, "subject"))
@@ -66,6 +166,18 @@ def _mail(a: dict[str, Any]) -> str | None:
 def _message(a: dict[str, Any]) -> str | None:
     """`send_message` du runtime amont : `target` = « plateforme:identifiant » (action send|react|unreact ; pas de sujet)."""
     return _s(a, "target").strip() or None
+
+
+def _memory_note(a: dict[str, Any]) -> str | None:
+    """`memory_note` (nokker/context/project_memory.py) : la sorte de note, sa PORTÉE quand elle vaut pour tous les projets
+    (`scope: user`), et son titre ; le texte entier va dans `full_text`."""
+    scope = "tous projets" if _s(a, "scope").strip().lower() == "user" else ""
+    return _join(_s(a, "kind").strip(), scope, " ".join(_s(a, "title").split()))
+
+
+def _memory(a: dict[str, Any]) -> str | None:
+    """`memory` (oublier une note) : l'action et le nom de la note."""
+    return _join(_s(a, "action").strip(), _s(a, "name").strip())
 
 
 def _home(a: dict[str, Any]) -> str | None:
@@ -78,6 +190,10 @@ def _home(a: dict[str, Any]) -> str | None:
 EXTRACTORS: dict[str, Callable[[dict[str, Any]], str | None]] = {
     "terminal": _command,
     "process_start": _command,
+    "terminal_secret_env": _secret_env,
+    "desktop_act": _desktop_act,
+    "desktop_do": _desktop_do,
+    "atelier_install": _atelier_install,
     "write_file": _path,
     "patch": _path,  # mode « patch » (V4A, plusieurs fichiers) : pas de `path` → pas de cible
     "read_file": _path,
@@ -86,9 +202,12 @@ EXTRACTORS: dict[str, Callable[[dict[str, Any]], str | None]] = {
     "mail_send": _mail,
     "mail_draft": _mail,
     "send_message": _message,
+    "memory_note": _memory_note,
+    "memory": _memory,
     # send_email_reply, send_email_forward, send_telegram_message : aucun schéma connu (ni chez nous ni chez l'amont) →
     # pas d'extracteur (cible absente) tant qu'un schéma réel n'existe pas.
     "maison_action_forte": _home,
+    "ssh_session_open": _ssh_session,
 }
 
 
@@ -131,6 +250,84 @@ def _truncate(text: str, limit: int = MAX_LEN) -> str:
     return text[:cut].rstrip() + _ELLIPSIS
 
 
+_REGISTERED_KNOWN: Any = None
+
+
+def register_known(known: Any) -> None:
+    """Le coffre de valeurs connues des cartes (celui de `BaseApprovals.known`, posé au câblage) : la lecture d'une carte (`full_text`)
+    caviarde avec LE MÊME coffre que sa création (`card_target`). `None` : motifs seulement."""
+    global _REGISTERED_KNOWN
+    _REGISTERED_KNOWN = known
+
+
+def full_text(tool_name: str, arguments: Any, known: Any = None) -> tuple[str, int] | None:
+    """Texte COMPLET d'une carte pour l'écran LOCAL : (texte caviardé, longueur d'origine), ou None (outil sans texte montré).
+    Caviardé par EXACTEMENT la même fonction que `target` (`_redact` : coffre de valeurs connues, secrets, AVS, cartes bancaires), sans
+    aplatir les sauts de ligne ni couper : terminal / process_start : la commande ; write_file : le chemin puis le contenu ; patch : le
+    chemin puis le diff (mode patch) ou l'ancien et le nouveau texte (mode replace). Jamais déposé sur nokker.ai (le dépôt porte le titre)."""
+    if not isinstance(arguments, dict) or tool_name not in SHOWN_TEXT_FIELDS:
+        return None
+
+    def s(key: str) -> str:
+        v = arguments.get(key)
+        return v if isinstance(v, str) else ""
+
+    if tool_name in ("terminal", "process_start"):
+        raw = s("command")
+    elif tool_name == "write_file":
+        raw = "\n".join(x for x in (s("path"), s("content")) if x)
+    elif tool_name == "memory_note":
+        raw = "\n".join(x for x in (s("title"), s("text"), s("quote")) if x)
+    else:  # patch
+        body = s("patch") or "\n".join(x for x in (s("old_string"), s("new_string")) if x)
+        raw = "\n".join(x for x in (s("path"), body) if x)
+    if not raw:
+        return None
+    try:
+        return _redact(raw, known if known is not None else _REGISTERED_KNOWN), len(raw)
+    except Exception:  # noqa: BLE001 — jamais d'échec d'affichage d'une carte
+        return None
+
+
+def title_reaches_limit(title: str) -> bool:
+    """UNE seule mesure, appelée au dépôt, au refus (texte du modèle) et par nokker.ai : le titre DÉPOSÉ (déjà caviardé et coupé) atteint-il
+    la limite ? Jamais une 2e mesure sur la commande brute : le caviardage change la longueur."""
+    return len(title) >= TITLE_MAX
+
+
+# Ce que l'écran local montre sous la carte, par outil : la commande (terminal) ou le contenu écrit (`write_file`, `patch`). Même plafond.
+SHOWN_TEXT_FIELDS: dict[str, tuple[str, ...]] = {"terminal": ("command",), "process_start": ("command",),
+                                                 "write_file": ("content",), "patch": ("patch", "new_string"),
+                                                 "memory_note": ("text", "quote")}
+
+
+def command_too_long(tool_name: str, arguments: Any) -> bool:
+    """Commande de shell, ou contenu écrit par `write_file`/`patch`, au-delà de `LOCAL_COMMAND_MAX` (mesuré brut) : refus d'office, pas de
+    carte. Ce que l'écran ne peut pas montrer en entier n'est jamais proposé."""
+    if not isinstance(arguments, dict):
+        return False
+    return any(isinstance(arguments.get(f), str) and len(arguments[f]) > LOCAL_COMMAND_MAX for f in SHOWN_TEXT_FIELDS.get(tool_name, ()))
+
+
+def target_stats(tool_name: str, arguments: Any) -> tuple[int, bool] | None:
+    """(longueur d'origine, coupée ?) de la cible d'une carte, DÉRIVÉES des arguments à la lecture (rien de stocké : pas de migration).
+    La longueur est celle du texte nettoyé et caviardé par motifs (le coffre de valeurs connues ne change pas la longueur à l'unité près
+    pour ce chiffre). None : outil sans cible. Les outils à cible jamais tronquée rendent (n, False)."""
+    fn = EXTRACTORS.get(tool_name)
+    if fn is None or not isinstance(arguments, dict):
+        return None
+    try:
+        raw = fn(arguments)
+        if not raw:
+            return None
+        if tool_name in ("desktop_act", "desktop_do", "ssh_session_open"):
+            return len(_redact(raw, None)), False
+        n = len(_clean(_redact(raw, None)))
+        return n, (n > MAX_LEN and tool_name != "terminal_secret_env")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def card_target(tool_name: str, arguments: Any, known: Any = None) -> str | None:
     """Cible à figer sur la carte, ou None (outil inconnu, arguments sans cible, extracteur en échec). `known` : le coffre
     de valeurs connues (`KnownSecrets`) : une valeur du coffre est masquée même sans motif reconnaissable."""
@@ -141,10 +338,15 @@ def card_target(tool_name: str, arguments: Any, known: Any = None) -> str | None
         raw = fn(arguments)
         if not raw:
             return None
+        if tool_name in ("desktop_act", "desktop_do", "ssh_session_open"):  # terminal, suite : jamais tronquée (la fin d'une commande longue ne doit pas se cacher)
+            return _redact(raw, known) or None  # ni _clean (il réduit les espaces) ni troncature : la carte = la saisie
+        if tool_name == "terminal_secret_env":  # jamais tronquée : les liaisons et la fin des arguments restent à l'écran
+            return _clean(_redact(raw, known)) or None
         out = _truncate(_clean(_redact(raw, known)))
     except Exception:  # noqa: BLE001 — jamais d'échec de création de carte pour un champ d'affichage
         return None
     return out or None
 
 
-__all__ = ["EXTRACTORS", "MAX_LEN", "card_target"]
+__all__ = ["EXTRACTORS", "LOCAL_COMMAND_MAX", "MAX_LEN", "TITLE_MAX", "card_target", "command_too_long", "full_text", "register_known", "target_stats",
+           "title_reaches_limit"]

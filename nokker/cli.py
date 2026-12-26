@@ -121,6 +121,9 @@ def _cmd_code(args: argparse.Namespace) -> int:
                                        project=ProjectSkills(user_settings=_user_settings_path(local)))]
     kernel = build_kernel(config, extra_sources=[wrapper, checkpoints, delegate, *skill_tools, *memory_tools])
     parent["k"] = kernel
+    from nokker.tools.read_output_guard import tool_scrubber
+
+    source.scrubber = tool_scrubber(kernel.invariants.redact_result)  # caviardage obligatoire des lectures du terminal
     delegate.bind(getattr(kernel.tools, "internal", kernel.tools))
     kernel.max_calls = args.max_calls
     kernel.max_tokens = 16384
@@ -496,11 +499,11 @@ def _cmd_devices_approve(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     approvals = build_approvals(config)
     try:
-        device = approvals.confirm_device_cli(args.code)
-    except (ApprovalError, DeviceError) as e:
+        device = approvals.confirm_device_cli(args.code, getattr(args, "kind", None))
+    except (ApprovalError, DeviceError, ValueError) as e:
         print(f"[erreur: {e}]", file=sys.stderr)
         return 1
-    print(f"appareil {device.id} ({device.name!r}, utilisateur {device.user}) : {device.status}.")
+    print(f"appareil {device.id} ({device.name!r}, utilisateur {device.user}) : {device.status}, nature {device.kind}.")
     return 0
 
 
@@ -509,6 +512,21 @@ def _admin_dsn(args: argparse.Namespace) -> str | None:
     if not dsn:
         print("[erreur: aucun DSN Postgres configuré]", file=sys.stderr)
     return dsn
+
+
+def _cmd_redact_thread(args: argparse.Namespace) -> int:
+    from nokker.admin.reredact import ReredactError, reredact_thread
+
+    dsn = _admin_dsn(args)
+    if not dsn:
+        return 1
+    try:
+        report = reredact_thread(dsn, args.thread, apply=args.apply)
+    except ReredactError as e:
+        print(f"[erreur: {e}]", file=sys.stderr)
+        return 1
+    print(report.render())
+    return 0
 
 
 def _cmd_erase(args: argparse.Namespace) -> int:
@@ -657,8 +675,13 @@ def _cmd_memory_consolidate(args: argparse.Namespace) -> int:
     embedder = CorthexisEmbedder() if os.environ.get("CORTHEXIS_EMBED_URLS") else None
     if embedder is not None and not embedder.available():
         embedder = None
+    from nokker.core import erasures
+    from nokker.memory.tombstones import PgTombstoneStore
+
+    tombstones = PgTombstoneStore(dsn, migrate_now=False)  # ce que la personne a effacé ne revient pas
+    erasures.configure(tombstones)
     long_svc = LongMemory(store=PgLongMemoryStore(dsn, migrate_now=False), embedder=embedder,
-                          settings=LongSettings.from_config(cfg.tenant_long_memory_settings))
+                          settings=LongSettings.from_config(cfg.tenant_long_memory_settings), tombstones=tombstones)
     from nokker.context.pg import PgEpisodeStore
     from nokker.store.pg import PgStore
 
@@ -869,12 +892,17 @@ def build_parser() -> argparse.ArgumentParser:
     devices_sub = devices_p.add_subparsers(dest="devices_command", required=True)
     approve_p = devices_sub.add_parser("approve", help="confirme un appareil `pending` par son code court")
     approve_p.add_argument("code", help="code d'appairage à 6 caractères affiché par le client à l'enrôlement")
+    approve_p.add_argument("--kind", choices=("person", "headless", "background"), default=None,
+                           help="nature de l'appareil (défaut person) : headless = banc, sonde, session MCP ; background = tâche de fond")
     approve_p.set_defaults(func=_cmd_devices_approve)
     remove_p = devices_sub.add_parser("remove", help="retire un appareil (sessions, nonces, identité) par son code court")
     remove_p.add_argument("code")
     remove_p.add_argument("--apply", action="store_true", help="valide (sinon : à blanc, compte rendu seulement)")
     remove_p.set_defaults(func=_cmd_devices_remove, unscoped=True)
 
+    redact_p = sub.add_parser("redact-thread", help="re-caviarde les textes d'un fil déjà stocké (secret collé), à blanc par défaut")
+    redact_p.add_argument("--thread", required=True, help="identifiant du fil, locataire compris (tn_…:th_…)")
+    redact_p.add_argument("--apply", action="store_true", help="valide la réécriture (sinon transaction annulée)")
     erase_p = sub.add_parser("erase", help="efface un compte testeur et son locataire, à blanc par défaut")
     who = erase_p.add_mutually_exclusive_group(required=True)
     who.add_argument("--email")
@@ -886,6 +914,7 @@ def build_parser() -> argparse.ArgumentParser:
     erase_p.add_argument("--journal", metavar="PATH",
                          help="avec --pending --apply : journal de rejeu (une ligne {tenant_id, erased_at} par compte, "
                               "0600, en ajout, fsync avant validation)")
+    redact_p.set_defaults(func=_cmd_redact_thread, unscoped=True)
     erase_p.set_defaults(func=_cmd_erase, unscoped=True)
 
     pages_p = sub.add_parser("pages", help="pages publiques : liste et retrait par l'opérateur (modération, §7.26)")

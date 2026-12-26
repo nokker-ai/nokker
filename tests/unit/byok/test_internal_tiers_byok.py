@@ -69,7 +69,7 @@ def test_every_internal_tier_is_listed(world):
 
 @pytest.mark.parametrize("module", sorted(MODULES))
 def test_byok_same_base_uses_the_byok_key_never_the_link(world, module):
-    cfg, _k = apply(world, ROUTER_URL, BYOK_KEY, models=["qwen/qwen3.5-397b-a17b", "qwen/qwen3.6-35b-a3b-eu",
+    cfg, _k = apply(world, ROUTER_URL, BYOK_KEY, models=["mistral/mistral5-nano-95b-a7b", "qwen/qwen3.6-35b-a3b-eu",
                                                            "qwen/qwen3.8-27b"])
     t, c, _j = tiers(world)[module]
     assert (t.base_url, t.api_key) == (ROUTER_URL, BYOK_KEY)

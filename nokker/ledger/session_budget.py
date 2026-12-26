@@ -168,10 +168,29 @@ class SessionBudgets:
             self._broken = False  # un fichier réécrit en entier est de nouveau lisible
         return self.status(root)
 
+    def restore(self, thread_id: str, body: Any) -> bool:
+        """Plafond relu de l'enregistrement d'une session locale au démarrage (nokker/local/session_registry.py) : posé EN
+        MÉMOIRE seulement (rien n'est écrit), et seulement si ce fichier-ci n'en a aucun pour le fil (il fait foi). True si
+        posé. Lève `BudgetError` sur un plafond invalide."""
+        limits = parse_limits(body)
+        if limits["max_cost"] is None and limits["max_total_tokens"] is None:
+            return False
+        root = turn_cost.root_thread(thread_id)
+        with self._lock:
+            if root in self._limits:
+                return False
+            self._limits[root] = limits
+            return True
+
     def limits_of(self, thread_id: str) -> dict[str, Any] | None:
         with self._lock:
             got = self._limits.get(turn_cost.root_thread(thread_id))
             return dict(got) if got else None
+
+    def public_limits_of(self, thread_id: str) -> dict[str, Any] | None:
+        """Plafond du fil sous la forme de l'API (`{max_cost_chf, max_cost_usd, max_total_tokens}`), None sans plafond."""
+        got = self.limits_of(thread_id)
+        return _public(got) if got else None
 
     # ── dépense ──
     def _spent(self, root: str, currency: str | None) -> dict[str, Any]:

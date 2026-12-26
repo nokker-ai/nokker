@@ -66,6 +66,15 @@ def _openbao_prepared(o: dict[str, Any]) -> bool:
     return any(f and Path(f).expanduser().is_file() for f in files)
 
 
+class VaultNotFresh(SecretsError):
+    """Le coffre distant (OpenBao) n'a pas pu être relu à l'échéance : l'ensemble des valeurs connues est peut-être périmé, donc RIEN ne
+    part au modèle ce tour-ci (règle : jamais d'envoi avec un cache périmé). Message sans valeur ; le texte vu par la personne est
+    fixé ailleurs (texte à HPC)."""
+
+    def __init__(self, why: str = "") -> None:
+        super().__init__("coffre non relu : le tour s'arrête" + (f" ({why})" if why else ""), "stale")
+
+
 class VaultKnownSecrets(KnownSecrets):
     """`KnownSecrets` nourri par le coffre. Garde chaque valeur vue (valeur → nom) jusqu'au redémarrage."""
 
@@ -77,6 +86,9 @@ class VaultKnownSecrets(KnownSecrets):
         self._next = 0.0
         self._lock = threading.Lock()
         self._warned: set[str] = set()
+        self._loaded = False  # une première lecture COMPLÈTE a eu lieu : avant elle, un tour attend (rien n'est connu = rien n'est masqué)
+        self._last_counts: tuple[int, int] | None = None
+        self._stamps: dict[int, Any] = {}  # fournisseur (par rang) → dernier tampon vu (coffre FICHIER : mtime et taille)
 
     def __repr__(self) -> str:  # jamais les valeurs
         return f"VaultKnownSecrets({len(self._by_value)} valeurs)"
@@ -94,23 +106,86 @@ class VaultKnownSecrets(KnownSecrets):
         self.add(SYSTEM_HANDLE_PREFIX + name if scope == "system" else name, value)
 
     def refresh(self, force: bool = False) -> None:
-        if not force and time.monotonic() < self._next:
+        """Relit le coffre. `force`, première lecture ET échéance (`ttl_s`) : SYNCHRONE. Un tour ne part jamais avec un ensemble périmé :
+        une valeur ajoutée par un AUTRE processus (commande `secret set`, script) à un coffre sans tampon (OpenBao) serait sinon envoyée
+        en clair au modèle au premier tour qui suit une période de calme (le cache ancien servi, la relecture n'arrivant qu'après).
+        Coût : une relecture par fenêtre de `ttl_s`, dans le tour qui franchit l'échéance (OpenBao se lit entrée par entrée : 0,5 à
+        0,7 s pour ~500 valeurs, mesuré 23.12.2026) ; entre deux échéances, un `stat` par coffre fichier. On ajoute, on n'oublie jamais
+        une valeur vue."""
+        if force or not self._loaded:
+            self._reload(force)
             return
-        with self._lock:
-            if not force and time.monotonic() < self._next:
-                return
-            self._next = time.monotonic() + self._ttl
-            for p in self._providers:
-                try:
-                    pairs = p.values() if hasattr(p, "values") else \
-                        [(i.name, v) for i in p.list() if (v := p.get(i.name)) is not None]
-                except SecretsError as e:
-                    if e.code not in self._warned:  # coffre scellé, clé absente : un avis, puis silence
-                        self._warned.add(e.code)
-                        logger.warning("caviardage du coffre (%s) : %s", p.scope, e)
+        self._reread_changed_files()  # un `stat` par coffre fichier : une écriture d'un AUTRE processus est vue au tour suivant
+        if time.monotonic() < self._next:
+            return
+        self._reload(False)  # sous verrou : un second tour attend la relecture en cours au lieu de servir l'ancien ensemble
+
+    def _reread_changed_files(self) -> None:
+        """Coffre FICHIER : si son tampon (mtime, taille) a changé depuis la dernière lecture, il est relu TOUT DE SUITE et seul (1,7 ms pour
+        600 valeurs, mesuré : une lecture, pas des appels réseau) ; sinon rien d'autre qu'un `stat`. Le tampon est pris AVANT la lecture
+        (une écriture concurrente est revue au tour suivant). OpenBao n'a pas de tampon : relecture de fond à l'échéance."""
+        for i, p in enumerate(self._providers):
+            stamp_of = getattr(p, "stamp", None)
+            if not callable(stamp_of):
+                continue
+            try:
+                stamp = stamp_of()
+                if stamp == self._stamps.get(i):
                     continue
-                for name, value in pairs:
-                    self.note(p.scope, name, value)
+                with self._lock:
+                    self._stamps[i] = stamp
+                    self._read_provider(p)
+                    self._log_counts()
+            except Exception:  # noqa: BLE001 — un coffre illisible ne casse pas le tour : l'échéance réessaie
+                logger.warning("relecture du coffre fichier en échec", exc_info=True)
+
+    def _reload(self, force: bool) -> None:
+        with self._lock:
+            if self._loaded and not force and time.monotonic() < self._next:
+                return
+            try:
+                self._read_all()
+            except VaultNotFresh:
+                self._next = 0.0  # le tour suivant réessaie : jamais d'échéance neuve sur un échec
+                raise
+            except Exception as e:  # noqa: BLE001 — toute autre panne de lecture : même règle, le tour s'arrête
+                self._next = 0.0
+                raise VaultNotFresh(type(e).__name__) from None
+            self._next = time.monotonic() + self._ttl  # APRÈS la lecture : un second tour qui arrive pendant elle attend le verrou (il ne passe pas sur l'ancien ensemble)
+            self._loaded = True
+
+    def _read_all(self) -> None:
+        for i, p in enumerate(self._providers):
+            stamp_of = getattr(p, "stamp", None)
+            if callable(stamp_of):
+                try:
+                    self._stamps[i] = stamp_of()  # avant la lecture
+                except Exception:  # noqa: BLE001
+                    pass
+            self._read_provider(p)
+        self._log_counts()
+
+    def _read_provider(self, p: Any) -> None:
+        try:
+            pairs = p.values() if hasattr(p, "values") else \
+                [(i.name, v) for i in p.list() if (v := p.get(i.name)) is not None]
+        except SecretsError as e:
+            if not callable(getattr(p, "stamp", None)) and getattr(p, "kind", "") == "openbao":
+                raise VaultNotFresh(e.code) from None  # coffre distant muet, scellé ou refusé : on ne sert pas l'ancien ensemble
+            if e.code not in self._warned:  # coffre scellé, clé absente : un avis, puis silence
+                self._warned.add(e.code)
+                logger.warning("caviardage du coffre (%s) : %s", p.scope, e)
+            return
+        for name, value in pairs:
+            self.note(p.scope, name, value)
+
+    def _log_counts(self) -> None:
+        """`caviardage : valeurs=N motifs=M` : NOMBRES seulement (valeurs retenues après dédoublonnage et filtre de longueur ; motifs « espacés »
+        en cache, remplis au fil des passages), au démarrage puis seulement quand l'un des deux change. Situe le coffre par rapport au seuil."""
+        counts = (len(self._by_value), len(self._spaced))
+        if counts != self._last_counts:
+            self._last_counts = counts
+            logger.info("caviardage : valeurs=%d motifs=%d", *counts)
 
     def names(self) -> list[str]:
         self.refresh()

@@ -240,6 +240,21 @@ def sender_line(b: Box) -> str:
     return f"Depuis : {b.label} — {b.address}{who}"
 
 
+SEND_EXTERNAL_RULE = "effect:send_external"
+# Suffixes de contexte d'une carte d'envoi que le libellé garde (`approvals/rule_labels.py::SUFFIXES`).
+SEND_CONTEXT_SUFFIXES = (":relayed",)
+
+
+def _send_external_context(rule: str | None) -> str | None:
+    """Suffixe de contexte d'une règle d'envoi externe (« » pour la règle nue, « :relayed »…), None pour toute autre
+    règle (allowlist, déjà « même domaine », autre effet)."""
+    rule = rule or ""
+    if rule == SEND_EXTERNAL_RULE:
+        return ""
+    rest = rule[len(SEND_EXTERNAL_RULE):] if rule.startswith(SEND_EXTERNAL_RULE + ":") else ""
+    return rest if rest in SEND_CONTEXT_SUFFIXES else None
+
+
 @dataclass
 class MailSenderGates:
     """Portes posées AUTOUR de celles du noyau : la carte d'un `mail_send` porte TOUJOURS l'expéditeur réel (boîte,
@@ -266,8 +281,23 @@ class MailSenderGates:
         from nokker.core.turn import Decision
 
         line = sender_line(b)
-        return [replace(v, reason=f"{v.reason}\n{line}" if v.reason else line)
-                if v.decision == Decision.HITL else v for v in verdicts]
+        domain = (b.address or "").rpartition("@")[2].strip().lower()
+        out = []
+        for v in verdicts:
+            ctx = _send_external_context(v.rule) if v.decision == Decision.HITL and domain else None
+            if ctx is not None:
+                # Même domaine que la boîte d'envoi : la carte reste (hors allowlist, même force), mais ce n'est pas
+                # « l'extérieur » (QA 06.12). Tour relayé (`:relayed`, carte forte) : même libellé, suffixe gardé.
+                from nokker.core import model_texts as mt
+                from nokker.qa.invariants import _extract_recipients
+
+                recipients = _extract_recipients(call.arguments or {})
+                if recipients and all("@" in r and r.rpartition("@")[2].strip().lower() == domain for r in recipients):
+                    v = replace(v, rule=f"{SEND_EXTERNAL_RULE}:same_domain{ctx}",
+                                reason=v.reason if ctx else
+                                mt.pick(mt.INV_SAME_DOMAIN).format(domain=domain, bad=", ".join(recipients)))
+            out.append(replace(v, reason=f"{v.reason}\n{line}" if v.reason else line) if v.decision == Decision.HITL else v)
+        return out
 
 
 class BoxSource:

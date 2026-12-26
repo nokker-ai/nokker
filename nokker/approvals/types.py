@@ -7,6 +7,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 
+DEVICE_KINDS = ("person", "headless", "background")
+
+
 @dataclass
 class Device:
     """Un appareil enrôlé : clé publique ECDSA P-256 (SPKI, base64) + statut. `code` : identifiant COURT
@@ -23,6 +26,10 @@ class Device:
     approved_at: float | None = None
     approved_via: str | None = None  # "totp" | "cli" | "invitation:<id>"
     telegram_user_id: str | None = None  # si l'appareil est la Mini App — recoupé avec initData.user.id
+    # Nature de l'appareil, posée À L'APPROBATION par l'exploitation (`nokker devices approve <code> --kind headless`), jamais
+    # par le client : `person` (défaut : personne jamais limitée par la part réservée), `headless` (banc, sonde, session MCP),
+    # `background` (tâche de fond). Sert à l'ORIGINE d'un tour (nokker/tenancy/origin.py).
+    kind: str = "person"
 
 
 @dataclass

@@ -23,7 +23,7 @@ def test_capture_provider_gets_temperature_zero_and_a_fixed_seed(monkeypatch):
 
     monkeypatch.setattr(wiring, "provider_for", lambda config, tier: (prov, "m"))
     hooks = {}
-    mgr = SimpleNamespace()
+    mgr = SimpleNamespace(after_turn=lambda turn: None)
     kernel = SimpleNamespace(context=SimpleNamespace(manager=mgr), ledger=None)
     config = SimpleNamespace(memory_capture=True, memory_capture_settings={"seed": 11})
     server.configure_memory_capture(config, kernel, SimpleNamespace(account_for_tenant=None))

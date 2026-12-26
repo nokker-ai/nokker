@@ -61,6 +61,10 @@ CREATE TABLE IF NOT EXISTS devices (
 -- présenté ; reste à 0 pour un passkey synchronisé (compteur toujours nul, accepté sans protection).
 ALTER TABLE devices ADD COLUMN IF NOT EXISTS sign_count BIGINT;
 
+-- 23.12.2026 : nature de l'appareil (person | headless | background), posée à l'approbation par l'exploitation ; additive, les appareils
+-- existants restent `person` (aucune personne n'est limitée par la part réservée).
+ALTER TABLE devices ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'person';
+
 CREATE INDEX IF NOT EXISTS idx_devices_user ON devices ("user");
 
 CREATE TABLE IF NOT EXISTS sessions (

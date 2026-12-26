@@ -11,6 +11,26 @@ from nokker.core.model_texts import _t
 CODE_OUTSIDE_ROOT = _t(
     "code.outside_root", "{path} sort du dossier de travail", "{path} is outside the working folder",
     "{path} liegt außerhalb des Arbeitsordners", "{path} esce dalla cartella di lavoro")
+# Refus de lecture d'un fichier secret (`tools/read_deny.py`) : PROJET en attente de gel HPC, ACTIF quand même (refus
+# de sécurité). Nomme le motif, jamais le contenu ni le chemin réel ; n'invite à aucun contournement.
+READ_DENIED = _t(
+    "tool.read_denied", "fichier secret (motif {motif}) : accès refusé ; n'essaie pas de le lire autrement",
+    "secret file (pattern {motif}): access refused; do not try to read it another way",
+    "geheime Datei (Muster {motif}): Zugriff verweigert; versuche nicht, sie auf anderem Weg zu lesen",
+    "file segreto (schema {motif}): accesso rifiutato; non cercare di leggerlo in altro modo")
+# Sortie d'une commande de LECTURE sans carte dont le caviardage n'a pas pu passer (`tools/read_output_guard.py`) : PROJET
+# en attente de gel HPC, ACTIF quand même (refus de sécurité). Ne cite ni la sortie ni la commande ; la même commande
+# repasse par une carte.
+OUTPUT_UNVERIFIED = _t(
+    "tool.output_unverified",
+    "sortie non vérifiée (caviardage indisponible) : elle n'est pas rendue ; si tu en as vraiment besoin, relance la commande "
+    "une seule fois : elle passera par une carte",
+    "unverified output (redaction unavailable): it is not returned; if you really need it, run the command again once: it will "
+    "go through a card",
+    "ungeprüfte Ausgabe (Schwärzung nicht verfügbar): sie wird nicht zurückgegeben; wenn du sie wirklich brauchst, starte den "
+    "Befehl ein einziges Mal neu: er geht dann über eine Karte",
+    "output non verificato (oscuramento non disponibile): non viene restituito; se ti serve davvero, rilancia il comando una "
+    "sola volta: passerà da una scheda")
 UNKNOWN_TOOL_BARE = _t("tool.unknown_tool_bare", "outil inconnu : {name}", "unknown tool: {name}",
                        "unbekanntes Werkzeug: {name}", "strumento sconosciuto: {name}")
 CODE_REPLACE_ARGS = _t(
@@ -52,6 +72,8 @@ CODE_EXEC_ENV_NAMES = _t(
 WEB_NO_URLS = _t(
     "web.no_urls", "aucune URL fournie (paramètre `urls`).", "no URL provided (parameter `urls`).",
     "keine URL angegeben (Parameter `urls`).", "nessun URL fornito (parametro `urls`).")
+WEB_FETCH_INVALID_WHITESPACE = _t("web.fetch_invalid_whitespace", "adresse invalide : blanc ou caractère de contrôle", "invalid address: blank or control character",
+                                  "ungültige Adresse: Leerzeichen oder Steuerzeichen", "indirizzo non valido: spazio o carattere di controllo")
 WEB_SITE_CONNECTED = _t(
     "web.site_connected", "site_connected : « {label} » est un site connecté ; pour ses pages, utilise sites_read site={label}.",
     "site_connected: \"{label}\" is a connected site; to read its pages, use sites_read site={label}.",
@@ -60,6 +82,21 @@ WEB_SITE_CONNECTED = _t(
 WEB_TIMEOUT = _t("web.timeout", "délai dépassé", "timed out", "Zeitüberschreitung", "tempo scaduto")
 WEB_FETCH_FAILED = _t("web.fetch_failed", "{i}. {url} — échec : {error}", "{i}. {url} — failed: {error}",
                       "{i}. {url} — fehlgeschlagen: {error}", "{i}. {url} — non riuscito: {error}")
+# Lokkal, services web externes éteints (config `web_external_engines: false`) : lecture directe en échec. Français et anglais GELÉS par HPC
+# (26.12 : lokkal-backup-gel, N) ; allemand et italien en PROJET, en attente de gel HPC. Suivi du motif technique court, entre parenthèses.
+WEB_PAGE_NOT_READ = _t(
+    "web.page_not_read",
+    "page non lue : Lokkal n'a pas pu la lire lui-même, et l'adresse n'a été envoyée à aucun autre service",
+    "page not read: Lokkal could not read it itself, and the address was not sent to any other service",
+    "Seite nicht gelesen: Lokkal konnte sie nicht selbst lesen, und die Adresse wurde an keinen anderen Dienst gesendet",
+    "pagina non letta: Lokkal non ha potuto leggerla da solo, e l'indirizzo non è stato inviato a nessun altro servizio")
+# Services web externes allumés : la page a été lue par un service extérieur, qui a reçu l'adresse. PROJET en attente de gel HPC (4 langues).
+WEB_READ_BY_EXTERNAL = _t(
+    "web.read_by_external",
+    "page lue par {engine} (service externe) : l'adresse lui a été envoyée",
+    "page read by {engine} (outside service): the address was sent to it",
+    "Seite gelesen von {engine} (externer Dienst): die Adresse wurde ihm gesendet",
+    "pagina letta da {engine} (servizio esterno): l'indirizzo gli è stato inviato")
 WEB_UNTITLED = _t("web.untitled", "(sans titre)", "(untitled)", "(ohne Titel)", "(senza titolo)")
 WEB_PII_EMAIL = _t("web.pii_email", "adresse e-mail", "email address", "E-Mail-Adresse", "indirizzo e-mail")
 WEB_PII_PHONE = _t("web.pii_phone", "numéro de téléphone", "phone number", "Telefonnummer", "numero di telefono")
@@ -644,3 +681,18 @@ DELEGATE_REPLY_EMPTY = _t(
 DELEGATE_REPLY_FIELD_INVALID = _t(
     "delegate.reply_field_invalid", "{path} : ne respecte pas le schéma", "{path}: does not match the schema",
     "{path}: entspricht nicht dem Schema", "{path}: non rispetta lo schema")
+
+# Gel HPC du 24.12.2026 (delegate-denied-orphan-gel.json), posés tels quels.
+DELEGATE_TOOL_DENIED = _t(
+    "delegate.tool_denied",
+    "Une tâche du sous-agent n'a PAS été faite : {tool} n'est pas permis à un sous-agent ; l'appel a été refusé et n'a rien produit (aucun envoi, aucune modification). Dis-le à la personne tel quel, avec des mots simples (« cela n'a pas eu lieu ») ; ne dis jamais que c'est fait, et ne le refais pas par un autre moyen sans qu'elle le demande.",
+    "One of the sub-agent's tasks was NOT done: {tool} is not allowed for a sub-agent; the call was refused and produced nothing (nothing sent, nothing changed). Tell the person exactly that, in plain words (“this did not happen”); never say it is done, and do not do it another way unless they ask.",
+    "Eine Aufgabe des Sub-Agenten wurde NICHT erledigt: {tool} ist für einen Sub-Agenten nicht erlaubt; der Aufruf wurde abgewiesen und hat nichts bewirkt (nichts gesendet, nichts geändert). Sag das der Person genau so, in einfachen Worten („das ist nicht passiert“); sag nie, dass es erledigt ist, und mach es nicht auf anderem Weg, wenn sie es nicht verlangt.",
+    "Un compito del sotto-agente NON è stato svolto: {tool} non è consentito a un sotto-agente; la chiamata è stata respinta e non ha prodotto nulla (nessun invio, nessuna modifica). Dillo alla persona così com'è, con parole semplici («non è avvenuto»); non dire mai che è fatto, e non farlo in un altro modo se non te lo chiede.")
+# Appel d'un tour PASSÉ resté sans résultat : on ne sait pas s'il a eu lieu (jamais « n'a pas abouti » : double envoi).
+TOOL_CALL_NO_RESULT = _t(
+    "tool.call_without_result",
+    "[appel interrompu : son résultat n'a pas été reçu, et on ne sait pas s'il a eu lieu. Ne le présente pas comme fait ; vérifie avant de le refaire]",
+    "[call interrupted: its result was not received, and it is unknown whether it took place. Do not present it as done; check before doing it again]",
+    "[Aufruf unterbrochen: Sein Ergebnis kam nicht an, und es ist unbekannt, ob er stattgefunden hat. Stell ihn nicht als erledigt dar; prüfe, bevor du ihn wiederholst]",
+    "[chiamata interrotta: il suo risultato non è arrivato e non si sa se sia avvenuta. Non presentarla come fatta; verifica prima di rifarla]")

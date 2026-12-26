@@ -13,17 +13,17 @@ memory_direct:
 api_keys: []                         # seul le jeton local (local.token_path) et les sessions d'appareils passent
 telegram_ids: {}
 extra_go_senders: [local-owner]      # le propriétaire de la machine donne les GO
-# vision (X7) : le 397B lit les images — mesuré le 25.10.2026 chez l'amont (Qwen3.5-397B-A17B, PNG 8×8 rouge en data
+# vision (X7) : l'ancien palier lourd lisait les images — mesuré le 25.10.2026 chez l'amont (PNG 8×8 rouge en data
 # URL : « solid red square », 86 jetons d'entrée). Images jointes : <local.state_dir>/images.
 tiers:
   ship:                                        # Nina = Ship = 27B dense (décision produit, 04-05.11),
-    base_url: https://router.sokkan.ch/v1      # comme la bêta ; le 397B (Deep) seulement en escalade.
+    base_url: https://router.sokkan.ch/v1      # comme la bêta ; Deep seulement en escalade.
     model: qwen/qwen3.8-27b
     api_key_env: ROUTER_KEY
     vision: true
-  deep:
+  deep:                                        # 22.12 : ancien palier lourd retiré ; Nano, jamais Azure Global par défaut
     base_url: https://router.sokkan.ch/v1
-    model: qwen/qwen3.5-397b-a17b
+    model: mistral/mistral5-nano-95b-a7b
     api_key_env: ROUTER_KEY
     vision: true
   small:                                       # D1 (25.10) : 35B-eu, classé par les règles (aucun appel de plus)
@@ -31,8 +31,8 @@ tiers:
     model: qwen/qwen3.8-27b                    # 35B retiré le 21.11.2026 : petit palier = 27B
     api_key_env: ROUTER_KEY
 # Multi-modèle et juge allumés (X8, docs/LOKKAL.md §7.12). Routage par tour : trivial → small, conversation → Ship,
-# code → Deep. D1 tranchée le 25.10 : petit palier 35B-eu, juge 397B raisonnement coupé ; Ship 27B depuis le 05.11
-# (comme la bêta), Deep 397B.
+# code → Deep. D1 tranchée le 25.10 : petit palier 35B-eu, juge raisonnement coupé ; Ship 27B depuis le 05.11
+# (comme la bêta), Deep Nano (22.12).
 route:
   policy: v1                                   # v0 : Ship partout, Deep sur signaux (défaut du code)
   classifier: rules                            # rules : aucun appel ; model : petit palier, 1 jeton, tour ambigu
@@ -43,24 +43,26 @@ show_me: true                       # outil point_at, bulle pointer (web Lokkal 
 reply_language: true                # consigne de langue en tête de la section Style (défaut du noyau : false ; Lokkal : true)
 reply_language_tail: true           # ligne de langue en fin d'en-tête du tour, juste avant le message (idem)
 browser_live: true                  # V3 « Agent qui montre » : sites-chrome → browser.* sur /v1/events (docs/BROWSER-LIVE.md)
-sites_browser_generic: true          # browser_* du propriétaire sur un enfant dédié de sites-chrome (st_navigateur), si les sites sont allumés
+sites_browser_generic: true          # ignoré en 9.48.2 (navigateur générique retiré : le noyau force ce réglage à faux sur Lokkal) ; les connecteurs de sites ne changent pas
 guide: true                          # sur-agent Guide (docs/GUIDE.md), palier small par défaut, repli ship
 approval_bubbles: true               # carte d'approbation posée dans le fil (docs/BUBBLES.md) ; sans elle, « ta carte » et les autres cartes
                                      # ne s'affichent que sur /approvals/<id> (démo own_card r37 du 05.11)
 judge_require_explicit: true         # démarrage refusé si juge/relecteur/correcteur allumé sans `judge:` (pas de repli silencieux sur Ship)
 judge_review_rounds: 1
 judge_advice: true                   # avis court + niveau de risque sur les cartes fortes (format de X10)
-judge:                               # D1 (25.10) : 397B, raisonnement coupé (reasoning_effort: none, défaut)
+judge:                               # D1 (25.10) ; Nano depuis le 22.12 : raisonnement coupé (reasoning_effort: none, défaut)
   base_url: https://router.sokkan.ch/v1
-  model: qwen/qwen3.5-397b-a17b
+  model: mistral/mistral5-nano-95b-a7b
   api_key_env: ROUTER_KEY
-web_search_enabled: true
+web_search_enabled: false             # 25.12.2026 : fermé pour une version PRÉCÉDENTE (retour) ; ici la lecture directe de web_fetch reste offerte
 context_enabled: true
 context_corthexis:                             # never clear sur le moteur CortHeXis (docs/NEVER-CLEAR.md §11)
   enabled: true                                # épisodes clos indexés (pgvector + embed) ; sans : lexical seulement
   root_dir: /opt/data/session-memory           # racine en lecture seule : tout l'état sous /opt/data
   profile: leger
 previews_cache_dir: /opt/data/previews
+# Aperçus de lien ÉTEINTS : la bulle est créée sans aperçu, aucune route /v1/previews*. Se rallume en retirant la ligne (défaut du code : vrai).
+previews_enabled: false
 host: 0.0.0.0                        # dans le container ; le compose ne publie le port que sur 127.0.0.1 de l'hôte
 port: 8742
 local:
@@ -114,3 +116,30 @@ local:
     # avec un sed exact et s'arrête s'il ne la trouve pas.
     network_name_env: NOKKER_SANDBOX_NETWORK
     network_name: nokker-sandbox
+    # Injection des secrets à la sortie (docs/EGRESS-SECRETS.md) : le modèle écrit `secret:NOM`, le proxy du noyau pose
+    # la valeur sur l'hôte déclaré, qui ne la voit jamais. ÉTEINT par défaut ; demande de lancer l'installation avec
+    # `-f docker-compose.egress-nokker.yml` (§9.2) : sans ce proxy, `enabled: true` fait échouer l'ouverture des sessions.
+    egress_secrets:
+      enabled: false
+      proxy_url: http://egress:3128                 # le proxy tel que le voit le bac à sable
+      control_url: http://egress:3129               # son canal de contrôle tel que le voit le noyau
+      control_key_file: /run/secrets/egress-control-key   # secret compose posé par install.sh (NOKKER_EGRESS_CONTROL_KEY)
+      ca_cert: /etc/nokker/egress/ca.crt            # certificat PUBLIC de l'AC du proxy (volume egress-ca-pub, lecture seule)
+      secrets: {}                                   # NOM: {hosts: [api.exemple.com], headers: [authorization]} (§2)
+
+# Classe de données d'un tour (docs/DATA-CLASS.md) : garde-fou INERTE tant qu'aucun palier n'est restreint. Il empêche d'envoyer des
+# données confidentielles à un modèle d'un palier restreint (`restricted_tiers` ou `tiers.<nom>.admitted_class: standard`) : le noyau envoie
+# alors `X-Gate-Class: standard` à chaque appel de ce palier, retire du rappel les notes confidentielles (avis visible) et REFUSE (sans
+# appel, sans repli) tout tour `confidential`. Tout ce qui n'est pas explicitement standard est confidentiel.
+# Les listes ci-dessous sont VIDES : les vraies listes (marqueurs, hôtes, chemins) sont une config d'OPÉRATEUR, hors de cet arbre.
+#data_class:
+#  restricted_tiers: []
+#  filter_recall: true                # notes confidentielles du rappel retirées avec un avis, au lieu de refuser le tour
+#  allow_notes: []                    # préfixes de nom de note autorisés ; tout le reste est confidentiel
+#  confidential_markers: []           # mots entiers ; préfixe « = » : sigle sensible à la casse ; « deux mots » : suite de mots
+#  sources: {}                        # outil, source ou motif -> standard | confidential ; non déclaré = confidentiel
+#  command_sources: []                # sources dont les arguments passent par les listes ci-dessous
+#  confidential_paths: []
+#  confidential_commands: []
+#  confidential_names: []             # bases, hôtes, conteneurs de production
+#  confidential_hosts: []             # hôtes et adresses confidentiels d'office (mention ou rebond)

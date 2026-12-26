@@ -118,6 +118,8 @@ class Paper:
     account_of: Callable[[str], str | None]
     # Compte → membres de SON foyer [(account_id, email, tenant_id)], lui compris ; None ou [] : pas de foyer.
     household_members: Callable[[str], list[tuple[str, str, str]] | None] | None = None
+    # Compte → identifiant de SON foyer (partage au foyer, docs/HOUSEHOLD-PAPER.md §10), ou None.
+    household_of: Callable[[str], str | None] | None = None
     # Locataire → source d'outils agenda du compte (CalDAV : `calendar_create`) ou None.
     calendar_for: Callable[[str], Any] | None = None
     clock: Callable[[], float] = time.time
@@ -554,6 +556,48 @@ class Paper:
                 self.store.put(copy, content)
         logger.info("papier partagé : %s → compte %s", doc.doc_id, target_acc)
         return {"shared": True, "with": email, "document": doc.title}
+
+    # ─────────── papiers partagés au foyer (§10) ───────────
+
+    def share_household(self, doc_id: str) -> dict[str, Any]:
+        """Passe un papier de l'auteur en `audience = household` (sous carte, `paper:share_household`). Refusé hors foyer et pour un papier
+        fiscal (eCH-0196 : donnée fiscale, jamais partagée tant que ce n'est pas confirmé deux fois, pas de chemin ici)."""
+        doc = self.document(doc_id)
+        hid = self.household_of(doc.account_id) if self.household_of is not None else None
+        if not hid:
+            raise PaperError("pas de foyer : partager au foyer demande un foyer Nokker")
+        if doc.kind == "fiscal" or doc.tax:
+            raise PaperError("papier fiscal : il n'est pas partageable au foyer")
+        doc.audience, doc.household_id = "household", hid
+        self.store.update(doc)
+        logger.info("papier partagé au foyer : %s (compte %s)", doc.doc_id, doc.account_id)
+        return {"shared": True, "with": "le foyer", "document": doc.title, "audience": "household"}
+
+    def unshare_household(self, doc_id: str) -> dict[str, Any]:
+        """Retire le partage : tout de suite, sans carte (retirer un partage ne se demande pas)."""
+        doc = self.document(doc_id)
+        doc.audience, doc.household_id = "private", None
+        self.store.update(doc)
+        return {"shared": False, "document": doc.title, "audience": "private"}
+
+    def household_documents(self, reader: str) -> list[Document]:
+        """Papiers partagés au foyer de `reader`, de TOUS ses membres actifs (lui compris) : lus locataire par locataire, chacun sous la RLS
+        de son AUTEUR. Les membres sont relus à CHAQUE appel : un membre sorti, ou un auteur sorti ou effacé, n'apparaît plus."""
+        members = self.household_members(reader) if self.household_members is not None else None
+        hid = self.household_of(reader) if self.household_of is not None else None
+        if not members or not hid:
+            return []
+        out: list[Document] = []
+        for acc, _email, tenant in members:
+            with tenant_scope(tenant):
+                out += [d for d in self.store.list(acc) if d.audience == "household" and d.household_id == hid]
+        return sorted(out, key=lambda d: d.created_at, reverse=True)
+
+    def household_document(self, reader: str, doc_id: str) -> Document:
+        for d in self.household_documents(reader):
+            if d.doc_id == str(doc_id or ""):
+                return d
+        raise PaperError("papier inconnu du foyer", 404)
 
     # ─────────── impôts ───────────
 

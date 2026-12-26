@@ -53,7 +53,9 @@ from nokker.house.roster import (
     COMMON_RULES,
     INTENDANT,
     PROMPTS,
-    UNAVAILABLE,
+    AGENT_REASON,
+    REASON_HINTS,
+    UNAVAILABLE_WHY,
     AgentDef,
     Settings,
     mention_of,
@@ -97,7 +99,9 @@ RIGHTS_LINE = {
     "strong": "Droits de cette personne sur la maison : complets ; une action sensible attend sa carte forte.",
 }
 FROM_ROOM = "Message de {who} dans la salle :"
-FROM_ASK = "Question de {who}, posée depuis une de ses sessions (ask_house) :"
+# Sans le nom de l'outil : l'agent de la salle le recopiait, et sa réponse revient telle quelle au modèle de la session
+# (QA 06.12, « via l'outil ask_house »).
+FROM_ASK = "Question de {who}, posée depuis une de ses sessions :"
 FROM_CONSULT = "L'intendant te consulte pour {who} :"
 CONSULT_DESC = ("Consulte un agent de la maison pour la personne qui parle, avec ses droits : rend la réponse de "
                 "l'agent, publiée aussi dans la salle.")
@@ -108,7 +112,8 @@ MEMOIRE_QUERY_DESC = "ce qu'on cherche"
 ASK_HOUSE_DESC = ("Transmet une question ou une demande à la salle Maison du foyer (agents de la maison : domotique, "
                   "courrier, caméras et réseau, agenda, mémoire commune), avec les droits de la personne, jamais "
                   "plus. La question et la réponse sont visibles des membres du foyer dans la salle : n'y mets aucune "
-                  "information personnelle que la personne n'a pas demandé de partager. Rend la réponse de la salle.")
+                  "information personnelle que la personne n'a pas demandé de partager. Rend la réponse de la salle. "
+                  "À la personne, dis « je demande aux agents de la maison », jamais le nom de cet outil.")
 ASK_HOUSE_QUESTION_DESC = "la question ou la demande, telle qu'elle doit apparaître dans la salle"
 # Résultats d'outils (vus par le modèle) :
 R_NO_HOUSE = "Aucun foyer actif pour cette personne : la salle Maison n'est pas accessible."
@@ -314,6 +319,17 @@ class HouseRoom:
             m = self.member(acc.account_id)
         return acc.account_id if m is not None and m.active else None
 
+    def unavailable_reason(self, agent: AgentDef) -> str | None:
+        """Code de la raison pour laquelle l'agent est éteint (None = disponible) : l'écran dit quoi faire, il n'écrit plus
+        « indisponible » seul."""
+        if self.available(agent):
+            return None
+        return AGENT_REASON.get(agent.slug, "not_configured")
+
+    @staticmethod
+    def reason_hint(agent: AgentDef, code: str) -> dict[str, str]:
+        return REASON_HINTS["needs_machine_watch" if agent.slug == "veille" and code == "needs_machine" else code]
+
     def available(self, agent: AgentDef) -> bool:
         if not agent.enabled:
             return False
@@ -342,7 +358,10 @@ class HouseRoom:
                        "right": right_of(m, self.settings)},
                 "agents": [{"slug": a.slug, "name": a.name, "role": a.role, "tier": a.tier.value,
                             "available": self.available(a), "may_address": may_address(m, a),
-                            "default": a.slug == INTENDANT, "audience": a.audience}
+                            "default": a.slug == INTENDANT, "audience": a.audience,
+                            "unavailable_reason": self.unavailable_reason(a),
+                            "unavailable_hint": (self.reason_hint(a, self.unavailable_reason(a))
+                                                 if self.unavailable_reason(a) else None)}
                            for a in self.settings.agents.values() if a.enabled
                            and (a.audience == "all" or not m.minor)]}
 
@@ -468,7 +487,9 @@ class HouseRoom:
         self._state(m, agent.slug, "working")
         try:
             if not self.available(agent):
-                body, cards, adults = UNAVAILABLE.format(name=agent.name), [], False
+                code = self.unavailable_reason(agent) or "not_configured"
+                body, cards, adults = UNAVAILABLE_WHY.format(name=agent.name,
+                                                            hint=self.reason_hint(agent, code)["fr"]), [], False
             else:
                 body, cards, adults = self._turn(m, agent, text, origin=origin, reply_to=reply_to, depth=depth)
         except Exception:

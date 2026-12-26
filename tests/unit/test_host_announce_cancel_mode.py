@@ -124,7 +124,7 @@ def test_keep_partial_keeps_the_streamed_text_marked_interrupted():
     assert "et encore" not in turn.reply  # rien de ce qui est arrivé après l'annulation
     assert turn.error == "cancelled" and [m.content for m in turn.messages] == [turn.reply]
     assert k.store.history("th_c")[0].reply == turn.reply  # dans l'historique rejoué au modèle
-    assert not k._keep_partial and "th_c" not in k._cancelled  # demande consommée, pas collante
+    assert not k._keep_partial and not k.cancel_requested("th_c")  # demande consommée, pas collante
     assert sink.resets >= 1  # le client vide le texte partiel, puis reçoit la réponse finale qui le reprend
 
 

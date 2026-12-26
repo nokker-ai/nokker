@@ -81,6 +81,17 @@ class CertAuthority:
         os.chmod(cp, 0o644)
         return cls(key=key, cert=cert)
 
+    def publish(self, directory: str | Path) -> Path:
+        """Copie le certificat PUBLIC (jamais la clé) dans `directory` (0644, écriture atomique) : le dossier que le
+        noyau monte en lecture seule, pour qu'il ne voie pas `ca.key`."""
+        d = Path(directory)
+        d.mkdir(parents=True, exist_ok=True)
+        dest, tmp = d / "ca.crt", d / ".ca.crt.tmp"
+        tmp.write_bytes(self.cert_pem())
+        os.chmod(tmp, 0o644)
+        tmp.replace(dest)
+        return dest
+
     def cert_pem(self) -> bytes:
         return self.cert.public_bytes(serialization.Encoding.PEM)
 

@@ -19,6 +19,11 @@ l'appareil, et nokker.ai garde la preuve sans la croire. Tant qu'une carte atten
   `executed|failed`) est rendu à nokker.ai (`POST /v1/gateway/approvals/{id}/result`). Une preuve refusée rend
   `pending` avec la raison : la carte attend toujours, l'appareil légitime peut signer.
 
+Durée du défi (`local.remote_approvals_ttl_s`, défaut 24 h, bornée à [60 s ; 24 h]) : jamais au-delà de l'expiration de la
+carte (`BaseApprovals.challenge`). Cartes STANDARD (`local.remote_approvals_standard`, défaut faux) : déposées aussi, sous
+le seul nom de l'outil, sans arguments ni avis ; leur preuve passe par la même routine que la décision locale (clé
+logicielle ou TOTP acceptés pour une carte standard, jamais pour une carte forte).
+
 Une carte décidée sur la machine (CLI) pendant qu'elle attend chez nokker.ai : son statut y est rendu aussi. Le jeton de
 machine ne décide jamais rien : sans clé privée d'appareil, ni nokker.ai, ni un compte volé, ni le relais ne produisent
 de preuve valable.
@@ -43,6 +48,7 @@ la page la montre « décrite par ta machine », avec l'empreinte.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -62,18 +68,34 @@ from nokker.core.ports import Approval, Proof
 from nokker.qa.permissions import RELAY_CARD_RULE
 from nokker.tenancy.context import INTERNAL_TENANT, tenant_scope
 
+_MACHINE_ID = re.compile(r"^mc_[0-9a-f]{16}$")  # identifiant de machine donné par nokker.ai
 logger = logging.getLogger("nokker.local.remote_approvals")
 
-RELAY_TTL_S = 3600.0  # une carte relayée se signe dans l'heure (bornée par l'expiration de la carte elle-même)
+RELAY_TTL_S = 86400.0  # défaut : 24 h (bornée par l'expiration de la carte elle-même, qui vit 24 h au plus)
+RELAY_TTL_MIN_S = 60.0
+RELAY_TTL_MAX_S = 86400.0  # la limite du dépôt cloud est 24 h + 5 min : jamais un dépôt refusé en 400
 DEVICES_TTL_S = 300.0
 DEVICES_MIN_REFRESH_S = 5.0  # appareil inconnu : relecture, mais pas plus d'une fois toutes les 5 s
 POLL_WAIT_S = 25.0
 SCAN_S = 15.0
-MAX_TITLE, MAX_REASON = 200, 600
+from nokker.approvals.target import TITLE_MAX as MAX_TITLE  # noqa: E402  (une seule valeur : machine et nokker.ai)
+
+MAX_REASON = 600
 MAX_SIGNED = 256  # signatures vérifiées gardées pour les appels relayés (les plus récentes)
 MAX_JTI = 2048  # attestations vues (jusqu'à leur expiration) ; au-delà, les plus anciennes sortent de la mémoire
 _FINAL = {"approved": "approved", "executing": "approved", "executed": "approved", "failed": "approved", "interrupted": "approved", "rejected": "rejected",
           "expired": "expired"}
+
+
+def parse_relay_ttl(value: Any) -> tuple[float, str | None]:
+    """`local.remote_approvals_ttl_s` : (durée en secondes, avertissement ou None). Absent : défaut, sans avertissement.
+    Non numérique, booléen, non fini ou <= 0 : défaut + avertissement. Sinon borné à [60 ; 86400]."""
+    if value is None:
+        return RELAY_TTL_S, None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value or value <= 0 \
+            or value == float("inf"):
+        return RELAY_TTL_S, f"local.remote_approvals_ttl_s invalide ({value!r}) : défaut {int(RELAY_TTL_S)} s"
+    return min(max(float(value), RELAY_TTL_MIN_S), RELAY_TTL_MAX_S), None
 
 
 def card_title(a: Approval) -> str:
@@ -81,6 +103,49 @@ def card_title(a: Approval) -> str:
     args = a.arguments or {}
     target = args.get("command") or args.get("path") or args.get("cwd") or ""
     return f"{a.tool_name} : {target}" if target else a.tool_name
+
+
+def display_arguments(arguments: dict[str, Any], known: Any) -> dict[str, Any] | None:
+    """Vue des arguments d'une carte relayée où les valeurs du coffre de la machine sont remplacées par leur poignée
+    `[secret:…]`, avec la règle de caviardage du résumé de nokker.ai (`nokker/cloud/summary.py`) : texte humain et champs
+    inconnus avec les replis, identifiants sans ; destinataires et invités jamais masqués. None : rien à masquer."""
+    if not known:
+        return None
+    from nokker.cloud.summary import ADDRESSES, HUMAN, LABELS
+    from nokker.qa.secrets import redact
+
+    out: dict[str, Any] = {}
+    for key, value in arguments.items():
+        weak = key in HUMAN or key not in LABELS
+        if key in ADDRESSES:
+            out[key] = value
+        elif isinstance(value, str):
+            out[key] = redact(value, known, weak=weak).text
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            out[key] = [redact(v, known, weak=weak).text for v in value]
+        else:
+            out[key] = value
+    return out if out != arguments else None
+
+
+def _full_title(a: Approval, scrub: Callable[[str], str]) -> str:
+    """Le titre complet, caviardé, AVANT la coupe : les blancs finaux de la commande entière sont retirés d'abord (un retour à la ligne
+    final n'est pas du contenu, et nokker.ai refuse un titre qui se termine par un blanc), jamais après la coupe (une commande de
+    remplissage dont la fin dangereuse est coupée garde ses 200 caractères : refusée à distance)."""
+    return scrub((card_title(a) if a.strength == "strong" else a.tool_name).rstrip())
+
+
+def deposited_title(a: Approval, scrub: Callable[[str], str]) -> str:
+    """Le titre TEL QUE DÉPOSÉ sur nokker.ai (caviardé puis coupé) : seule mesure du critère « commande non lisible »
+    (`target.title_reaches_limit`), au dépôt comme au refus, pour que machine et serveur disent la même chose."""
+    return _full_title(a, scrub)[:MAX_TITLE]
+
+
+def title_size(a: Approval, scrub: Callable[[str], str]) -> tuple[int, bool]:
+    """(longueur réelle du titre complet, coupé ?) : joints au dépôt (`title_chars`, `title_truncated`) pour que nokker.ai sache la
+    longueur d'origine, indépendamment de ce qu'un blanc ou une couche aurait fait du titre."""
+    n = len(_full_title(a, scrub))
+    return n, n > MAX_TITLE
 
 
 @dataclass
@@ -91,6 +156,9 @@ class RemoteApprovals:
     approvals: Any  # BaseApprovals du noyau local
     apply: Callable[[Approval], Any]  # même chemin que la décision locale (exécuteur d'approbation)
     scrub: Callable[[str], str] = lambda s: s  # caviardage du noyau (invariants.scrub_output)
+    # Coffre de valeurs connues de CETTE machine (`invariants.known`) : nokker.ai ne les connaît pas, la vue masquée
+    # `display_arguments` d'une carte relayée les remplace par leur poignée avant le dépôt. None : pas de vue.
+    known: Any = None
     origin: str | None = None  # origine WebAuthn attendue ; défaut : base_url (la page de décision)
     decided_by: str = "local-owner"  # identité locale sous laquelle l'outil approuvé s'exécute
     state: dict[str, Any] | None = None  # état local (setup.json) : `device_pins`
@@ -108,6 +176,9 @@ class RemoteApprovals:
     # Cartes qui se signent avec la passkey LOCALE et ne sont donc jamais déposées (carte « à payer » own_card,
     # docs/PAY-AGENT.md §11) ; None : toutes les cartes fortes sont déposées, comme avant.
     local_only: Callable[[Approval], bool] | None = None
+    # `local.remote_approvals_standard` (défaut faux) : déposer aussi les cartes STANDARD, sous un titre générique (le nom
+    # de l'outil seul : jamais la cible ni les arguments). Faux : seules les cartes fortes partent, comme avant.
+    standard: bool = False
     # approval_id → défi déposé (texte exact) : la preuve est vérifiée contre NOTRE défi, pas celui que rend nokker.ai
     _cards: dict[str, str] = field(default_factory=dict, init=False, repr=False)
     _skip: set[str] = field(default_factory=set, init=False, repr=False)  # refusées au dépôt (déjà décidées là-bas)
@@ -137,7 +208,7 @@ class RemoteApprovals:
         self._kick.set()
 
     def notify(self, approval: Approval) -> None:  # interface ApprovalNotifier : branché en chaîne par serve
-        if approval.strength == "strong":
+        if approval.strength == "strong" or (self.standard and approval.strength == "standard"):
             self.kick()
 
     def _sync_loop(self) -> None:
@@ -214,7 +285,7 @@ class RemoteApprovals:
             for a in self.approvals.pending():
                 with self._lock:
                     known = a.id in self._cards or a.id in self._skip
-                if a.strength != "strong" or known:
+                if known or not (a.strength == "strong" or (self.standard and a.strength == "standard")):
                     continue
                 if self.local_only is not None and self.local_only(a):
                     # carte « à payer » own_card (docs/PAY-AGENT.md §11) : elle se signe avec la passkey LOCALE,
@@ -238,6 +309,7 @@ class RemoteApprovals:
         return deposited
 
     def _deposit(self, token: str, a: Approval) -> bool:
+        strong = a.strength == "strong"
         try:
             # l'outil entre dans le défi : nokker.ai vérifie qu'une signature d'envoi porte sur CET outil (X20b)
             ch = self.approvals.challenge(a.id, ttl_s=self.relay_ttl_s, bind_tool=True)
@@ -245,15 +317,19 @@ class RemoteApprovals:
             return False
         challenge = ch.canonical()
         body: dict[str, Any] = {
-            "approval_id": a.id, "title": self.scrub(card_title(a))[:MAX_TITLE],
+            "approval_id": a.id, "title": deposited_title(a, self.scrub),
+            **dict(zip(("title_chars", "title_truncated"), title_size(a, self.scrub), strict=True)),
             "reason": self.scrub(a.reason or "")[:MAX_REASON], "strength": a.strength, "expires_at": ch.exp,
             "challenge": challenge}
-        if a.advice:  # avis du juge (X8) quand il existe : caviardé comme le motif
+        if a.advice and strong:  # avis du juge (X8) quand il existe : caviardé comme le motif
             body["advice"] = self.scrub(a.advice)[:MAX_REASON]
-        if a.rule == RELAY_CARD_RULE:
+        if a.rule == RELAY_CARD_RULE and strong:
             # Connecteur relayé (X20c) : les arguments, tels quels (leur empreinte est celle du défi), pour que
             # nokker.ai montre lui-même ce qui sera signé. Jamais pour une carte locale : ils ne sortent pas (§6.7).
             body["arguments"] = dict(a.arguments or {})
+            shown = display_arguments(body["arguments"], self.known)
+            if shown is not None:  # une valeur du coffre LOCAL : la page la montre masquée (empreinte inchangée)
+                body["display_arguments"] = shown
         try:
             r = self._http().post(self._url("/v1/gateway/approvals"), json=body, headers=self._headers(token))
         except httpx.HTTPError as e:
@@ -264,7 +340,11 @@ class RemoteApprovals:
                 self._cards[a.id] = challenge
             note = getattr(self.approvals, "note_forwarded", None)
             if note is not None:  # les éditeurs disent « attend ton téléphone » sur ce signal, pas avant
-                note(a)
+                mid = str((self.state or {}).get("machine_id") or "")
+                if _MACHINE_ID.match(mid):  # le web de nokker.ai lit la carte par la route de CETTE machine
+                    note(a, machine_id=mid)
+                else:
+                    note(a)
             return True
         if r.status_code == 409:  # déjà décidée chez nokker.ai : on ne la redépose pas en boucle
             with self._lock:
@@ -483,4 +563,4 @@ class RemoteApprovals:
                       public_key_spki=spki, status=str(d.get("status") or ""), approved_via="nokker.ai")
 
 
-__all__ = ["RemoteApprovals", "card_title"]
+__all__ = ["RemoteApprovals", "card_title", "display_arguments", "parse_relay_ttl"]

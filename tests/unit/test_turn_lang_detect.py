@@ -108,3 +108,58 @@ def test_the_pure_order():
     assert r(detected="en", thread="it", installation="de") == "en"
     assert r(account="de", detected="en") == "de"
     assert r(explicit="it", account="de", detected="en") == "it"
+
+
+# ───────────── JSON, code et liens : pas de la prose (essais d'un clic : un script JSON lu comme de l'italien) ─────────────
+
+JSON_SCRIPT = '{"chi": 1, "per": 2, "con": 3, "dove": "su", "steps": [{"op": "fill", "sel": "#q", "di": "che"}]}'
+JSON_ARRAY = '[{"id": 1, "nome": "Mario", "e": "x", "per": "y", "con": "z", "di": "w"}, {"sei": true, "ho": 1}]'
+JSON_BROKEN = '{"chi": 1, "per": 2, "con": 3, "dove": "su", "di": "che", "steps": [{"op": "fill"'
+JSON_BROKEN_KEYS = '{"per chi": 1, "con che": 2, "dove sei": 3, "di chi": [{"op": "fill"'  # clés de deux mots, coupé
+JSON_SHORT_VALUES = '{"azione": "per chi", "dove": "con che", "quando": "di sera", "ho": "sei qui"}'  # valeurs courtes
+
+
+@pytest.mark.parametrize("text", [JSON_SCRIPT, JSON_ARRAY, JSON_BROKEN, JSON_BROKEN_KEYS, JSON_SHORT_VALUES, f"```json\n{JSON_SCRIPT}\n```",
+                                  f"```\n{JSON_ARRAY}\n```",
+                                  "https://example.com/cerca?chi=1&per=2&con=3&dove=su&di=che&sono=ho&grazie=ciao",
+                                  f"{JSON_SCRIPT}\n{JSON_ARRAY}"])
+def test_json_code_or_url_alone_is_not_a_language(text):
+    assert detect_lang(text) is None
+
+
+@pytest.mark.parametrize("text", [f"Peux-tu lancer ce script pour moi ?\n{JSON_SCRIPT}",
+                                  f"{JSON_ARRAY}\nEst-ce que tu peux vérifier ces données avec moi ?",
+                                  '{"message": "Bonjour, peux-tu regarder les journaux et me dire pourquoi ça échoue ?"}'])
+def test_json_with_a_french_sentence_is_french(text):
+    assert detect_lang(text) == "fr"
+
+
+def test_ordinary_italian_message_is_still_italian():
+    assert detect_lang(IT) == "it" and detect_lang(f"{IT}\n{JSON_SCRIPT}") == "it"
+
+
+def test_a_json_message_falls_back_on_the_thread_then_the_account():
+    k = _k()
+    k.run_turn(TurnInput("t1", FR))
+    assert k.resolve_lang("t1", None, text=JSON_SCRIPT) == "fr"  # le fil, pas l'italien
+    turn = k.run_turn(TurnInput("t1", JSON_ARRAY))
+    assert turn.lang_seen == ""  # rien de reconnu : la langue du fil n'est pas réécrite
+    k.account_lang = lambda sender: "de"
+    assert k.resolve_lang("t2", "us_a", text=JSON_SCRIPT) == "de"
+
+
+def test_json_reading_is_bounded(monkeypatch):
+    """Un message fait de crochets ne coûte pas une lecture JSON par crochet."""
+    from nokker.core import lang_detect
+
+    calls = []
+    real = lang_detect._DECODER
+
+    class Counting:
+        def raw_decode(self, text, idx):
+            calls.append(idx)
+            return real.raw_decode(text, idx)
+
+    monkeypatch.setattr(lang_detect, "_DECODER", Counting())
+    assert detect_lang("[" * 3000) is None
+    assert len(calls) == lang_detect.MAX_JSON_TRIES

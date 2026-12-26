@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -36,6 +37,8 @@ from nokker.redact.markers import MARKER_RE
 from nokker.redact.numbers import exempt_spans, inside
 
 # ─────────────────────────────── poignées ───────────────────────────────
+
+
 
 HANDLE_RE = re.compile(r"\[secret:[^\]\[]+\]")
 
@@ -60,9 +63,23 @@ def _legacy_handle_sub(m: re.Match[str]) -> str:
     return f"[secret:{m.group(1)}{m.group(2).translate(_DIGEST_LETTERS)}]"
 
 
+def _handle_salt() -> bytes:
+    """Sel de la poignée : le LOCATAIRE courant (et `NOKKER_HANDLE_SALT` si le déploiement en pose un). Une même valeur donne la même poignée dans
+    un locataire (idempotence, relecture), mais deux comptes qui collent la même valeur n'ont plus la même poignée : plus de recoupement d'un
+    compte à l'autre (qa 07.12). Hors locataire (interne, bancs, tests) : pas de sel, poignées d'avant."""
+    from nokker.tenancy.context import INTERNAL_TENANT, current_tenant_or_none
+
+    tenant = current_tenant_or_none()
+    if not tenant or tenant == INTERNAL_TENANT:
+        return b""
+    return (os.environ.get("NOKKER_HANDLE_SALT", "") + "\0" + tenant).encode()
+
+
 def _type_name(kind: str, value: str) -> str:
-    """Nom stable mais qui ne permet pas de retrouver la valeur : hash court de la valeur, en lettres."""
-    digest = hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:6].translate(_DIGEST_LETTERS)
+    """Nom stable mais qui ne permet pas de retrouver la valeur : hash court de la valeur, en lettres (salé par locataire)."""
+    raw = value.encode("utf-8", "replace")
+    salt = _handle_salt()
+    digest = (hmac.new(salt, raw, hashlib.sha256) if salt else hashlib.sha256(raw)).hexdigest()[:6].translate(_DIGEST_LETTERS)
     return f"{kind}-{digest}"
 
 
@@ -79,14 +96,53 @@ class KnownSecrets:
     """
 
     _values: dict[str, str] = field(default_factory=dict)
+    # Motifs « espacés » compilés, PAR COFFRE (le cache de `re` ne garde que 512 motifs : au-delà, un caviardage recompilait tout le
+    # coffre, ~200 ms par passage ; mesuré 23.12.2026). Vidé à CHAQUE changement du coffre, borné, jamais journalisé ni écrit
+    # (ni dans le `repr`, ni dans la comparaison) : un motif contient la valeur du secret.
+    _spaced: dict[str, "re.Pattern[str]"] = field(default_factory=dict, repr=False, compare=False)
+
+    _folded: dict[str, str] = field(default_factory=dict, repr=False, compare=False)  # valeur → ses caractères alphanumériques (idem : jamais journalisé)
+
+    SPACED_CACHE_MAX = 4096
+
+    def folded(self, value: str) -> str:
+        """Caractères alphanumériques de `value` pour la recherche « séparée », calculés une fois par coffre (borné comme
+        `spaced_pattern`) ; chaîne VIDE si la valeur est trop courte pour cette recherche (voir SEPARATED_MIN)."""
+        got = self._folded.get(value)
+        if got is None:
+            if len(self._folded) >= self.SPACED_CACHE_MAX:
+                self._folded.clear()
+            got = fold_alnum(value)
+            if len(got) < (SEPARATED_MIN_MIXED if _mixed(got) else SEPARATED_MIN):
+                got = ""
+            self._folded[value] = got
+        return got
 
     def add(self, name: str, value: str) -> None:
         if value:
+            if self._values.get(name, value) != value:  # une valeur REMPLACÉE : son ancien motif n'a plus de raison d'être gardé
+                self._spaced.clear()
+                self._folded.clear()
             self._values[name] = value
 
     def merge(self, other: "KnownSecrets") -> "KnownSecrets":
-        self._values.update(other._values)
+        for name, value in other._values.items():
+            self.add(name, value)
         return self
+
+    def reset_patterns(self) -> None:
+        """Vide les motifs compilés (rechargement explicite du coffre) ; ils se recalculent au prochain passage."""
+        self._spaced.clear()
+        self._folded.clear()
+
+    def spaced_pattern(self, value: str) -> "re.Pattern[str]":
+        """Motif « espacé » de `value`, compilé une fois par coffre (borné : au-delà de `SPACED_CACHE_MAX` valeurs, on repart de zéro)."""
+        pat = self._spaced.get(value)
+        if pat is None:
+            if len(self._spaced) >= self.SPACED_CACHE_MAX:
+                self._spaced.clear()
+            pat = self._spaced[value] = re.compile(r"[ \t]*".join(re.escape(ch) for ch in value))
+        return pat
 
     def names(self) -> list[str]:
         """Noms connus, SANS les valeurs — sûr à journaliser."""
@@ -140,6 +196,55 @@ class KnownSecrets:
         if file_path:
             ks.merge(cls.from_file(file_path))
         return ks
+
+
+def fold_alnum(text: str) -> str:
+    """Les seuls caractères alphanumériques de `text` (séparateurs, ponctuation, espaces et caractères de format retirés)."""
+    return "".join(filter(str.isalnum, text))
+
+
+SEPARATED_MIN = 8  # alphanumériques au moins pour la recherche « séparée » d'une valeur de chiffres seuls ou de lettres seules : en dessous,
+# trop de texte ordinaire (mesuré le 23.12.2026 sur 13 Mo : PIN de 4 chiffres ≈ 130 faux masquages par valeur, mots de 4 lettres idem)
+SEPARATED_MIN_MIXED = 6  # valeur qui mêle lettres ET chiffres : 0 faux masquage mesuré dès 6 (tirage aléatoire, 13 Mo de code, docs, dates, téléphones)
+SEPARATED_ANY_FROM = 16  # à partir de là, n'importe quels séparateurs ; en dessous, un séparateur régulier
+
+
+def _mixed(folded: str) -> bool:
+    return any(c.isalpha() for c in folded) and any(c.isdigit() for c in folded)
+
+
+def separated_span_allowed(span: str, n: int) -> bool:
+    """Une étendue trouvée sans ses séparateurs est-elle bien la valeur écrite autrement ? Dès SEPARATED_ANY_FROM caractères : oui
+    (une suite aussi longue ne se retrouve pas par hasard). Avant : un seul séparateur, répété, entre des groupes égaux (le dernier peut
+    être plus court) : « X-k-9 », « Xk9q pzT4 2Lm » ; pas « Xk9q, pz T42 »."""
+    if n >= SEPARATED_ANY_FROM:
+        return True
+    gaps: set[str] = set()
+    runs: list[int] = []
+    cur = 0
+    gap = ""
+    for c in span:
+        if c.isalnum():
+            if gap:
+                gaps.add(gap)
+                gap = ""
+            cur += 1
+        else:
+            if cur:
+                runs.append(cur)
+                cur = 0
+            gap += c
+    if cur:
+        runs.append(cur)
+    if not gaps:  # aucun séparateur : la valeur écrite SANS ses propres tirets (« ab-cd » → « abcd »)
+        return True
+    return len(gaps) == 1 and all(r == runs[0] for r in runs[:-1]) and runs[-1] <= runs[0]
+
+
+def _fold_with_positions(text: str) -> tuple[str, list[int]]:
+    """(caractères alphanumériques de `text`, leur position d'origine) : pour retrouver l'étendue exacte d'une valeur séparée."""
+    pos = [i for i, c in enumerate(text) if c.isalnum()]
+    return "".join(text[i] for i in pos), pos
 
 
 def _b64_variants(value: str) -> list[str]:
@@ -218,6 +323,19 @@ _PASSWORD_PHRASE_RE = re.compile(
 # « mot de passe trop court » ne doivent pas bouger — et la valeur doit de toute façon AVOIR l'air d'un mot de passe.
 _PASSWORD_BARE_RE = re.compile(r"(?i)\b(mot de passe|mdp|password|passwort|pw)\s+(?!c'est|c’est|est\b|is\b|ist\b)(\S+)")
 
+
+# Mot de passe D'APPLICATION (Gmail, iCloud, Yahoo : 16 lettres, souvent écrites par groupes de 4) collé dans le chat pour relier une boîte
+# (docs/GUIDE.md §10, « Premiers pas » : il se saisit dans le champ sécurisé, jamais dans la conversation). Le mot-clé EST la preuve :
+# quatre mots de quatre lettres ne sont pas un secret sans lui.
+_APP_KEYWORD = (r"(?:(?:mot\s+de\s+passe|mdp|password|passwort|passwd|code|app[- ]?password)\s+(?:d['’]\s?|pour\s+(?:l['’]\s?|une?\s+)?|per\s+(?:l['’]\s?)?|"
+                r"for\s+(?:an?\s+|the\s+)?|f[üu]r\s+(?:eine\s+|die\s+)?|de\s+l['’]\s?)?(?:application|applications|appli|app|apps)"
+                r"|app(?:lication)?[- ]specific\s+password|app(?:lication)?\s+password|app[- ]?passwort)")
+# Jusqu'à 12 mots QUELCONQUES de la même phrase entre le mot-clé et la valeur (« pour ma boîte », « Gmail », « de Google », « que Google m'a donné ») ; pas de
+# ponctuation de fin de phrase ni de retour à la ligne entre les deux.
+_APP_GAP = r"(?:[ \t]+[^\s.!?;:=]+){0,12}?"
+_APP_VALUE = r"(?:[a-z]{4}[ -]){3}[a-z]{4}|[a-z]{16}"
+_APP_PASSWORD_RE = re.compile(
+    r"(?i)\b(?P<head>" + _APP_KEYWORD + _APP_GAP + r"\s{0,3}(?:[:=\-–—,]|\s(?:est|c'est|c’est|is|ist|sei|è)\b)?\s{0,3}[\"'«“(]?\s{0,3})(?P<val>" + _APP_VALUE + r")(?![A-Za-z])")
 
 # Code PIN suivi de 4 à 8 chiffres (« PIN : 483920 », « code pin = 1234 ») : lu dans un RÉSULTAT d'outil (`tool_keywords`),
 # où le nombre à lui seul n'est jamais une preuve ; le mot-clé l'est.
@@ -423,7 +541,7 @@ _ENTROPY_THRESHOLD = 3.5  # bits/caractère (Shannon) — repli, pas une preuve
 # Un ObjectId MongoDB (24 hexa) public est caviardé : faux positif accepté. Les longueurs 7-12 (sha courts) restent en
 # clair (sous les 16 caractères).
 KERNEL_ID_PREFIXES = frozenset({
-    "acc", "ag", "ar", "as", "bg", "bs", "bu", "call", "cast", "cr", "dk", "dp", "dr", "ds", "dt", "dy", "ep", "ex", "fc",
+    "acc", "ad", "ag", "al", "ar", "as", "bg", "bs", "bu", "call", "cast", "cr", "dk", "dp", "dr", "ds", "dt", "dy", "ep", "ex", "fc", "fl",
     "fd", "ho", "in", "iv", "lj", "mc", "md", "mp", "pc", "pd", "pfg", "pg", "pj", "pp", "pt", "px", "qn", "rc", "rs", "sc",
     "scr", "sh", "st", "th"})
 _HEX_RUN_RE = re.compile(r"(?<![A-Za-z0-9])[0-9a-fA-F]{16,}(?![A-Za-z0-9])")
@@ -743,7 +861,7 @@ class RedactResult:
 
 
 def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, wire: bool = False,
-           secret_tool: bool = False, tool_keywords: bool = False) -> RedactResult:
+           secret_tool: bool = False, tool_keywords: bool = False, prose: bool = False) -> RedactResult:
     """Caviarde `text` : valeurs connues d'abord, puis motifs précis, puis (si `weak`) le repli
     « mot de passe : … » et le repli par entropie.
 
@@ -761,6 +879,10 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
     réservé aux résultats d'outils non déclarés `SECRET` (`qa/invariants.py::redact_result`),
     où ils seraient trop bruyants sur un contenu technique quelconque. `weak=True` (défaut) est
     utilisé pour le texte humain (`check_input`/`scrub_output`) et pour un résultat SECRET.
+
+    `prose=True` (la RÉPONSE de l'assistant, `scrub_output`) : le repli « mot de passe : VALEUR » ne masque que une valeur qui a la FORME d'un
+    mot de passe (lettre + chiffre ou symbole, 6 caractères ou plus). Une phrase d'explication (« je ne saisis jamais ton mot de passe : c'est toi
+    qui le tapes ») n'y perd plus un mot (qa 07.12). Le coffre, les motifs forts et le mot de passe d'application restent inchangés.
 
     Idempotent sur sa propre sortie (une poignée `[secret:...]` n'est jamais re-caviardée).
     """
@@ -808,10 +930,44 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
         for name, value in known.items_by_length_desc():
             if len(value) < 4:
                 continue
-            spaced = re.compile(r"[ \t]*".join(re.escape(ch) for ch in value))
-            out, n = spaced.subn(_handle(name), out)
+            out, n = known.spaced_pattern(value).subn(_handle(name), out)
             if n:
                 _mark(name)
+
+    # 1c bis. contournement « séparé » d'une valeur connue : séparateurs (tiret, point, souligné, virgule, barre, deux-points, saut de
+    # ligne, espace insécable, caractères de format invisibles…) entre les caractères, ou des groupes. On compare les seuls caractères
+    # ALPHANUMÉRIQUES, avec la table des positions d'origine : l'étendue exacte est remplacée. Pour ne pas masquer du texte ordinaire
+    # (dates, téléphones, mots voisins) : valeur d'au moins 8 alphanumériques (6 si elle mêle lettres et chiffres) seulement ; de 8 à 15, le séparateur doit être RÉGULIER (le
+    # même entre les groupes, groupes égaux) ; à partir de 16, tout séparateur. En dessous : seule l'étape 1c (espaces) s'applique.
+    if known:
+        folded: tuple[str, list[int]] | None = None
+        for name, value in known.items_by_length_desc():
+            needle = known.folded(value)
+            if not needle:
+                continue
+            if folded is None:
+                folded = _fold_with_positions(out)
+            flat, pos = folded
+            hit = flat.find(needle)
+            if hit < 0:
+                continue
+            pieces: list[str] = []
+            last = 0
+            while hit >= 0:
+                start, end = pos[hit], pos[hit + len(needle) - 1] + 1
+                if separated_span_allowed(out[start:end], len(needle)):
+                    pieces.append(out[last:start])
+                    pieces.append(_handle(name))
+                    last = end
+                    hit = flat.find(needle, hit + len(needle))
+                else:
+                    hit = flat.find(needle, hit + 1)
+            if not pieces:
+                continue
+            pieces.append(out[last:])
+            out = "".join(pieces)
+            _mark(name)
+            folded = None  # le texte a changé : positions à refaire pour la valeur suivante
 
     # 1d. valeurs publiques sans ambiguïté (hash git après `token:`, clé Firebase web) : mises de côté avant les motifs
     #     (motif Google, « mot-clé : valeur », entropie), remises à la fin ; jamais sur le fil (`wire`).
@@ -904,10 +1060,19 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
             keyword, qualifier, value = m.group(1), m.group(2), m.group(3)
             if HANDLE_RE.fullmatch(value):
                 return m.group(0)  # déjà une poignée (ex. posée par une passe précédente)
+            if prose and not _looks_like_password(value.rstrip(",.;)")):
+                return m.group(0)  # texte de l'assistant : « mot de passe : c'est toi qui le tapes » n'est pas un secret
             name = _type_name("password", value)
             _mark(name, value)
             return f"{keyword}{qualifier} {_handle(name)}"
 
+        def _app_pw_sub(m: re.Match[str]) -> str:
+            value = m.group("val")
+            name = _type_name("password", value)
+            _mark(name, value)
+            return f"{m.group('head')}{_handle(name)}"
+
+        out = _APP_PASSWORD_RE.sub(_app_pw_sub, out)
         out = _PASSWORD_KEYWORD_RE.sub(_pw_sub, out)
 
         def _pw_phrase_sub(m: re.Match[str]) -> str:

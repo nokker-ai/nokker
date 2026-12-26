@@ -17,7 +17,8 @@ l'enfant fera ne se juge pas appel par appel au moment de déléguer. Donc
     dossier de travail réel de l'utilisateur.
 
 Git dans le bac à sable, jamais côté noyau (LOKKAL §7.4.6) : toutes les commandes git passent par un `run(cmd) ->
-(rc, sortie)` injectable, qui est `ws.env.execute` du fil parent (donc dans le container en docker). Chaque commande
+(rc, sortie)` injectable, qui est `ws.env.execute` du fil parent (donc dans le container en docker) ; création et
+finalisation des worktrees passent par `run.fresh` (processus neuf, jamais le shell persistant du bac). Chaque commande
 git du noyau force `-c core.hooksPath=/dev/null` : les hooks du dépôt de l'utilisateur ne tournent pas. Les worktrees
 sont sous `<racine>/.nokker/worktrees/<id>` (`/workspace/.nokker/worktrees/<id>` dans le bac), branche
 `nokker/sa-<id>`. Avec git >= 2.48 on crée avec `--relative-paths` ; sinon (git 2.47.3 dans l'image actuelle) on crée
@@ -148,6 +149,7 @@ _READONLY_PARAM = {"type": "boolean", "default": False,
                                   "aucune écriture, aucune action"}
 READONLY_REFUSED = mt.DELEGATE_READONLY["fr"]  # figés ; langue du tour : `model_texts`
 READONLY_RULE = "readonly"
+DENIED_RULE = "delegate:denied_for_child"
 # Description de `delegate` en conversation avec paliers (pas de session de code) : sans git ni worktree.
 CONV_DESCRIPTION = ("Confie un travail à un sous-agent et attends son compte rendu : tier ship pour une exécution technique "
                     "bornée (code, build, opérations), tier deep pour une conception ou un diagnostic difficile. Tu "
@@ -215,7 +217,7 @@ ROUTER_ROLES = {"ship": "exécution technique", "deep": "analyse approfondie"}
 # Reprise après une carte d'un enfant de ROUTEUR, notée dans le fil de la voix (validé en relecture le 03.11) ; ailleurs,
 # le gabarit d'avant (`[sous-agent {id}] repris après la carte : …`), inchangé.
 ROUTER_RESUMED_NOTE = "[sous-agent {id} — {role}] repris après la carte : {status}, {exit_reason} — {summary}"
-ROUTER_MODEL = "qwen/qwen3.5-397b-a17b"
+ROUTER_MODEL = "mistral/mistral5-nano-95b-a7b"
 TRACE_ONLY = ("model", "readonly", "rule")  # champs de `routed` gardés au journal, retirés du résultat rendu à la voix
 ROUTER_DEPTH = 2  # voix (0) → routeur (1) → ship/deep (2) ; ship/deep ne délèguent pas
 # Fournisseur du modèle du routeur, posé par `build_kernel` drapeau allumé ; None = drapeau éteint (rien ne change).
@@ -296,6 +298,30 @@ class _ReadonlyProvenance:
                 v = dataclasses.replace(v, decision=Decision.DENY, reason=reason, strength=None, code="provenance")
             out.append(v)
         return out
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _DeniedGates:
+    """Portes d'un enfant : un outil INTERDIT à un sous-agent (`DENIED_FOR_CHILD`, rôle relecteur, outils retirés du fil) est refusé AVANT
+    les autres portes — jamais une carte pour un appel que l'enfant n'a pas le droit de faire (le registre de l'enfant ne le montre pas, mais
+    un appel par son nom, halluciné ou injecté, arriverait sinon aux portes et poserait une carte qui trompe la personne)."""
+
+    def __init__(self, inner: Any, denied: tuple[str, ...], child: Any = None) -> None:
+        self._inner, self._denied, self._child = inner, denied, child
+
+    def action(self, call: Any, spec: Any, turn: Any) -> list[Any]:
+        if any(fnmatch.fnmatchcase(str(call.name), p) for p in self._denied):
+            if self._child is not None and str(call.name) not in self._child.denied_tools:
+                self._child.denied_tools.append(str(call.name))  # le parent le saura : rien ne doit laisser croire que c'est fait
+            from nokker.core.turn import Decision, Gate, Verdict
+            from nokker.tools.registry import unknown_tool_result
+
+            # Même texte que le registre de l'enfant pour un outil qu'il ne montre pas (« outil inconnu ») : aucun texte nouveau.
+            return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule=DENIED_RULE,
+                            reason=unknown_tool_result(str(call.name)).content, subject=call.id)]
+        return self._inner.action(call, spec, turn)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -484,54 +510,131 @@ def supports_relative_paths(run: Run) -> bool:
     return rc == 0 and bool(m) and (int(m.group(1)), int(m.group(2))) >= (2, 48)
 
 
-def ensure_excluded(run: Run, repo: str) -> bool:
-    """Ajoute `.nokker/` à `.git/info/exclude` du dépôt (jamais au `.gitignore` versionné)."""
-    rc, out = run(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-    gdir = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+def _no_links(*paths: str) -> str:
+    """Test shell « aucun de ces chemins n'est un lien symbolique » (chaque composant nommé, pas ses parents)."""
+    return " && ".join(f"[ ! -L {shlex.quote(p)} ]" for p in paths)
+
+
+def _inside(path: str, top: str) -> bool:
+    """`path` est-il `top` ou en dessous (chemins absolus normalisés, sans `..`) ?"""
+    if not posixpath.isabs(path) or not posixpath.isabs(top) or ".." in path.split("/") or ".." in top.split("/"):
+        return False
+    path, top = posixpath.normpath(path), posixpath.normpath(top)
+    return path == top or path.startswith(top.rstrip("/") + "/")
+
+
+def ensure_excluded(run: Run, repo: str, gdir: str | None = None) -> bool:
+    """Ajoute `.nokker/` à `info/exclude` du dossier git commun du dépôt (jamais au `.gitignore` versionné), une seule
+    fois, en UNE commande qui ne suit aucun lien symbolique (dossier git, `info`, `exclude` : contrôlés avant et après le
+    `mkdir`, `exclude` doit être un fichier ordinaire s'il existe). `gdir` : dossier git commun déjà résolu et vérifié."""
+    gdir = gdir or _common_dir(run, repo)
     if not gdir:
         return False
-    f = shlex.quote(posixpath.join(gdir, "info", "exclude"))
-    rc, _ = run(f"mkdir -p {shlex.quote(posixpath.join(gdir, 'info'))} && "
-                f"{{ grep -qxF '.nokker/' {f} 2>/dev/null || printf '.nokker/\\n' >> {f}; }}")
+    info = posixpath.join(gdir, "info")
+    f = posixpath.join(info, "exclude")
+    qf = shlex.quote(f)
+    rc, _ = run(f"{_no_links(gdir, info, f)} && mkdir -p -- {shlex.quote(info)} && {_no_links(info, f)} && "
+                f"{{ [ ! -e {qf} ] || [ -f {qf} ]; }} && "
+                f"{{ grep -qxF '.nokker/' {qf} 2>/dev/null || printf '.nokker/\\n' >> {qf}; }}")
     return rc == 0
 
 
-def create_worktree(run: Run, cwd: str, child_id: str, relative_paths: bool | None = None) -> dict[str, Any] | None:
+def _drop_dirs(git: Run, cwd: str) -> None:
+    """Échec de création : retire `.nokker/worktrees` puis `.nokker` s'ils sont VIDES (`rmdir` ne suit pas de lien et
+    ne retire rien qui contient quelque chose)."""
+    wts = posixpath.join(cwd, WORKTREES_DIR)
+    git(f"rmdir -- {shlex.quote(wts)} {shlex.quote(posixpath.dirname(wts))} 2>/dev/null; true")
+
+
+def _refuse(refused: list[str] | None) -> None:
+    """Refus de création pour une cause de SÛRETÉ (garde-fou, échec de préparation) : noté pour choisir le texte du refus."""
+    if refused is not None:
+        refused.append("unsafe")
+    return None
+
+
+def create_worktree(run: Run, cwd: str, child_id: str, relative_paths: bool | None = None,
+                    refused: list[str] | None = None) -> dict[str, Any] | None:
     """Worktree d'un enfant sous `<cwd>/.nokker/worktrees/<id>` (chemins tels que le bac à sable les voit).
-    None = pas d'isolation possible (pas de dépôt, pas de commit, échec de git)."""
-    repo = resolve_repo_root(run, cwd)
-    if not repo:
-        return None
-    rc, out = run(_git(repo, "rev-parse", "HEAD"))
-    base = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
-    if not base:
-        return None
-    if not ensure_excluded(run, repo):
-        logger.warning("sous-agent : .git/info/exclude non mis à jour")
+    None = pas d'isolation possible (pas de dépôt, pas de commit, échec de git, garde-fou).
+
+    Toutes les commandes (`rev-parse`, ajout à `info/exclude`, `mkdir`, `worktree add`, réécriture relative, retrait en
+    cas d'échec) passent par `run.fresh` quand `_sandbox_run` l'a posée (processus NEUF, environnement fixé, jamais le
+    shell persistant du bac, où un `cd`, une fonction ou un alias `git`, un `GIT_DIR`/`GIT_WORK_TREE` exportés par une
+    commande approuvée redirigeraient ces écritures). Un `run` sans `fresh` (appel direct, git de l'hôte) sert tel quel.
+    `cwd` est le dossier de la session (connu du noyau). Garde-fous AVANT toute écriture : chemin exactement
+    `<cwd>/.nokker/worktrees/<nom>` (`_removable`) ; dépôt (`--show-toplevel`, lu par le processus neuf) = `cwd` ou un
+    de ses parents ; dossier git commun DANS ce dépôt, aucun lien symbolique entre le dépôt et lui ; aucun lien sur
+    `.nokker`, `worktrees`, le worktree. Échec d'une étape : rien n'est gardé (worktree et branche retirés, dossiers vides
+    retirés). `refused` (optionnel) reçoit « unsafe » quand le refus vient d'un garde-fou ou d'un échec de préparation (et non
+    de l'absence de dépôt ou de commit) : le modèle reçoit alors un texte qui ne l'envoie pas vers le chemin sans isolation."""
+    fresh = getattr(run, "fresh", None)
+    git: Run = fresh if callable(fresh) else run
     name = re.sub(r"[^A-Za-z0-9_.-]", "-", child_id)
     path = posixpath.join(cwd, WORKTREES_DIR, name)
     branch = BRANCH_PREFIX + name
-    rel = supports_relative_paths(run) if relative_paths is None else relative_paths
-    run(f"mkdir -p {shlex.quote(posixpath.dirname(path))}")
+    if not _removable({"path": path, "branch": branch}, cwd):
+        logger.warning("sous-agent : chemin de worktree refusé %r", path)
+        return _refuse(refused)
+    rc, out = git(f"cd -- {shlex.quote(cwd)} && pwd -P")
+    real = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+    repo = resolve_repo_root(git, cwd)
+    if not repo:
+        return None
+    if not real or not _inside(real, repo):
+        logger.warning("sous-agent : dépôt %r qui ne contient pas le dossier de la session %r", repo, cwd)
+        return _refuse(refused)
+    rc, out = git(_git(repo, "rev-parse", "HEAD"))
+    base = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+    if not base:
+        return None
+    common = _common_dir(git, repo)
+    if not common or common == posixpath.normpath(repo) or not _inside(common, repo):
+        logger.warning("sous-agent : dossier git commun %r hors du dépôt %r", common, repo)
+        return _refuse(refused)
+    parts = posixpath.relpath(common, posixpath.normpath(repo)).split("/")
+    if git(_no_links(*(posixpath.join(repo, *parts[:i + 1]) for i in range(len(parts)))))[0] != 0:
+        logger.warning("sous-agent : lien symbolique vers le dossier git du dépôt %r", repo)
+        return _refuse(refused)
+    wts = posixpath.dirname(path)
+    nokker = posixpath.dirname(wts)
+    free = f"{_no_links(nokker, wts, path)} && [ ! -e {shlex.quote(path)} ]"
+    if git(free)[0] != 0:  # avant toute écriture (exclude compris)
+        logger.warning("sous-agent : lien symbolique ou chemin occupé sous %r", wts)
+        return _refuse(refused)
+    if not ensure_excluded(git, repo, common):
+        logger.warning("sous-agent : .git/info/exclude non mis à jour")
+        return _refuse(refused)
+    if git(f"{_no_links(nokker, wts)} && mkdir -p -- {shlex.quote(wts)} && {free}")[0] != 0:
+        logger.warning("sous-agent : lien symbolique ou chemin occupé sous %r", wts)
+        _drop_dirs(git, cwd)
+        return _refuse(refused)
+    rel = supports_relative_paths(git) if relative_paths is None else relative_paths
     args = ["worktree", "add"] + (["--relative-paths"] if rel else []) + ["-b", branch, path, base]
-    rc, out = run(_git(repo, *args))
+    rc, out = git(_git(repo, *args))
     if rc != 0:
         logger.warning("sous-agent : git worktree add a échoué : %s", out.strip()[:300])
-        return None
-    if not rel and not _relativize(run, repo, path):
+        _drop_dirs(git, cwd)
+        return _refuse(refused)
+    if not rel and not _relativize(git, repo, path, common):
         # Un worktree aux chemins absolus serait cassé de l'autre côté du montage : on n'en garde pas.
-        run(_git(repo, "worktree", "remove", "--force", path))
-        run(_git(repo, "branch", "-D", branch))
-        return None
+        git(_git(repo, "worktree", "remove", "--force", path))
+        git(_git(repo, "branch", "-D", branch))
+        _drop_dirs(git, cwd)
+        return _refuse(refused)
     return {"path": path, "branch": branch, "repo_root": repo, "base_commit": base, "relative_paths": True,
             "subdir": posixpath.relpath(path, cwd)}
 
 
-def _relativize(run: Run, repo: str, wt: str) -> bool:
-    """Repli pour git < 2.48 : réécrit `<wt>/.git` (« gitdir: … ») et `<admin>/gitdir` en chemins relatifs."""
+def _relativize(run: Run, repo: str, wt: str, common: str | None = None) -> bool:
+    """Repli pour git < 2.48 : réécrit `<wt>/.git` (« gitdir: … ») et `<admin>/gitdir` en chemins relatifs. `common` :
+    le dossier d'administration doit être sous `<common>/worktrees/`."""
     rc, out = run(_git(wt, "rev-parse", "--absolute-git-dir"))
     admin = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
     if not admin:
+        return False
+    if common and (not _inside(admin, posixpath.join(common, "worktrees"))
+                   or posixpath.normpath(admin) == posixpath.join(common, "worktrees")):
         return False
     dotgit = posixpath.join(wt, ".git")
     to_admin = posixpath.relpath(admin, wt)
@@ -544,19 +647,54 @@ def _relativize(run: Run, repo: str, wt: str) -> bool:
     return rc == 0
 
 
+_WT_NAME = re.compile(r"[A-Za-z0-9_.-]+")
+
+
+def _removable(info: dict[str, Any], root: str | None) -> bool:
+    """Le worktree peut-il être SUPPRIMÉ ? Seulement `<racine>/.nokker/worktrees/<nom>` (forme exacte de
+    `create_worktree`) : chemin absolu sans `..`, nom sûr, branche `nokker/sa-<nom>`, et, racine de la session connue
+    (`run.root`), son dossier des worktrees. Rien qui viendrait d'ailleurs (état relu, valeur forgée) n'est effacé."""
+    path, branch = str(info.get("path") or ""), str(info.get("branch") or "")
+    parent, name = posixpath.split(path)
+    if not posixpath.isabs(path) or ".." in path.split("/") or name in ("", ".") or not _WT_NAME.fullmatch(name):
+        return False
+    if branch != BRANCH_PREFIX + name:
+        return False
+    parent = posixpath.normpath(parent)
+    if root:
+        return parent == posixpath.normpath(posixpath.join(root, WORKTREES_DIR))
+    return parent.endswith("/" + WORKTREES_DIR)
+
+
+def _common_dir(git: Run, cwd: str) -> str:
+    rc, out = git(_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    last = out.strip().splitlines()[-1].strip() if rc == 0 and out.strip() else ""
+    return posixpath.normpath(last) if last else ""
+
+
 def finalize_worktree(run: Run, info: dict[str, Any], prune: bool = True) -> dict[str, Any]:
-    """Inspecte le worktree d'un enfant et ne le supprime qu'avec la PREUVE de 0 commit et d'un arbre propre."""
+    """Inspecte le worktree d'un enfant et ne le supprime qu'avec la PREUVE de 0 commit et d'un arbre propre.
+
+    Toutes les commandes (inspection, retrait, élagage, existence) passent par `run.fresh` quand `_sandbox_run` l'a posée
+    (`fresh_command` de la source : processus NEUF, environnement fixé, jamais le shell persistant du bac, où un `cd`, une
+    fonction ou un alias `git`/`rm`/`test` posés par une commande approuvée pourraient répondre « 0 commit, propre » sur
+    un worktree qui a du travail). Un `run` sans sonde (appel direct, git par un sous-processus de l'hôte) sert tel quel.
+    Une suppression ne suit jamais un chemin résolu par ce shell : le chemin est celui calculé par le noyau, vérifié
+    (`_removable`, aucun lien symbolique sur le chemin) ; le dépôt (`repo_root`, noté à la création) doit être
+    celui du worktree (même dossier git commun), sinon rien n'est supprimé."""
+    fresh = getattr(run, "fresh", None)
+    git: Run = fresh if callable(fresh) else run
     path, branch, repo, base = info["path"], info["branch"], info["repo_root"], info.get("base_commit", "")
     payload: dict[str, Any] = {"path": path, "branch": branch, "commits": 0, "dirty": False, "kept": True}
     failed: list[str] = []
-    rc, out = run(_git(path, "rev-list", "--count", f"{base}..HEAD")) if base else (1, "base inconnue")
+    rc, out = git(_git(path, "rev-list", "--count", f"{base}..HEAD")) if base else (1, "base inconnue")
     try:
         payload["commits"] = int(out.strip().splitlines()[-1]) if rc == 0 else 0
         if rc != 0:
             failed.append("commits")
     except (ValueError, IndexError):
         failed.append("commits")
-    rc, out = run(_git(path, "status", "--porcelain"))
+    rc, out = git(_git(path, "status", "--porcelain"))
     if rc == 0:
         payload["dirty"] = bool(out.strip())
     else:
@@ -566,13 +704,31 @@ def finalize_worktree(run: Run, info: dict[str, Any], prune: bool = True) -> dic
         payload["note"] = mt.pick(mt.DELEGATE_INSPECTION_FAILED).format(failed=", ".join(failed))
         return payload
     if prune and payload["commits"] == 0 and not payload["dirty"]:
-        rc, _ = run(_git(repo, "worktree", "remove", "--force", path))
+        if not _removable(info, getattr(run, "root", None)):
+            logger.warning("sous-agent : worktree %r hors de la racine des worktrees, conservé", path)
+            return payload
+        parent = posixpath.dirname(path)
+        links = " && ".join(f"[ ! -L {shlex.quote(p)} ]" for p in (posixpath.dirname(parent), parent, path))
+        if git(links)[0] != 0:
+            logger.warning("sous-agent : lien symbolique sur le chemin du worktree %r, conservé", path)
+            return payload
+        common = _common_dir(git, path)
+        if not common or common != _common_dir(git, repo):
+            logger.warning("sous-agent : le dépôt %r n'est pas celui du worktree %r, conservé", repo, path)
+            return payload
+        rc, _ = git(_git(repo, "worktree", "remove", "--force", path))
         if rc != 0:  # preuve acquise : repli par suppression directe puis élagage
-            run(f"rm -rf {shlex.quote(path)}")
-            run(_git(repo, "worktree", "prune"))
-        run(_git(repo, "branch", "-D", branch))
-        rc, _ = run(f"test -e {shlex.quote(path)}")
-        payload["kept"] = rc == 0
+            git(f"{links} && rm -rf -- {shlex.quote(path)}")
+            git(_git(repo, "worktree", "prune"))
+        git(_git(repo, "branch", "-D", branch))
+        # Le worktree reste-t-il ? La sonde de `run` (`_sandbox_run` : `path_exists` de la source, lecture de l'hôte en
+        # local, processus neuf en docker/kubernetes) ; sinon `test -e` par `git` (processus neuf si `run.fresh`).
+        exists = getattr(run, "exists", None)
+        if callable(exists):
+            payload["kept"] = bool(exists(path))
+        else:
+            rc, _ = git(f"test -e {shlex.quote(path)}")
+            payload["kept"] = rc == 0
     return payload
 
 
@@ -610,6 +766,7 @@ class _Child:
     elapsed_final: float | None = None
     final: dict[str, Any] | None = None  # résultat finalisé (worktree inspecté) ; None tant qu'il tourne
     finalized: threading.Event = field(default_factory=threading.Event)
+    denied_tools: list[str] = field(default_factory=list)  # outils interdits à l'enfant qu'il a tenté d'appeler (noms bruts, sans doublon)
     parked: bool = False  # arrêté sur une carte : noyau, registre et source gardés pour l'exécution différée
     scoped: Any = None  # source de code ouverte sur son worktree (fermée à la reprise ou à l'abandon)
     run: Any = None  # git dans le bac à sable du parent (finalisation du worktree à la reprise)
@@ -783,8 +940,11 @@ class DelegateToolSource:
                  require_isolation: bool = False, fork: bool = False, tier: bool = False,
                  tenants: frozenset[str] | None = None, routable: bool = True,
                  tier_choices: list[str] | None = None, tier_provider: Callable[[str], Any] | None = None,
-                 tier_descriptions: dict[str, str] | None = None) -> None:
+                 tier_descriptions: dict[str, str] | None = None, sandboxed: bool = False) -> None:
         self.kernel_factory, self.code_source = kernel_factory, code_source
+        # Session de code du CLOUD : le dossier de travail est celui d'un bac à sable (pod, volume du compte, sortie par le proxy),
+        # jamais le dossier réel de l'utilisateur. Sans dépôt git, l'effet de `delegate` y est WRITE tracé et non DESTRUCTIVE.
+        self.sandboxed = sandboxed
         self.max_children, self.max_depth, self.idle_timeout_s = max(1, max_children), max_depth, idle_timeout_s
         self._emit_fn, self.parent_observer, self.poll_s = emit, parent_observer, poll_s
         self.background, self.max_background, self.note = background, max(1, max_background), note
@@ -955,6 +1115,17 @@ class DelegateToolSource:
             return Effect.WRITE
         if (self.tier or role == "router") and args.get("readonly") is True:
             return Effect.READ
+        if self.tier and self.code_source is None and not self.background:
+            # Conversation avec paliers (`delegate_tenants`) : pas de dossier de travail, donc ni `terminal` ni outil de code
+            # chez l'enfant ; chacun de ses appels d'outil repasse par les MÊMES portes que ceux du parent (effets,
+            # approbations, juge) et c'est LÀ que la carte apparaît au premier effet réel. WRITE (tracé, sans carte) : une
+            # carte forte (passkey) pour une simple délégation, même de lecture, n'avait pas de raison de sûreté (06.12).
+            return Effect.WRITE
+        if self.sandboxed and self.code_source is not None:
+            # Bac à sable de la session (cloud) : l'unité d'isolation est le bac à sable, pas le worktree. Chaque appel d'outil de
+            # l'enfant repasse par les portes du parent (mode de la session, juge, cartes) : la carte vient au premier effet réel,
+            # pas à la délégation. Avant (06.12) : « destructive » sans dépôt, donc carte forte impossible à approuver en bêta.
+            return Effect.WRITE
         if args.get("isolate", True) is False or self.code_source is None:
             return Effect.DESTRUCTIVE
         roots = self._roots()  # l'effet ne voit pas le fil : avec une source par fil, TOUTES les racines doivent être git
@@ -1079,6 +1250,7 @@ class DelegateToolSource:
 
         run, cwd = self._sandbox_run(ctx.thread_id, code)
         isolate = arguments.get("isolate", True) is not False and not voice  # le routeur ne touche à aucun fichier
+        unsafe: list[str] = []  # refus de création pour une cause de SÛRETÉ (garde-fou) : texte dédié, pas « commite d'abord »
         for ch in children:  # worktrees créés l'un après l'autre : un seul git à la fois sur le dépôt
             if ch.router:
                 continue  # ses enfants ship/deep auront chacun leur worktree
@@ -1088,12 +1260,13 @@ class DelegateToolSource:
                 ch.note = mt.pick(mt.DELEGATE_NOTE_NO_WORKDIR)
             else:
                 try:
-                    ch.info = create_worktree(run, cwd, ch.id)
+                    ch.info = create_worktree(run, cwd, ch.id, refused=unsafe)
                 except Exception as e:  # noqa: BLE001
                     logger.warning("worktree de %s : %s", ch.id, e)
                 if ch.info is None:
                     ch.note = mt.pick(mt.DELEGATE_NOTE_NO_GIT)
-        if isolate and self.require_isolation and any(ch.info is None and not ch.router for ch in children):
+        if isolate and self.require_isolation and not self.sandboxed \
+                and any(ch.info is None and not ch.router for ch in children):
             for ch in children:  # rien ne part : les worktrees déjà créés (vides) sont retirés avec la preuve habituelle
                 if ch.info is not None and run is not None:
                     try:
@@ -1106,7 +1279,7 @@ class DelegateToolSource:
                     table.pop(ch.id, None)
                 if not table:
                     self._by_parent.pop(ctx.thread_id, None)
-            return out(mt.pick(mt.DELEGATE_NO_ISOLATION), True)
+            return out(mt.pick(mt.DELEGATE_ISOLATION_REFUSED if unsafe else mt.DELEGATE_NO_ISOLATION), True)
         self._persist()  # avant le départ : un redémarrage pendant le travail retrouve enfants et worktrees
         for ch in children:
             started = {"thread_id": ctx.thread_id, "parent_thread_id": ctx.thread_id, "parent_turn": ctx.turn_index,
@@ -1535,12 +1708,16 @@ class DelegateToolSource:
             self._slots.release()
             ch.done.set()
 
-    def _child_registry(self, ch: _Child, scoped: Any | None, parent_depth: int) -> Any:
-        from nokker.tools.registry import Registry
-
+    def _denied_for(self, ch: _Child) -> tuple[str, ...]:
         denied = DENIED_FOR_CHILD + (REVIEWER_DENIED if ch.task.get("role") == "reviewer" else ())
         if self.thread_hidden is not None:  # outils retirés du fil parent (`deny_tools` de la session) : aussi aux enfants
             denied += tuple(self.thread_hidden(ch.parent_thread_id or ch.thread_id))
+        return denied
+
+    def _child_registry(self, ch: _Child, scoped: Any | None, parent_depth: int) -> Any:
+        from nokker.tools.registry import Registry
+
+        denied = self._denied_for(ch)
         sources: list[Any] = []
         base = ch.registry if ch.registry is not None else self._registry
         # `voice_read_only` : le registre de la voix porte `child_sources`, le jeu COMPLET (les enfants écrivent).
@@ -1624,6 +1801,8 @@ class DelegateToolSource:
                         policy=force_tier(kernel.policy, Tier.SHIP))
                 else:
                     kernel = dataclasses.replace(kernel, policy=force_tier(kernel.policy, served or Tier(ch.tier)))
+            if hasattr(kernel, "gates"):  # un outil interdit à l'enfant est refusé avant toute carte
+                kernel = dataclasses.replace(kernel, gates=_DeniedGates(kernel.gates, self._denied_for(ch), ch))
             if ch.readonly and hasattr(kernel, "gates"):  # le noyau de l'enfant refuse tout appel non READ
                 kernel = dataclasses.replace(kernel, gates=_ReadonlyGates(kernel.gates))
                 if getattr(kernel, "provenance", None) is not None:
@@ -1647,6 +1826,9 @@ class DelegateToolSource:
                         return {"status": "failed", "exit_reason": "output_schema_invalid",
                                 "summary": turn.reply, "errors": errors[:10]}
             res = self._status(ch, turn)
+            if ch.denied_tools:  # un outil interdit à l'enfant : le parent le lit EN TÊTE, et la personne ne croit jamais que c'est fait
+                lines = "\n".join(mt.pick(mt.DELEGATE_TOOL_DENIED).format(tool=t) for t in ch.denied_tools)
+                res = {**res, "summary": lines + "\n" + str(res.get("summary") or ""), "denied_tools": list(ch.denied_tools)}
             park = res["exit_reason"] == "approval_pending" and not ch.cancelled
             return res
         finally:
@@ -1750,6 +1932,29 @@ class DelegateToolSource:
             rc = r.get("returncode")
             return (1 if rc is None else int(rc)), str(r.get("output") or "")
 
+        run.root = ws.cwd  # type: ignore[attr-defined]  # racine des worktrees de la session (`_removable`)
+        command = getattr(code, "fresh_command", None)
+        if callable(command):
+            def fresh(cmd: str) -> tuple[int, str]:
+                """Commande dans un processus NEUF (`create_worktree`, `finalize_worktree`), jamais le shell
+                persistant ; sans réponse : 1."""
+                try:
+                    rc, out = command(thread_id, cmd, 60)
+                    return int(rc), str(out or "")
+                except Exception:  # noqa: BLE001
+                    return 1, ""
+
+            run.fresh = fresh  # type: ignore[attr-defined]
+        probe = getattr(code, "path_exists", None)
+        if callable(probe):
+            def exists(path: str) -> bool:
+                """Le chemin existe-t-il ? Hors du shell persistant (`finalize_worktree`) ; sans réponse : oui (conservé)."""
+                try:
+                    return bool(probe(thread_id, path))
+                except Exception:  # noqa: BLE001
+                    return True
+
+            run.exists = exists  # type: ignore[attr-defined]
         return run, ws.cwd
 
 

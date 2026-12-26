@@ -192,3 +192,53 @@ def test_no_french_label_in_the_view(w):  # noqa: F811
         v = svc.view("us_a")
     assert "status_label" not in str(v) and "attend" not in str(v) and "bloqué" not in str(v)
     assert v["entries"][0]["activity"] == {"code": "approval", "tool": "mail_envoyer"}
+
+
+def test_an_expired_or_decided_card_is_never_awaiting_approval_and_only_its_own_thread_is(w):  # noqa: F811
+    """QA 06.12 : /v1/presence mettait des fils en « awaiting_approval ». La vue ne compte que les cartes réellement EN ATTENTE (`pending()`
+    expire les cartes échues et ignore les décidées) et rattache chaque carte à SON fil seulement (jamais un autre fil, jamais un fil
+    sans carte). Une carte vit 24 h : tant qu'elle n'est ni décidée ni échue, le fil attend vraiment."""
+    from nokker.approvals.memory import InMemoryApprovals
+    from tests.unit.approvals.test_memory_approvals import make_call, make_turn, make_verdict
+
+    clock = [1_800_000_000.0]
+    approvals = InMemoryApprovals(clock=lambda: clock[0])
+    hub = _hub()
+    t_card, t_none = scoped_thread_id("tn_a", "cs_with_card"), scoped_thread_id("tn_a", "cs_without_card")
+    with tenant_scope("tn_a"):
+        hub.threads.create("Avec carte", "us_a", thread_id=t_card)
+        hub.threads.create("Sans carte", "us_a", thread_id=t_none)
+        hub.threads.update(t_none, working=True)
+        turn = make_turn()
+        turn.thread_id = t_card
+        approvals.request(turn, make_call(), make_verdict("strong"), None)
+        svc = PresenceService(hub=hub, approvals=approvals)
+        by_id = {e["id"]: e for e in svc.view("us_a")["entries"]}
+        assert by_id[t_card]["status"] == "awaiting_approval" and by_id[t_none]["status"] == "working"  # seul le fil de la carte attend
+        clock[0] += 25 * 3600  # 24 h passées : la carte est échue
+        by_id = {e["id"]: e for e in svc.view("us_a")["entries"]}
+        assert t_card not in by_id or by_id[t_card]["status"] != "awaiting_approval"
+        assert svc.view("us_a")["counts"]["awaiting_approval"] == 0 and svc.view("us_a")["next_waiting"] is None
+
+
+def test_only_a_really_pending_unexpired_card_counts_never_a_decided_or_expired_one_nor_a_tracking_tool(w):  # noqa: F811
+    """QA 06.12 : des fils sans carte affichaient « awaiting_approval » avec l'outil `todo`. La vue n'accepte qu'une carte `pending` non
+    échue ; une carte d'un autre statut, échue, ou sans fil correspondant ne met rien en attente."""
+    hub, tid = _setup()
+    now = time.time()
+
+    def card(status, expires, tool="todo"):
+        c = _card(tid, tool)
+        c.status, c.expires_at = status, expires
+        return c
+
+    svc = PresenceService(hub=hub)
+    with tenant_scope("tn_a"):
+        hub.threads.update(tid, working=True)
+        for approvals in (_Cards([card("approved", now + 600)]), _Cards([card("rejected", now + 600)]),
+                          _Cards([card("pending", now - 5)]), _Cards([])):
+            svc.approvals = approvals
+            e = svc.view("us_a")["entries"][0]
+            assert e["status"] == "working" and e["activity"]["code"] != "approval"
+        svc.approvals = _Cards([card("pending", now + 600)])
+        assert svc.view("us_a")["entries"][0]["status"] == "awaiting_approval"  # une vraie carte en attente reste vue

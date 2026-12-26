@@ -176,6 +176,8 @@ def test_build_kernel_wires_the_vault_into_redaction_and_mcp_headers(vault):
     assert FAKE_A not in out.content and "[secret:MCP_TOK]" in out.content
     mcp = next(s for s in kernel.tools.internal.sources if getattr(getattr(s, "inner", None), "name", None) == "m")
     io = mcp.inner._io
-    assert callable(io.headers) and io.headers() == {"Authorization": f"Bearer {FAKE_A}"}
+    # + `x-nokker-turn-class` : le noyau dit toujours la classe du tour aux serveurs MCP HTTP (« standard » quand la classe de
+    # données est inerte, docs/DATA-CLASS.md) ; égalité STRICTE, rien d'autre ne doit s'ajouter.
+    assert callable(io.headers) and io.headers() == {"Authorization": f"Bearer {FAKE_A}", "x-nokker-turn-class": "standard"}
     vault.set("MCP_TOK", FAKE_B)
-    assert io.headers() == {"Authorization": f"Bearer {FAKE_B}"}
+    assert io.headers() == {"Authorization": f"Bearer {FAKE_B}", "x-nokker-turn-class": "standard"}

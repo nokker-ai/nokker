@@ -24,7 +24,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from nokker.byok.context import ByokRoute
+from nokker.byok.context import ByokRoute, halted
 from nokker.byok.guard import BlockedEndpoint, check_endpoint, guarded_client
 from nokker.byok.store import ByokSettings, ByokStore
 from nokker.providers.sokkan import SokkanProvider
@@ -152,6 +152,10 @@ class ByokProvider(SokkanProvider):
                  on_delta: Callable[[str], None] | None = None,
                  on_tool_delta: Callable[[int, str, str, str], None] | None = None,
                  on_reasoning_delta: Callable[[str], None] | None = None):
+        if halted():  # tour arrêté depuis (ou compte effacé) : aucun départ sur la clé de la personne
+            from nokker.core.loop import TurnCancelled  # import local : module du noyau, lourd
+
+            raise TurnCancelled()
         try:
             return super().complete(messages, tools, reasoning=reasoning, session_key=session_key,
                                     max_tokens=max_tokens, on_delta=on_delta, on_tool_delta=on_tool_delta,

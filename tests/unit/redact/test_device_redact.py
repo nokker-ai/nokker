@@ -585,7 +585,7 @@ def test_training_export_keeps_markers_and_never_holds_a_value(tmp_path):
     sink = MemoryTraceSink()
     run([Message("assistant", "Je rappelle ⟦PHONE-1⟧.")], text=text, tenant=TESTER, thread=f"{TESTER}:fil",
         sender="us_aaaaaaaaaaaa", rec=recorder(sink))
-    res = export(source_from(sink.rows), tmp_path, opts(include_eval=True))
+    res = export(source_from(sink.rows, consents={(TESTER, "us_aaaaaaaaaaaa"): True}), tmp_path, opts())  # un testeur : avec son consentement seulement
     blob = (res.path / "calls.jsonl").read_text(encoding="utf-8")
     assert markers.markers_in(json.loads(blob.splitlines()[0])) == markers.markers_in(text)
     assert "[valeur masquée]" not in blob

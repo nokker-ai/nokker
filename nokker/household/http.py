@@ -16,6 +16,7 @@ Session du compte (`us_…`) ; erreurs `{"error": {"code", "message"}}` ; 60 éc
     GET    /v1/household/invitations                    → {invitations} (payeur)
     POST   /v1/household/invitations {email, profile?, attestation?}   → 201 invitation (payeur)
     DELETE /v1/household/invitations/{iv}               → {revoked} (payeur)
+    POST   /v1/household/invitations/{iv}/resend        → invitation (payeur ; 3 renvois au plus, 409 mail_limit)
     GET    /v1/household/invitations/received           → {invitations} (adressées à moi)
     POST   /v1/household/invitations/{iv}/accept|decline
     DELETE /v1/household/members/{us}                   → {removed} (payeur ; ou soi-même, adulte)
@@ -146,6 +147,8 @@ def _dispatch(hh: Household, h: Any, method: str, parts: list[str], a: Any) -> t
             return 200, hh.received(a)
         if n == 2 and method == "DELETE":
             return 200, hh.revoke_invite(a, parts[1])
+        if n == 3 and method == "POST" and parts[2] == "resend":
+            return 200, hh.resend_invite(a, parts[1], str(_body(h).get("lang") or ""))
         if n == 3 and method == "POST" and parts[2] == "accept":
             return 200, hh.accept(a, parts[1])
         if n == 3 and method == "POST" and parts[2] == "decline":

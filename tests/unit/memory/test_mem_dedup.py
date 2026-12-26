@@ -205,12 +205,11 @@ def test_long_note_answers_already_noted_for_an_active_equivalent():
     from tests.unit.memory.test_long_note import Env, args
 
     env = Env()
-    first = env.call(args())
-    nid = first.content.split(" : ")[1].split(" ")[0]
-    env.decide(nid, True)
+    first = env.call(args())  # écrite tout de suite (06.12 : plus de quarantaine pour la note du compte)
+    assert not first.is_error and len(env.notes()) == 1
     again = env.call(args(text="préfère des réponses courtes sans emoji"))
     assert not again.is_error and again.content.startswith("déjà noté : feedback-")
-    assert env.held() == []  # la première est approuvée, rien de neuf en attente
+    assert len(env.notes()) == 1  # rien de neuf
     assert LN.ALREADY in LN.ALL_MODEL_TEXTS and USER_PROJECT == "u-local"
 
 
@@ -339,28 +338,21 @@ def test_b5_replaces_refusals_say_nothing_was_noted(tmp_path):
 
 
 def test_b5_long_note_refusals_and_pending_are_explicit():
-    from nokker.tenancy.context import tenant_scope
-    from tests.unit.memory.test_long_note import FAKE_KEY, QUOTE, SAID, TENANT, A, Env, args
+    from tests.unit.memory.test_long_note import FAKE_KEY, QUOTE, SAID, Env, args
 
     env = Env()
     for bad in (args(kind="souhait"), args(title=""), args(quote="des mots jamais dits")):
         r = env.call(bad)
         assert r.is_error and r.content.endswith(f" — {LN.NOT_WRITTEN}"), r.content
-    env.threads["th_x"] = A
-    env.pending.account_of_thread = lambda tid: None if tid == "th_x" else A
-    r = env.call(args(), tid="th_x")
-    assert r.is_error and r.content == f"pas de compte pour ce fil — {LN.NOT_WRITTEN}"
-    env.pending.account_of_thread = lambda tid: env.threads.get(tid)
     secret = env.call(args(text=f"Préfère des réponses courtes, clé {FAKE_KEY}"), said=SAID)
     assert not secret.is_error and secret.content.endswith(f" — {LN.SCRUBBED}")
-    assert "pas encore en mémoire" in secret.content
-    with tenant_scope(TENANT[A]):
-        assert FAKE_KEY not in env.store.list_pending(A)[0].text
+    assert "Apprentissage → Mémoire" in secret.content
+    assert all(FAKE_KEY not in n["text"] for n in env.notes())
 
     def broken(*a, **k):
         raise RuntimeError("magasin en panne")
 
-    env.store.put_pending = broken
+    env.w.svc.write = broken
     r = env.call(args(text="Préfère les réponses en anglais", quote=QUOTE))
     assert r.is_error and r.content == f"{LN.STORAGE_ERROR} — {LN.NOT_WRITTEN}"
 
@@ -400,7 +392,7 @@ def test_b5_long_note_never_echoes_the_removed_secret():
     bad = env.call(args(text=f"{FAKE_KEY} " + "x" * 1500), said=SAID)
     assert bad.is_error and FAKE_KEY not in bad.content
     with tenant_scope(TENANT[A]):
-        assert all(FAKE_KEY not in n.text and FAKE_KEY not in n.title for n in env.store.list_pending(A))
+        assert all(FAKE_KEY not in n["text"] and FAKE_KEY not in n["title"] for n in env.notes())
 
 
 def test_user_note_without_session_and_without_quote_goes_to_quarantine_not_refusal(tmp_path):

@@ -117,4 +117,5 @@ filterwarnings = [
 ]
 markers = [
   "integration: nécessite un service réel (Postgres, MCP, Router…) ; non exécuté par CI par défaut.",
+  "http_sink: jugé contre reçu — serveur HTTP LOCAL (127.0.0.1, sans réseau) ; à rejouer à chaque changement de httpx dans le lock (`pytest -m http_sink`).",
 ]

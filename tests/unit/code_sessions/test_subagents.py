@@ -22,7 +22,7 @@ from nokker.code_sessions.service import NO_SESSION, CodeSessions
 from nokker.code_sessions.store import MemoryCodeStore
 from nokker.core.loop import Kernel
 from nokker.core.ports import ToolContext
-from nokker.core.turn import Decision, Gate, InputCheck, Message, Tier, ToolCall, Turn, TurnInput, Verdict
+from nokker.core.turn import Decision, Effect, Gate, InputCheck, Message, Tier, ToolCall, Turn, TurnInput, Verdict
 from nokker.tenancy.context import tenant_scope
 from nokker.tools.registry import Registry
 from tests.unit.code_sessions.conftest import code_block
@@ -61,7 +61,23 @@ class GitPods:
                 self.cwd, self.sub_path, self.labels = cwd, sub_path, labels
                 self.root = os.path.realpath(os.path.join(pods.workspace_root, sub_path))
                 self.ran: list[tuple[str, str]] = []
+                self.fresh: list[str] = []  # commandes du noyau en processus neuf (`kubectl exec` direct)
                 self.closed = False
+                self.pod = "pod-" + os.path.basename(self.root)
+                pod = self
+
+                class Kubectl:
+                    """`kubectl exec` direct (processus neuf, jamais `execute`) : l'argv est lancé sur l'hôte, montage
+                    traduit vers la racine de la session, et retour dans la sortie (le pod voit `/workspace`)."""
+
+                    @staticmethod
+                    def exec_argv(name, argv, stdin=False):
+                        assert name == pod.pod
+                        pod.fresh.append(argv[-1])
+                        back = f"sed -e 's|{pod.root}|{pod.mount}|g'"
+                        return [*argv[:-1], f'{{ {pod._host(argv[-1])}\n}} 2>&1 | {back}; exit "${{PIPESTATUS[0]}}"']
+
+                self.kubectl = Kubectl()
                 pods.pods.append(self)
 
             def real(self, path):
@@ -190,6 +206,9 @@ def test_child_works_in_the_session_sandbox_and_its_worktree(make, pods):
     session_pods = [p for p in pods.pods if p.sub_path.endswith(s["id"])]
     assert len(session_pods) == 1 and not session_pods[0].closed
     assert (wt["path"], "pwd") in session_pods[0].ran
+    # finalisation du worktree : processus neuf (`kubectl exec`), jamais le shell persistant du bac
+    assert any("status --porcelain" in c for c in session_pods[0].fresh)
+    assert not any("status --porcelain" in c or "rev-list" in c for _, c in session_pods[0].ran)
     child_msgs = [x for x in k.store.turns if x.thread_id == child["thread_id"]]
     assert child_msgs and child_msgs[0].sender == ANA
     seen = json.dumps([m.content for x in child_msgs for m in x.messages], ensure_ascii=False)
@@ -199,17 +218,23 @@ def test_child_works_in_the_session_sandbox_and_its_worktree(make, pods):
     assert started and all(p["_audience"] == [ANA] and p["_tenant"] == TA for _, p in events)
 
 
-def test_isolation_required_for_an_isolated_delegate(make):
-    """`isolate: true` (effet WRITE) ne retombe JAMAIS sur le dossier de la session quand un worktree est impossible
-    (pas de dépôt git) : refus, l'enfant ne part pas."""
+def test_a_sandboxed_session_without_a_repo_runs_the_child_in_the_session_folder_instead_of_refusing(make):
+    """06.12 (QA, prod) : session de code du cloud SANS dépôt, « écris poeme.md » : le delegate (`isolate` vrai par défaut) était REFUSÉ
+    faute de worktree, puis relancé `isolate: false` = carte FORTE impossible à approuver. Le bac à sable de la session est l'unité
+    d'isolation : sans git, l'enfant travaille dans le dossier de la session (note au modèle), WRITE tracé, aucune carte forte ; ses
+    propres appels d'outil repassent par les portes de la voix."""
+    from nokker.code_sessions import subagents
+
     svc = make()
     svc.cloner = lambda *a, **k: None
     f = Factory()
     svc.kernel_factory, svc.parent_registry = f, lambda: Registry(sources=[svc.tools()])
     s, thread = _open(svc, repo=None, mode="auto")
+    assert subagents._delegate_effect({"tasks": [], "isolate": True}) is Effect.WRITE
+    assert subagents._delegate_effect({"tasks": [], "isolate": False}) is Effect.WRITE
     with tenant_scope(TA):
-        r = svc.subagent_tools().call("delegate", {"tasks": [{"goal": "g"}], "isolate": True}, _ctx(thread))
-    assert r.is_error and "isolate=false" in r.content and f.kernels == []
+        r = svc.subagent_tools().call("delegate", {"tasks": [{"goal": "écris poeme.md"}], "isolate": True}, _ctx(thread))
+    assert not r.is_error and f.kernels  # l'enfant PART, dans le dossier de la session
 
 
 def test_child_inherits_the_session_gates(make):
@@ -293,6 +318,31 @@ def test_close_cancels_and_cleans_the_children(make):
         release.set()
 
 
+def test_empty_child_worktree_removed_by_a_fresh_process(make, pods):
+    """Kubernetes : le worktree d'un enfant est CRÉÉ, puis (l'enfant n'a rien fait) inspecté et RETIRÉ par des processus
+    neufs (`kubectl exec` direct), jamais par le shell persistant du bac ; la branche part avec lui."""
+    svc = make()
+    s, thread = _open(svc, mode="auto")
+    root = os.path.join(pods.workspace_root, TA, ANA, s["id"])
+    script = [Message("assistant", tool_calls=[ToolCall(id="d1", name="delegate", arguments={
+                  "tasks": [{"goal": "regarde"}], "isolate": True})]),
+              Message("assistant", "rien à faire"), Message("assistant", "fait")]
+    k = _kernel(svc, script)
+    with tenant_scope(TA):
+        t = k.run_turn(TurnInput(thread, "délègue", sender=ANA))
+    [child] = json.loads(_result(t, "delegate"))
+    wt = child["worktree"]
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (0, False, False), wt
+    assert not os.path.exists(os.path.join(root, wt["path"][len("/workspace/"):]))
+    branches = subprocess.run(["git", "-C", root, "branch"], capture_output=True, text=True).stdout
+    assert wt["branch"] not in branches
+    [pod] = [p for p in pods.pods if p.sub_path.endswith(s["id"])]
+    for part in ("pwd -P", "--show-toplevel", "rev-parse HEAD", "info/exclude", "mkdir -p", "worktree add",
+                 "rev-list", "status --porcelain", "worktree remove", "branch -D"):
+        assert any(part in c for c in pod.fresh) and not any(part in c for _, c in pod.ran), part
+    assert ".nokker/" in open(os.path.join(root, ".git", "info", "exclude"), encoding="utf-8").read()
+
+
 def test_purge_removes_the_worktrees_with_the_workspace(make, pods):
     svc = make()
     s, thread = _open(svc, mode="auto")
@@ -371,3 +421,51 @@ def test_shared_env_never_moves_or_closes_the_parent_sandbox():
     env.execute("cd sub")
     assert env.cwd == "/workspace/.nokker/worktrees/a/sub" and inner.cwd == "/workspace"
     env.cleanup()
+
+
+def test_opening_a_code_session_titles_only_its_own_thread_never_another_one(make):
+    """Dev 06.12 : ouvrir une session de code ne doit JAMAIS changer le titre d'un AUTRE fil (6 fils web titrés « session de code »).
+    Le titre provisoire n'est posé que sur le fil de la session (`cs_…`) ; les fils existants gardent le leur."""
+    from nokker.bubbles.hub import SESSION_TITLE_PLACEHOLDER, BubbleHub
+    from nokker.threads.memory import InMemoryThreads
+
+    from nokker.bubbles.memory import InMemoryBubbles
+
+    hub = BubbleHub(threads=InMemoryThreads(), bubbles=InMemoryBubbles(), publish=None)
+    svc = make()
+    svc.hub = hub
+    with tenant_scope(TA):
+        others = [hub.ensure_thread_for_turn(f"{TA}:th_{i}", ANA, t) for i, t in enumerate(["Mon dossier", "Vacances", "Infra"])]
+    s, thread = _open(svc, repo=None, mode="auto")
+    with tenant_scope(TA):
+        assert hub.threads.get(thread).title.startswith(SESSION_TITLE_PLACEHOLDER)
+        assert [hub.threads.get(t.id).title for t in others] == ["Mon dossier", "Vacances", "Infra"]
+        # le premier vrai message du fil de session le titre ; les autres fils ne bougent toujours pas
+        hub.ensure_thread_for_turn(thread, ANA, "Écris poeme.md")
+        assert hub.threads.get(thread).title == "Écris poeme.md"
+        assert [hub.threads.get(t.id).title for t in others] == ["Mon dossier", "Vacances", "Infra"]
+
+
+def test_reading_the_plan_from_the_page_never_raises_a_card(make):
+    """QA 06.12 : l'affichage d'une page de session appelait `POST /v1/code/sessions/<cs>/tools/call {name: todo}` ; la voix cloud n'a pas
+    `todo`, l'appel direct le prenait pour une écriture (carte « accept_edits_write » à chaque affichage). La lecture du plan ne passe plus
+    par les portes du noyau : aucune carte, le plan de la session est rendu."""
+    from nokker.code_sessions import http as code_http
+
+    svc = make()
+    s, thread = _open(svc, repo=None, mode="accept_edits")
+
+    class H:
+        def _code_tool_call(self, *a, **k):
+            raise AssertionError("la lecture du plan ne passe pas par les portes (donc jamais une carte)")
+
+    with tenant_scope(TA):
+        status, body = code_http._tool_call(svc, H(), s["id"], {"name": "todo", "arguments": {}}, ANA)
+    assert status == 200 and body is not None
+    with tenant_scope(TA):
+        try:
+            code_http._tool_call(svc, H(), s["id"], {"name": "todo", "arguments": {"todos": [{"id": "1"}]}}, ANA)
+        except Exception as e:  # noqa: BLE001
+            assert "lecture seule" in str(e)  # écrire le plan reste au modèle (refus d'avant, inchangé)
+        else:
+            raise AssertionError("écrire le plan hors tour doit rester refusé")

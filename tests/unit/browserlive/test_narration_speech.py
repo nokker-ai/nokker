@@ -26,8 +26,19 @@ TIMED = {"audio": "QUJD", "mime": "audio/mpeg", "words": ["Ici"], "wtimes": [0],
 
 
 class FakeSpeech:
+    """Double du service de voix : même interface que `nokker.voice.web.WebSpeech` pour ce que la route appelle (`check_class`,
+    `class_tag`, `timed`). `refuse_class` : la garde de classe de la voix refuse le texte (403 `speech_class_refused`)."""
+
     def __init__(self):
-        self.calls, self.fail = [], None
+        self.calls, self.fail, self.refuse_class, self.tag, self.checked = [], None, False, "", []
+
+    def check_class(self, thread_id, reply, spoken="", *, fixed=False):
+        self.checked.append(reply)
+        if self.refuse_class and not fixed:
+            raise voice_web.SpeechError(403, voice_web.REFUSED_CODE)
+
+    def class_tag(self, thread_id):
+        return self.tag
 
     def timed(self, **kw):
         self.calls.append(kw)
@@ -154,3 +165,25 @@ def test_lokkal_machine_only(speech, tmp_path):
     finally:
         httpd.shutdown()
         live_mod.configure(None)
+
+
+def test_class_refusal_is_403_before_the_cache_and_before_any_provider_call(srv, speech):
+    """La garde de classe de la voix passe AVANT le cache et le fournisseur : un texte refusé ne part pas, et un audio déjà
+    synthétisé (sous une autre classe) ne ressort pas pour lui."""
+    port, lv = srv
+    s = _with_points(lv)
+    assert req(port, "POST", _url(s, 41), "tok-a", {"lang": "fr"})[0] == 200 and len(speech.calls) == 1  # mis en cache
+    speech.refuse_class = True
+    st, _, raw = req(port, "POST", _url(s, 41), "tok-a", {"lang": "fr"})
+    assert st == 403 and json.loads(raw)["error"]["code"] == voice_web.REFUSED_CODE
+    assert len(speech.calls) == 1  # aucun nouvel appel fournisseur, et le cache n'a pas servi
+    assert speech.checked[-1] == "Ici, le bouton pour réserver la chambre."  # la garde a vu le texte du noyau, pas celui du client
+
+
+def test_cache_key_carries_the_class_tag(srv, speech):
+    port, lv = srv
+    s = _with_points(lv)
+    assert req(port, "POST", _url(s, 41), "tok-a", {"lang": "fr"})[0] == 200
+    speech.tag = "confidential"  # autre classe : autre entrée de cache, nouvelle synthèse
+    assert req(port, "POST", _url(s, 41), "tok-a", {"lang": "fr"})[0] == 200
+    assert len(speech.calls) == 2

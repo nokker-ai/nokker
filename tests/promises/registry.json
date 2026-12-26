@@ -1,0 +1,384 @@
+[
+ {
+  "check": "tests/unit/tools/test_checkpoints_turns.py::test_a_point_taken_before_a_write_is_linked_to_its_turn_and_announced",
+  "claimed": "live",
+  "fragments": [
+   "takes a restore point before every write so you can roll back"
+  ],
+  "id": "P-CODE-1",
+  "phrase": "« takes a restore point before every write so you can roll back »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/tools/test_delegate.py::test_vrai_git_bout_en_bout_avec_delegate",
+  "claimed": "live",
+  "fragments": [
+   "delegates to sub-agents in separate git worktrees"
+  ],
+  "id": "P-CODE-2",
+  "phrase": "« delegates to sub-agents in separate git worktrees »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/tools/test_ssh.py::test_prod_write_needs_a_strong_card_in_every_mode_and_always_does_not_lift_it",
+  "claimed": "live",
+  "fragments": [
+   "any change on `prod` needs a strong card"
+  ],
+  "id": "P-OPS-1",
+  "phrase": "« any change on `prod` needs a strong card »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/test_stream_scrub.py::test_ssh_key_itself_never_leaves_even_split_finely",
+  "claimed": "live",
+  "fragments": [
+   "ssh keys come from a local vault",
+   "and never reach the model"
+  ],
+  "id": "P-OPS-2",
+  "phrase": "« ssh keys come from a local vault… and never reach the model »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/ledger/test_audit.py::test_modified_entry_is_detected",
+  "claimed": "live",
+  "fragments": [
+   "chained audit journal you can verify"
+  ],
+  "id": "P-OPS-3",
+  "phrase": "« chained audit journal you can verify »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/tools/test_packs.py::test_install_copies_skills_and_proposes_agents_without_arming",
+  "claimed": "live",
+  "fragments": [
+   "A session proposes an agent as a card; you create it and you arm it"
+  ],
+  "id": "P-AGT-1",
+  "phrase": "« A session proposes an agent as a card; you create it and you arm it »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/memory/test_account_memory_acceptance.py::test_session_one_says_who_they_are_session_two_recalls_without_any_approval",
+  "claimed": "live",
+  "fragments": [
+   "the agent writes down the rules and corrections you give it",
+   "recalls them by relevance"
+  ],
+  "id": "P-MEM-1",
+  "phrase": "« the agent writes down the rules and corrections you give it… recalls them by relevance »",
+  "scope": "both",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/memory/test_values_capture.py::test_a_replaced_value_is_archived_with_its_link_and_only_the_final_one_is_recalled",
+  "claimed": "live",
+  "fragments": [
+   "nothing is erased"
+  ],
+  "id": "P-MEM-2",
+  "phrase": "« nothing is erased »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/approvals/test_device_cosign.py::test_a_strong_device_confirms_a_pending_device_of_the_same_account_and_it_then_decides",
+  "claimed": "rolling_out",
+  "fragments": [
+   "Strong cards",
+   "are signed on your phone: with a passkey",
+   "or in the Telegram Mini App"
+  ],
+  "id": "P-APR-1",
+  "phrase": "« Strong cards… are signed on your phone: with a passkey… or in the Telegram Mini App »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/test_relayed_connectors.py::test_end_to_end_card_then_relay_and_the_credential_never_reaches_the_machine",
+  "claimed": "rolling_out",
+  "fragments": [
+   "a connector you set up on nokker.ai (mail, calendar) works from your machine too, and its credentials stay on nokker.ai"
+  ],
+  "id": "P-WEB-1",
+  "phrase": "« a connector you set up on nokker.ai (mail, calendar) works from your machine too, and its credentials stay on nokker.ai »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/test_handoffs.py::test_choose_the_machine_that_has_it_then_the_least_loaded_then_waits",
+  "claimed": "rolling_out",
+  "fragments": [
+   "a web session that needs it hands the task over to a session on your machine"
+  ],
+  "id": "P-WEB-2",
+  "phrase": "« a web session that needs it hands the task over to a session on your machine »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/test_placement.py::test_ram_first_then_relative_cpu_then_active_turns_then_a_stable_order",
+  "claimed": "rolling_out",
+  "fragments": [
+   "agent runs go to the least loaded machine that has what they need"
+  ],
+  "id": "P-MCH-1",
+  "phrase": "« agent runs go to the least loaded machine that has what they need »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/ledger/test_turn_cost.py::test_turn_cost_tokens_and_eur_cost_per_model",
+  "claimed": "live",
+  "fragments": [
+   "every turn shows its tokens and cost"
+  ],
+  "id": "P-MDL-1",
+  "phrase": "« every turn shows its tokens and cost »",
+  "scope": "both",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/qa/test_review_forced_conclusion.py::test_max_calls_conclusion_is_reviewed_and_remarks_are_visible_without_a_second_round",
+  "claimed": "live",
+  "fragments": [
+   "a reviewer reads the diff before a coding turn says it is done"
+  ],
+  "id": "P-MDL-2",
+  "phrase": "« a reviewer reads the diff before a coding turn says it is done »",
+  "scope": "core",
+  "source": "docs/en/README-public.md",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_acceptance_core.py::test_P_PRC_1_solo_quota_is_the_one_the_tarifs_page_announces",
+  "claimed": "live",
+  "fragments": [
+   "Inférence incluse : 40 tours par jour, 200 par semaine"
+  ],
+  "id": "P-PRC-1",
+  "phrase": "« Inférence incluse : 40 tours par jour, 200 par semaine » (Solo)",
+  "scope": "both",
+  "source": "main:site/content/pricing.py",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_acceptance_core.py::test_P_PRC_2_the_family_plans_seat_six_members_payer_included_and_quotas_match_the_page",
+  "claimed": "live",
+  "fragments": [
+   "Jusqu'à 6 membres, payeur compris, chacun avec son compte"
+  ],
+  "id": "P-PRC-2",
+  "phrase": "« Jusqu'à 6 membres, payeur compris, chacun avec son compte » (Famille)",
+  "scope": "core",
+  "source": "main:site/content/pricing.py",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/household/test_quota_kernel.py::test_soft_mode_counts_and_warns_once_but_never_cuts",
+  "claimed": "live",
+  "fragments": [
+   "Un plafond par membre, affiché, avec avertissement"
+  ],
+  "id": "P-PRC-3",
+  "phrase": "« Un plafond par membre, affiché, avec avertissement »",
+  "scope": "core",
+  "source": "main:site/content/pricing.py",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/unit/memory/test_account_memory_acceptance.py::test_private_note_stays_private_household_note_is_shared",
+  "claimed": "live",
+  "fragments": [
+   "Mémoire du foyer commune ; la mémoire de chacun reste à lui"
+  ],
+  "id": "P-PRC-4",
+  "phrase": "« Mémoire du foyer commune ; la mémoire de chacun reste à lui »",
+  "scope": "core",
+  "source": "main:site/content/pricing.py",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": null,
+  "claimed": "rolling_out",
+  "fragments": [
+   "mail",
+   "connector"
+  ],
+  "id": "P-MAIL-1",
+  "phrase": "« mail… connector » (résumé des mails, carte d'envoi)",
+  "scope": "beta",
+  "source": "docs/en/README-public.md",
+  "state": "untestable",
+  "untestable": "exige une boîte joignable (993 d'une boîte de test ouvert à la sortie de la bêta, décision du responsable)"
+ },
+ {
+  "check": null,
+  "claimed": "live",
+  "fragments": [
+   "Frapper pour appeler"
+  ],
+  "id": "P-VOX-1",
+  "phrase": "« Frapper pour appeler » (voix)",
+  "scope": "beta",
+  "source": "?",
+  "state": "untestable",
+  "untestable": "pas de micro dans l'agent QA"
+ },
+ {
+  "check": null,
+  "claimed": "live",
+  "fragments": [
+   "your calendar (read and write, or a read-only link)"
+  ],
+  "id": "P-CAL-1",
+  "phrase": "« your calendar (read and write, or a read-only link) »",
+  "scope": "beta",
+  "source": "main:site/content/how_it_works.py",
+  "state": "untestable",
+  "untestable": "pas de serveur CalDAV de test"
+ },
+ {
+  "check": "tests/integration/test_migrations_017_erase_pending_pg.py::test_pending_deletions_returns_every_confirmed_request_whatever_its_age_in_request_order",
+  "claimed": "live",
+  "fragments": [
+   "have your account erased: it is done within 24 hours, after a confirmation on your device"
+  ],
+  "id": "P-DEL-1",
+  "phrase": "« have your account erased: it is done within 24 hours, after a confirmation on your device »",
+  "scope": "both",
+  "source": "main:site/content/how_it_works.py",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "rolling_out",
+  "fragments": [
+   "Everyone gets their own space, profiles made for kids (opening household by household during the beta), the family calendar and papers in one place"
+  ],
+  "id": "P-HOME-1",
+  "phrase": "« Everyone gets their own space, profiles made for kids (opening household by household during the beta), the family calendar and papers in one place »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "live",
+  "fragments": [
+   "the payment agent pays with its own prepaid card, after your face or your fingerprint"
+  ],
+  "id": "P-HOME-2",
+  "phrase": "« the payment agent pays with its own prepaid card, after your face or your fingerprint »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "live",
+  "fragments": [
+   "It also works while you're away, and tells you when it's done"
+  ],
+  "id": "P-HOME-3",
+  "phrase": "« It also works while you're away, and tells you when it's done »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "live",
+  "fragments": [
+   "A photo of the schedule becomes the family calendar, and everyone sees their part"
+  ],
+  "id": "P-HOME-4",
+  "phrase": "« A photo of the schedule becomes the family calendar, and everyone sees their part »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "live",
+  "fragments": [
+   "A QR bill becomes a due date and a reminder, without retyping a thing"
+  ],
+  "id": "P-HOME-5",
+  "phrase": "« A QR bill becomes a due date and a reminder, without retyping a thing »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": "tests/promises/test_beta_flags.py::test_a_promise_that_needs_a_flag_is_held_in_the_beta_or_is_announced_rolling_out",
+  "claimed": "live",
+  "fragments": [
+   "Pick a task, read what changes, run the tests. Green, or back to where you were"
+  ],
+  "id": "P-HOME-6",
+  "phrase": "« Pick a task, read what changes, run the tests. Green, or back to where you were »",
+  "scope": "both",
+  "source": "main:site/html/index.html",
+  "state": "checked",
+  "untestable": null
+ },
+ {
+  "check": null,
+  "claimed": "live",
+  "fragments": [
+   "Knock three times, ask your question: it answers, with subtitles"
+  ],
+  "id": "P-HOME-7",
+  "phrase": "« Knock three times, ask your question: it answers, with subtitles »",
+  "scope": "beta",
+  "source": "main:site/html/index.html",
+  "state": "untestable",
+  "untestable": "voix d'entrée (micro) : pas de micro dans l'agent QA ; la synthèse vocale (tts) est allumée en bêta, la saisie vocale est un réglage éteint par défaut ; à lever par : qa avec un micro de test"
+ }
+]

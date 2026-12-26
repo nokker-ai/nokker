@@ -1,0 +1,84 @@
+# Variante activable (docs/EGRESS-SECRETS.md §9) : le service `egress` tourne avec l'image du NOYAU
+# (`python -m nokker.egress serve`) au lieu de `sandboxd/egress.py`. Elle garde ce que fait l'actuel (plages privées
+# refusées, hôtes ssh déclarés : `ssh_run` marche pareil) et ajoute l'injection des secrets à la sortie.
+# Le défaut ne change pas : sans ce fichier, rien n'est différent.
+#
+#   docker compose -p <projet> --env-file .env -f docker-compose.yml -f docker-compose.egress-nokker.yml up -d
+#
+# Pour l'injection elle-même, il reste à passer `local.code.egress_secrets.enabled: true` (+ `secrets:`) dans
+# config/config.yaml, avec `control_key_file: /run/secrets/egress-control-key`. Sans cela le proxy relaie comme avant.
+# Retour arrière : relancer sans ce fichier (le volume egress-ca est gardé).
+#
+# Prérequis : NOKKER_EGRESS_CONTROL_KEY dans .env et state/egress-control.key (install.sh pose les deux), image du noyau avec
+# `sh` (ménage des droits des volumes).
+
+secrets:
+  # Clé du canal de contrôle (:3129), montée en fichier dans egress ET core, jamais en variable.
+  # `file:` et non `environment:` : un service en lecture seule (egress) n'accepte QUE `file` comme source de secret.
+  # state/egress-control.key (0400, écrit par install.sh depuis NOKKER_EGRESS_CONTROL_KEY du .env).
+  egress-control-key:
+    file: ${NOKKER_STATE_DIR:?NOKKER_STATE_DIR absent du .env}/egress-control.key
+
+volumes:
+  egress-ca:       # ca.key (0600) + ca.crt de l'AC du proxy : egress SEUL
+  egress-ca-pub:   # ca.crt seul (copie publique) : lu par core en lecture seule
+
+services:
+  # Un volume nommé naît à root : on donne les deux dossiers à l'utilisateur (uid:gid de l'installation) avant egress.
+  egress-ca-init:
+    image: ${NOKKER_IMAGE:-ghcr.io/nokker-ai/nokker}:${NOKKER_VERSION:?NOKKER_VERSION absent du .env}-lokkal
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    user: "0:0"
+    read_only: true
+    entrypoint: ["sh", "-c", "chown ${NOKKER_UID:?}:${NOKKER_GID:?} /ca /pub && chmod 700 /ca && chmod 755 /pub"]
+    volumes:
+      - egress-ca:/ca
+      - egress-ca-pub:/pub
+    network_mode: none
+    mem_limit: 32m
+
+  egress:
+    image: ${NOKKER_IMAGE:-ghcr.io/nokker-ai/nokker}:${NOKKER_VERSION:?NOKKER_VERSION absent du .env}-lokkal
+    entrypoint: ["python3", "-m", "nokker.egress", "serve"]
+    command: []
+    init: true
+    user: "${NOKKER_UID:?}:${NOKKER_GID:?}"
+    read_only: true
+    tmpfs: [/tmp]
+    depends_on:
+      egress-ca-init: {condition: service_completed_successfully}
+    environment:
+      LISTEN_PORT: "3128"          # proxy de sortie : les bacs à sable (réseau sandbox) et core (réseau coreout)
+      CONTROL_PORT: "3129"         # contrôle : core seul (clé partagée) ; vu aussi du réseau sandbox, mais sans la clé
+      NOKKER_EGRESS_CA_DIR: /var/lib/nokker-egress/ca
+      NOKKER_EGRESS_CA_PUBLIC_DIR: /var/lib/nokker-egress/ca-pub
+      NOKKER_EGRESS_CONTROL_KEY_FILE: /run/secrets/egress-control-key
+      NOKKER_EGRESS_SSH_HOSTS: /etc/nokker/egress/ssh-hosts.json
+      # Jamais NOKKER_EGRESS_PINS ni NOKKER_EGRESS_UPSTREAM_CA ici (tests seulement).
+    secrets: [egress-control-key]
+    volumes:
+      # state/egress/ssh-hosts.json (écrit par le noyau, 0640) : TOUJOURS en lecture seule (hérité du compose de base,
+      # redit ici pour qu'aucune surcharge ne l'enlève) ; lu par le groupe de l'utilisateur.
+      - ${NOKKER_STATE_DIR:?}/egress:/etc/nokker/egress:ro
+      - egress-ca:/var/lib/nokker-egress/ca
+      - egress-ca-pub:/var/lib/nokker-egress/ca-pub
+    group_add: ["${NOKKER_GID:?}"]
+    networks: [sandbox, coreout, outbound]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket;socket.create_connection(('127.0.0.1',3129),2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    mem_limit: 128m
+
+  core:
+    depends_on:
+      egress: {condition: service_healthy}
+    secrets: [egress-control-key]
+    volumes:
+      # Certificat PUBLIC de l'AC (`ca_cert: /etc/nokker/egress/ca.crt`) : le volume ne contient que lui, jamais ca.key.
+      - egress-ca-pub:/etc/nokker/egress:ro

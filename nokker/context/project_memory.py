@@ -282,6 +282,11 @@ def parse(text: str) -> tuple[dict[str, Any], str]:
     return fields, text[end + 5:].strip()
 
 
+def _one_line(text: object) -> str:
+    """Texte d'une note pour le message système : une seule ligne, chevrons neutralisés (‹ ›)."""
+    return " ".join(str(text or "").split()).replace("<", "‹").replace(">", "›")
+
+
 @dataclass
 class Section:
     name: str
@@ -737,7 +742,9 @@ class ProjectMemory:
         durable.sort(key=lambda n: (n.scope != "user", n.kind != "rule"))  # tri stable : récents d'abord par groupe
         lines, used = [], 0
         for n in durable:
-            line = f"- [{n.name}] ({n.kind}, {'tous projets' if n.scope == 'user' else 'projet'}) {n.title} : {n.text}"
+            # Une note est une ligne de cette liste : sauts de ligne et chevrons neutralisés.
+            line = (f"- [{_one_line(n.name)}] ({n.kind}, {'tous projets' if n.scope == 'user' else 'projet'}) "
+                    f"{_one_line(n.title)} : {_one_line(n.text)}")
             line = line if len(line) <= 300 else line[:297].rstrip() + "…"
             if used + len(line) + 1 > room // 2:
                 skipped += 1

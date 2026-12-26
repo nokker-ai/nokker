@@ -42,7 +42,7 @@ FORBIDDEN_RULES = frozenset({
     "permissions:go_sandbox_only",
     "permissions:hardline",
 })
-FORBIDDEN_TOOLS = frozenset({"ssh_trust"})  # premier contact : une carte par clé d'hôte
+FORBIDDEN_TOOLS = frozenset({"ssh_trust", "ssh_session_open"})  # premier contact : une carte par clé d'hôte
 
 
 def forbidden(card: Approval) -> bool:

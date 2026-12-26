@@ -355,6 +355,7 @@ def test_wrong_machine_and_wrong_account(world):
 
 def test_expired_challenge_and_expired_card(world):
     w = world
+    w.worker.relay_ttl_s = 3600.0  # défi plus court que la carte (défaut : 24 h)
     aid = _deposit(w)
     proof = w.sign(aid)
     w.decide(aid, "approve", proof)
@@ -541,3 +542,110 @@ def test_local_approvals_list_says_which_strong_cards_went_to_the_phone(tmp_path
         assert listed() == {strong.id: True, standard.id: False}
     finally:
         httpd.shutdown()
+
+
+# ═════════════════════ durée du défi, cartes standard (volet Lokkal) ═════════════════════
+
+
+def test_ttl_default_is_24h_and_parsed_setting_is_clamped(world):
+    from nokker.local.remote_approvals import RELAY_TTL_S, parse_relay_ttl
+
+    assert RELAY_TTL_S == 86400.0 and world.worker.relay_ttl_s == 86400.0
+    assert parse_relay_ttl(None) == (86400.0, None)
+    assert parse_relay_ttl(7200) == (7200.0, None) and parse_relay_ttl(7200.5) == (7200.5, None)
+    assert parse_relay_ttl(5) == (60.0, None) and parse_relay_ttl(10 ** 9) == (86400.0, None)
+    for bad in ("3600", 0, -1, True, False, float("nan"), float("inf"), [1], {}):
+        ttl, warn = parse_relay_ttl(bad)
+        assert ttl == 86400.0 and warn and "remote_approvals_ttl_s" in warn, bad
+
+
+def test_deposit_expiry_is_min_of_ttl_and_card_remaining(world):
+    w = world
+    w.worker.relay_ttl_s = 7200.0
+    aid = _deposit(w)
+    with tenant_scope(INTERNAL_TENANT):
+        card = w.local.get(aid)
+    exp = json.loads(w.remote(aid)["challenge"])["exp"]
+    assert abs(exp - (w.now[0] + 7200.0)) < 1.0 and exp < card.expires_at
+    # carte à 1 h de sa fin, TTL de 24 h : le défi ne dépasse pas la carte
+    w.worker.relay_ttl_s = 86400.0
+    c2 = w.strong_card(command="ls")
+    with tenant_scope(INTERNAL_TENANT):
+        w.local._approvals[c2.id].expires_at = w.now[0] + 3600.0
+    assert w.worker.sync_once() == 1
+    exp2 = json.loads(w.remote(c2.id)["challenge"])["exp"]
+    assert exp2 <= w.now[0] + 3600.0 + 1e-6 and exp2 > w.now[0] + 3500.0
+
+
+def test_card_approved_2h_after_deposit_ok_and_25h_after_expired(world):
+    w = world
+    a1 = _deposit(w)
+    a2 = _deposit(w, command="ls -l")  # deux cartes déposées à t0
+    p1, p2 = w.sign(a1), w.sign(a2)
+    w.now[0] += 2 * 3600  # t0 + 2 h : le défi (24 h) tient encore
+    w.decide(a1, "approve", p1)
+    assert w.worker.poll_once(0) == ["approved"]
+    w.wait_applied(1)
+    w.now[0] += 23 * 3600  # t0 + 25 h : la carte et son défi sont échus
+    w.decide(a2, "approve", p2)
+    assert w.worker.poll_once(0) == ["expired"] and w.local_status(a2) == "expired"
+
+
+def _standard_card(w: World, **args):
+    with tenant_scope(INTERNAL_TENANT):
+        return w.local.request(make_turn(), make_call(**args), make_verdict("standard"), None)
+
+
+def test_standard_cards_not_deposited_by_default(world):
+    w = world
+    _standard_card(w, command="ls /secret")
+    assert w.worker.standard is False and w.worker.sync_once() == 0 and w.notified == []
+    assert w.worker.forwarded(_standard_card(w, command="ls").id) is False
+
+
+def test_standard_card_deposited_with_generic_title_and_no_arguments(world):
+    w = world
+    w.worker.standard = True
+    card = _standard_card(w, command="rm -rf /srv/cible-secrete", path="/srv/cible-secrete")
+    assert w.worker.sync_once() == 1
+    r = w.remote(card.id)
+    assert r["strength"] == "standard" and r["title"] == card.tool_name
+    assert "cible-secrete" not in json.dumps(r) and not r.get("arguments")
+    assert w.notified == [(w.mid, card.id)] and w.worker.forwarded(card.id)
+
+
+def test_standard_card_remote_decision_is_verified_by_the_machine(world):
+    w = world
+    w.worker.standard = True
+    card = _standard_card(w, command="ls")
+    assert w.worker.sync_once() == 1
+    ch = w.remote(card.id)["challenge"]
+    forged = {"device_id": w.device.id, "signature": sign_p1363(w.priv, f"{ch}x.approve".encode())}
+    assert w.decide(card.id, "approve", forged)[0] == 202
+    assert w.worker.poll_once(0) == ["pending"] and w.local_status(card.id) == "pending"  # preuve fausse : refusée
+    soft = {"device_id": w.device.id, "signature": sign_p1363(w.priv, f"{ch}.approve".encode())}
+    assert w.decide(card.id, "approve", soft)[0] == 202  # clé logicielle valide : suffit à une carte standard
+    assert w.worker.poll_once(0) == ["approved"]
+    w.wait_applied(1)
+    assert w.applied == [card.id] and w.local_status(card.id) == "executed"
+
+
+def test_strong_card_unchanged_with_standard_on_and_software_key_still_refused(world):
+    w = world
+    w.worker.standard = True
+    aid = _deposit(w, command="rm x", path="/srv/a")
+    r = w.remote(aid)
+    assert r["strength"] == "strong" and r["title"].startswith("infra_lvextend : ")  # titre détaillé inchangé
+    ch = r["challenge"]
+    soft = {"device_id": w.device.id, "signature": sign_p1363(w.priv, f"{ch}.approve".encode())}
+    assert w.decide(aid, "approve", soft)[0] == 202
+    assert w.worker.poll_once(0) == ["pending"] and w.local_status(aid) == "pending"
+
+
+def test_local_only_card_never_deposited_even_standard(world):
+    w = world
+    w.worker.standard = True
+    w.worker.local_only = lambda a: True
+    _standard_card(w, command="ls")
+    w.strong_card(command="pay")
+    assert w.worker.sync_once() == 0 and w.notified == []

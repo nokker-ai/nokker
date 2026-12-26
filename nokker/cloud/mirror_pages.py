@@ -33,6 +33,8 @@ import threading
 from datetime import UTC, datetime
 from typing import Any
 
+from nokker.pages.sanitize import inert_page
+
 MAX_PAGE_BYTES = 5 * 1024 * 1024  # = nokker/pages/store.py::MAX_BYTES (une version)
 MAX_PUT_BYTES = 8 * 1024 * 1024  # corps JSON d'une copie (base64 d'une page de 5 Mio, et ses champs)
 DEFAULT_QUOTA_BYTES = 50 * 1024 * 1024  # par compte, toutes machines (`cloud_link.mirror_pages_quota_mb`)
@@ -178,7 +180,9 @@ def push_page(store: Any, tenant: str, machine: str, page_id: str, body: Any, qu
         if not (isinstance(pub, dict) and _SHA256.match(str(pub.get("id_sha256") or ""))
                 and isinstance(pub.get("index"), bool) and pub.get("version") == version):
             return _err(400, "bad_page", "public : {id_sha256, index, version de CETTE copie} ou null")
-        if not public_allowed:
+        from nokker.pages.store import has_password_field
+
+        if not public_allowed or has_password_field(html):  # page à mot de passe : copie privée seulement
             pub = None
     row = {"title": str(body.get("title") or "")[:200], "version": version, "size": len(html),
            "sha256": hashlib.sha256(html).hexdigest(), "html": html, "page_updated_at": updated, "mirrored_at": now,
@@ -213,7 +217,7 @@ def copy_for_relay(store: Any, links: Any, mirror_allowed: Any, *, host: str, te
         if r is not None:
             page = {"title": r["title"], "version": r["version"], "sha256": r["sha256"],
                     "mirrored_at": r["mirrored_at"], "banner": banner_text(r["mirrored_at"]),
-                    "html_b64": base64.b64encode(with_banner(bytes(r["html"]), r["mirrored_at"])).decode()}
+                    "html_b64": base64.b64encode(with_banner(inert_page(bytes(r["html"])), r["mirrored_at"])).decode()}
     return {"machine_id": m.id, "name": m.name, "page": page}
 
 
@@ -245,7 +249,7 @@ def public_copy_for_relay(store: Any, links: Any, mirror_allowed: Any, public_al
             return {"moderated": True}
     return {"page": {"title": r["title"], "version": r["version"], "mirrored_at": r["mirrored_at"],
                      "index": bool(r.get("public_index")), "banner": banner_text(r["mirrored_at"]),
-                     "html_b64": base64.b64encode(with_banner(bytes(r["html"]), r["mirrored_at"])).decode()}}
+                     "html_b64": base64.b64encode(with_banner(inert_page(bytes(r["html"])), r["mirrored_at"])).decode()}}
 
 
 class MemoryUsedJti:

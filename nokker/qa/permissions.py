@@ -53,7 +53,7 @@ SANDBOX_GO_TOOLS = frozenset({"terminal", "process_start"})
 LOCAL_STRONG_RULE = "permissions:local_connector_strong"  # boîte mail posée dans Lokkal : envoi, corbeille
 # Bureau (docs/DESKTOP.md §3.1) : une écriture dans une appli est toujours demandée, même en mode `auto` ; seule une
 # règle `allow` (« pour cette session », `desktop_act(<appli>:write)`) la couvre. Envoi et destruction : carte.
-DESKTOP_TOOLS = frozenset({"desktop_act", "desktop_open"})
+DESKTOP_TOOLS = frozenset({"desktop_act", "desktop_open", "desktop_do"})
 _RULE = re.compile(r"^\s*([A-Za-z0-9_.:-]+)\s*(?:\((.*)\))?\s*$")
 _STRICTNESS = {"plan": 3, "default": 2, "accept_edits": 1, "auto": 0}
 MODES = ("default", "accept_edits", "auto", "plan")
@@ -63,6 +63,7 @@ PLAN_TODO_WHY = mt.PERM_PLAN_TODO["fr"]  # figé ; langue du tour : `plan_todo_w
 PLAN_MODE, DENY_RULE, HARDLINE, NO_CODE_SESSION = "plan_mode", "deny_rule", "hardline", "no_code_session"
 # Codes stables des CARTES (`Verdict.code` d'un HITL, puis `reason_code` de la carte) : nommés d'après la CAUSE, posés
 # au même endroit que le texte du motif, jamais déduits de ce texte. Pour les clients seulement (jamais vus du modèle).
+OVER_USER_ASK = "diag_over_user_ask"  # code d'un ALLOW de plancher : option d'opérateur `diag_session.over_user_ask` + fenêtre ouverte
 ASK_MATCHED = "ask_rule"  # une règle `ask` (utilisateur, dépôt ou équipe) couvre l'appel
 DEFAULT_WRITE = "default_write"  # mode default : toute écriture / commande est demandée
 ACCEPT_EDITS_WRITE = "accept_edits_write"  # mode accept_edits : écriture hors fichiers du dossier (commande…)
@@ -71,6 +72,8 @@ RELAYED_CONNECTOR = "relayed_connector"  # connecteur relayé nokker.ai : une ca
 LOCAL_CONNECTOR_STRONG = "local_connector_strong"  # boîte mail de la machine : envoi, corbeille
 RELAYED_STRONG = "relayed_strong"  # tour venu du web : destructif, envoi externe, dépense
 GO_SANDBOX_ONLY = "go_sandbox_only"  # destructif hors du bac à sable : le GO écrit ne suffit pas
+BROWSER_SECRET = "browser_secret"  # geste du navigateur qui écrit ou ouvre un secret : refus (rc.9.47)
+BROWSER_SEND = "browser_send"  # geste qui peut envoyer vers une autre origine / un formulaire : carte forte (rc.9.47)
 _WRITE_ASKED_CODE = {"default": DEFAULT_WRITE, "accept_edits": ACCEPT_EDITS_WRITE}
 
 
@@ -93,13 +96,49 @@ class Rule:
             raise ValueError(f"règle illisible : {text!r} (attendu : outil ou outil(motif))")
         return cls(tool=m.group(1), pattern=(m.group(2) or None))
 
-    def matches(self, call: ToolCall) -> bool:
+    def matches(self, call: ToolCall, *, scope: str = "all") -> bool:
+        """La règle couvre-t-elle l'appel ? `scope` ne change QUE les commandes de shell (`terminal`, `process_start`,
+        `ssh_run`) : « all » (défaut, règles `allow` : une règle écrite pour UNE commande n'en autorise jamais une
+        COMPOSÉE dont une partie n'est pas couverte) : la commande doit être analysable et CHAQUE sous-commande doit
+        correspondre ; « any » (`deny`, `ask`, hooks) : la commande entière ou l'UN de ses morceaux correspond.
+        Voir nokker/qa/command_pieces.py."""
         # Une règle `terminal(…)` couvre aussi la même commande lancée en arrière-plan (lot X6) : mêmes règles.
         if call.name != self.tool and not (self.tool == "terminal" and call.name == "process_start"):
             return False
         if self.pattern is None:
             return True
-        return bool(_subjects(call)) and all(fnmatch.fnmatchcase(s, self.pattern) for s in _subjects(call))
+        subjects = _subjects(call)
+        if not subjects:
+            return False
+        if call.name in _SHELL_TOOLS:
+            return _shell_matches(call.name, subjects[0], self.pattern, scope)
+        return all(fnmatch.fnmatchcase(s, self.pattern) for s in subjects)
+
+
+_SHELL_TOOLS = ("terminal", "process_start", "ssh_run")
+_GLOB = re.compile(r"[*?\[]")
+
+
+def _shell_matches(tool: str, subject: str, pattern: str, scope: str) -> bool:
+    """Motif contre le sujet d'une commande de shell : voir `Rule.matches`. Le sujet d'un `ssh_run` est `hôte:commande`."""
+    from nokker.qa import command_pieces as cp
+
+    prefix, command = "", subject
+    if tool == "ssh_run":
+        prefix, sep, command = subject.partition(":")
+        prefix = prefix + sep
+    if not _GLOB.search(pattern):  # motif SANS joker : la commande exacte que la personne a écrite
+        return subject == pattern
+    if pattern in ("*", prefix + "*"):
+        return True  # « tout » explicite (`terminal(*)`, `ssh_run(web1:*)`) : la personne a voulu toute commande
+    if scope == "any":
+        if fnmatch.fnmatchcase(subject, pattern):
+            return True
+        return any(fnmatch.fnmatchcase(prefix + piece, pattern) for piece in cp.loose_pieces(command))
+    segs = cp.segments(command)
+    if segs is None:
+        return False  # non analysable : jamais couvert par un joker (une carte est demandée)
+    return all(fnmatch.fnmatchcase(prefix + seg, pattern) for seg in segs)
 
 
 def _subjects(call: ToolCall) -> list[str]:
@@ -137,6 +176,9 @@ class LocalPermissions:
     allow: list[Rule] = field(default_factory=list)
     ask: list[Rule] = field(default_factory=list)
     deny: list[Rule] = field(default_factory=list)
+    # Parmi `ask`, celles qui viennent du dépôt (`load` les y fusionne) : ni l'option d'opérateur `over_user_ask` ni rien
+    # d'autre ne les écarte. Les `ask` de l'UTILISATEUR sont donc `ask` moins celles-ci.
+    repo_ask: list[Rule] = field(default_factory=list)
     # Règles `allow` d'une décision « session » (§7.4.3) : pour CE fil seulement, en mémoire.
     thread_allow: dict[str, list[Rule]] = field(default_factory=dict)
     # `.nokker/settings.json` du dépôt de chaque session locale (lu à l'ouverture) : mode plus strict, `ask`, `deny`
@@ -275,37 +317,49 @@ class LocalPermissions:
         decision, why, _ = self.decide_coded(call, effect, thread_id)
         return decision, why
 
-    def decide_coded(self, call: ToolCall, effect: Effect, thread_id: str | None = None
-                     ) -> tuple[Decision | None, str, str | None]:
+    def decide_coded(self, call: ToolCall, effect: Effect, thread_id: str | None = None, *,
+                     ignore_user_ask: bool = False) -> tuple[Decision | None, str, str | None]:
         """`decide` plus le code stable d'un refus (`deny_rule`, `plan_mode`) ou d'une carte (HITL), None pour un ALLOW."""
         _, proj_ask, proj_deny = self._project(thread_id)
         mode = self.mode_for(thread_id)
         for r in [*self.deny, *proj_deny]:
-            if r.matches(call):
+            if r.matches(call, scope="any"):
                 return Decision.DENY, mt.pick(mt.PERM_DENY_RULE).format(rule=f"{r.tool}({r.pattern or ''})"), DENY_RULE
         if effect is not Effect.READ and mode is Mode.PLAN:
             return Decision.DENY, mt.pick(mt.PERM_PLAN_READONLY), PLAN_MODE
         if mode is Mode.PLAN and call.name == "todo" and _completes_todo(call.arguments):
             return Decision.DENY, mt.pick(mt.PERM_PLAN_TODO), PLAN_MODE
-        decision, why, code = self._decide_rest(call, effect, thread_id, mode, proj_ask)
+        decision, why, code = self._decide_rest(call, effect, thread_id, mode, proj_ask, ignore_user_ask)
         return decision, why, code if decision is Decision.HITL else None
 
     def _decide_rest(self, call: ToolCall, effect: Effect, thread_id: str | None, mode: Mode,
-                     proj_ask: list[Rule]) -> tuple[Decision | None, str, str | None]:
-        for r in [*self.ask, *proj_ask]:
-            if r.matches(call):
+                     proj_ask: list[Rule], ignore_user_ask: bool = False) -> tuple[Decision | None, str, str | None]:
+        # `ignore_user_ask` : seules les `ask` posées par l'UTILISATEUR sont écartées (fenêtre de diagnostic ouverte, option
+        # d'opérateur `over_user_ask`) ; celles du dépôt et de l'équipe restent.
+        mine = [r for r in self.ask if r not in self.repo_ask] if ignore_user_ask else []
+        for r in [r for r in self.ask if r not in mine] + list(proj_ask):
+            if r.matches(call, scope="any"):
                 return Decision.HITL, mt.pick(mt.PERM_ASK_RULE).format(rule=f"{r.tool}({r.pattern or ''})"), ASK_MATCHED
+        if effect is Effect.WRITE and call.name in MEMORY_EDIT_TOOLS:
+            # Une note de mémoire revient à chaque conversation comme consigne : carte à CHAQUE note, ni règle allow ni
+            # accord « pour la session » ne la lève.
+            return Decision.HITL, mt.pick(mt.PERM_WRITE_ASKED).format(mode=mode.value), _WRITE_ASKED_CODE.get(mode.value)
         for r in [*self.allow, *self.thread_allow.get(thread_id or "", [])]:
             if r.matches(call):
                 return Decision.ALLOW, f"règle allow {r.tool}({r.pattern or ''})", None
         if effect is Effect.READ:
             return Decision.ALLOW, f"mode {mode.value} : lecture", None
         if effect is Effect.WRITE:
+            if call.name == "atelier_repair":
+                # Décision du propriétaire (16.12) : réparation à droits constants SANS nouvelle carte. Le code décide (essai
+                # vert, script en panne, droits comparés par le code) ; les politiques d'écriture (mode plan, règles deny/ask,
+                # session restreinte) s'appliquent AVANT d'arriver ici. Droits changés : la carte atelier_install.
+                return Decision.ALLOW, "réparation d'un script en panne à droits constants : essai réussi et droits vérifiés", None
             if call.name in DESKTOP_TOOLS:
                 if self.desktop_steps is not None and self.desktop_steps():
                     return Decision.ALLOW, "bureau en session : chaque pas est validé à l'écran par la personne", None
                 return Decision.HITL, mt.pick(mt.PERM_DESKTOP_WRITE).format(mode=mode.value), DESKTOP_WRITE
-            if mode is Mode.AUTO or (mode is Mode.ACCEPT_EDITS and call.name in FILE_EDIT_TOOLS | MEMORY_EDIT_TOOLS):
+            if mode is Mode.AUTO or (mode is Mode.ACCEPT_EDITS and call.name in FILE_EDIT_TOOLS):
                 return Decision.ALLOW, f"mode {mode.value} : écriture dans le dossier", None
             return Decision.HITL, mt.pick(mt.PERM_WRITE_ASKED).format(mode=mode.value), _WRITE_ASKED_CODE.get(mode.value)
         return None, "", None  # DESTRUCTIVE, SEND_*, SPEND, SECRET : les invariants décident (carte forte, refus…)
@@ -326,6 +380,7 @@ class LocalPermissions:
         return cls(mode=chosen,
                    allow=[Rule.parse(r) for r in [*user.get("allow", []), *(allow or [])]],
                    ask=[Rule.parse(r) for r in [*user.get("ask", []), *project.get("ask", [])]],
+                   repo_ask=[Rule.parse(r) for r in project.get("ask", [])],
                    deny=[Rule.parse(r) for r in [*user.get("deny", []), *project.get("deny", [])]])
 
 
@@ -387,7 +442,7 @@ class PermissionGates:
         # Le mode DU FIL (celui que `PUT …/sessions/{fil}/mode` a posé, dépôt compris), pas le mode de base : l'étiquette
         # de règle (`permissions:<mode>`) décide aussi de l'éligibilité au relecteur automatique et aux suggestions.
         rule_name = f"permissions:{self.permissions.mode_for(getattr(turn, 'thread_id', None)).value}"
-        for floor in self.floors:
+        for floor in (self._browser_floor, *self.floors):
             imposed = floor(call, spec, turn)
             if imposed is None:
                 continue
@@ -396,6 +451,21 @@ class PermissionGates:
                 if decision is Decision.DENY:
                     return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1,
                                     rule=rule_name, reason=why, subject=call.id, code=code)]
+            elif imposed.decision is Decision.ALLOW:
+                # Un plancher qui DISPENSE de la carte (session de diagnostic en lecture seule, nokker/tools/ssh.py) n'est
+                # jamais plus permissif que le chemin normal sur ce qui restreint : une règle `deny`, le mode plan, une
+                # règle `ask` (de l'utilisateur ou du dépôt) gardent la main, puis les invariants qui refusent toujours.
+                decision, why, code = self.permissions.decide_coded(
+                    call, effect, getattr(turn, "thread_id", None), ignore_user_ask=imposed.code == OVER_USER_ASK)
+                if decision is Decision.DENY:
+                    return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1,
+                                    rule=rule_name, reason=why, subject=call.id, code=code)]
+                if decision is Decision.HITL and code == ASK_MATCHED:
+                    return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=rule_name, reason=why,
+                                    subject=call.id, code=code)]
+                v1 = self.inner.invariants.check_action(call, spec, turn)
+                if v1.decision is Decision.DENY:
+                    return [v1]
             return [imposed]
         decision, why, code = self.permissions.decide_coded(call, effect, getattr(turn, "thread_id", None))
         if getattr(spec, "locality", None) == "cloud" and effect is not Effect.READ and decision is not Decision.DENY:
@@ -444,10 +514,44 @@ class PermissionGates:
             v1 = self.inner.invariants.check_action(call, spec, turn)
             if v1.decision is Decision.DENY:  # ce qui est toujours refusé (envoi de masse) le reste
                 return [v1]
+            # La carte de premier usage d'un outil inconnu (MCP tiers) n'est levée ni par le mode AUTO ni par une règle allow.
+            if v1.decision is Decision.HITL and v1.rule == "effect:write:unknown_tool":
+                return [v1]
         strength = "strong" if effect is Effect.DESTRUCTIVE and decision is Decision.HITL else None
         return [Verdict(gate=Gate.ACTION, decision=decision, layer=1, rule=rule_name,
                         reason=why, subject=call.id, strength=strength,
                         code=code if decision in (Decision.DENY, Decision.HITL) else None)]
+
+    def _browser_floor(self, call: ToolCall, spec: ToolSpec | None, turn: Turn) -> Verdict | None:
+        """Plancher du navigateur (rc.9.47), AVANT les règles `allow`, « pour la session » et le mode : un secret (valeur du
+        coffre, motif fort, encodés) dans l'adresse ou le texte d'un geste = REFUS ; un geste qui peut envoyer vers une
+        autre origine ou soumettre un formulaire (clic hors lien prouvé de la même origine, Entrée, saisie soumise, script)
+        = carte FORTE qu'aucune règle ne lève (`url_guard.browser_send_reason`, d'après le dernier instantané du fil)."""
+        if not call.name.startswith("browser_"):
+            return None
+        from nokker.tenancy.context import NoTenant, current_tenant
+        from nokker.tools import url_guard
+
+        known = getattr(getattr(self.inner, "invariants", None), "known", None)
+        why = url_guard.browser_input_secret_reason(call.name, call.arguments or {}, known)
+        if why is not None:
+            return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="permissions:browser_secret",
+                           reason=url_guard.refusal_reason(why), subject=call.id, code=BROWSER_SECRET)
+        try:
+            tenant = current_tenant()
+        except NoTenant:
+            tenant = ""
+        sent = url_guard.browser_send_reason(call.name, call.arguments or {},
+                                             url_guard.browser_page(tenant, getattr(turn, "thread_id", "") or ""), known)
+        if sent is None:
+            return None
+        kind, why = sent
+        if kind == "deny":
+            return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="permissions:browser_secret",
+                           reason=url_guard.refusal_reason(why), subject=call.id, code=BROWSER_SECRET)
+        logging.getLogger("nokker.qa.permissions").info("navigateur : carte forte pour %s (%s)", call.name, why)
+        return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="permissions:browser_send",
+                       reason=mt.pick(mt.INV_DESTRUCTIVE), subject=call.id, strength="strong", code=BROWSER_SEND)
 
     def switch(self, reply: str, turn: Turn, tier: Any) -> list[Verdict]:
         return self.inner.switch(reply, turn, tier)

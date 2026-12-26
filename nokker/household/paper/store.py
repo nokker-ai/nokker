@@ -36,6 +36,10 @@ class Document:
     tax: dict[str, Any] | None = None  # TaxStatement.to_json()
     shared_by: str | None = None  # compte qui l'a partagé (copie), None pour un import
     title: str = ""
+    # Papier partagé AU FOYER (docs/HOUSEHOLD-PAPER.md §10, 06.12) : `private` (défaut) | `household`. Il reste dans le locataire de son
+    # auteur (un seul exemplaire) ; la salle le lit tour par tour sous la RLS de l'AUTEUR (jamais de politique croisée).
+    audience: str = "private"
+    household_id: str | None = None
 
 
 @dataclass
@@ -96,6 +100,12 @@ class MemoryPaperStore:
             if doc.doc_id in t:
                 t[doc.doc_id] = (replace(doc), t[doc.doc_id][1])
 
+    def purge_tenant(self, tenant_id: str) -> None:
+        """Effacement du compte (`DELETE … WHERE tenant_id`, nokker/admin/erase.py) : les papiers du locataire partent, partagés au foyer compris."""
+        with self._lock:
+            for table in (self._docs, self._exports, self._settings):
+                table.pop(tenant_id, None)
+
     def delete(self, doc_id: str) -> bool:
         with self._lock:
             return self._t(self._docs).pop(doc_id, None) is not None
@@ -148,7 +158,7 @@ class PgPaperStore:
     """Tables `paper_documents`, `paper_exports`, `paper_settings` (migration 055), RLS forcée par locataire."""
 
     _DOC = ("doc_id, account_id, created_at, filename, media_type, size, sha256, text, kind, person, year, qr, tax, "
-            "shared_by, title")
+            "shared_by, title, audience, household_id")
 
     def __init__(self, dsn: str) -> None:
         self.dsn = dsn
@@ -162,18 +172,20 @@ class PgPaperStore:
     def _doc(r: Any) -> Document:
         return Document(doc_id=r[0], account_id=r[1], created_at=float(r[2]), filename=r[3], media_type=r[4],
                         size=int(r[5]), sha256=r[6], text=r[7] or "", kind=r[8], person=r[9] or "", year=r[10],
-                        qr=r[11], tax=r[12], shared_by=r[13], title=r[14] or "")
+                        qr=r[11], tax=r[12], shared_by=r[13], title=r[14] or "",
+                        audience=(r[15] if len(r) > 15 else None) or "private", household_id=r[16] if len(r) > 16 else None)
 
     def put(self, doc: Document, content: bytes) -> None:
         from psycopg.types.json import Jsonb
 
         with self._conn() as conn:
             conn.execute(f"INSERT INTO paper_documents ({self._DOC}, content) VALUES "
-                         "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                         "(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                          (doc.doc_id, doc.account_id, doc.created_at, doc.filename, doc.media_type, doc.size,
                           doc.sha256, doc.text, doc.kind, doc.person, doc.year,
                           Jsonb(doc.qr) if doc.qr is not None else None,
-                          Jsonb(doc.tax) if doc.tax is not None else None, doc.shared_by, doc.title, content))
+                          Jsonb(doc.tax) if doc.tax is not None else None, doc.shared_by, doc.title, doc.audience,
+                          doc.household_id, content))
 
     def get(self, doc_id: str) -> Document | None:
         with self._conn() as conn:
@@ -193,8 +205,9 @@ class PgPaperStore:
 
     def update(self, doc: Document) -> None:
         with self._conn() as conn:
-            conn.execute("UPDATE paper_documents SET kind = %s, person = %s, year = %s, title = %s WHERE doc_id = %s",
-                         (doc.kind, doc.person, doc.year, doc.title, doc.doc_id))
+            conn.execute("UPDATE paper_documents SET kind = %s, person = %s, year = %s, title = %s, audience = %s, "
+                         "household_id = %s WHERE doc_id = %s",
+                         (doc.kind, doc.person, doc.year, doc.title, doc.audience, doc.household_id, doc.doc_id))
 
     def delete(self, doc_id: str) -> bool:
         with self._conn() as conn:

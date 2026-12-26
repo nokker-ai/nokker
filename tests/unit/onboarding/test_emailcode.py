@@ -168,3 +168,71 @@ def test_language_lookup_never_reveals_an_account(rig):
     assert codes.start("camille@example.org", "en", "ip2") == {"sent": True}  # même corps
     assert len(front.codes) == n + 1 and front.codes[-1][0] == "camille@example.org"
     assert asked == []  # le compte a sa langue : aucune lecture de l'invitation, et rien pour une adresse inconnue
+
+
+def test_the_same_browser_key_reuses_its_login_device_and_the_list_never_grows(rig):
+    """QA 06.12 : chaque connexion par code créait un appareil « web-Linux » de plus (6 pour le compte QA). Même clé = même appareil."""
+    codes, front, _, acc = rig
+    key = spki()
+    ids = []
+    for _ in range(3):
+        codes.start("camille@example.org", "fr", "ip")
+        ids.append(codes.verify("camille@example.org", front.codes[-1][1], "web-Linux", key, "ip")["device_id"])
+    assert len(set(ids)) == 1 and len(codes.approvals.list_devices(acc.account_id)) == 1
+
+
+def test_login_devices_are_capped_oldest_first_and_a_deciding_device_is_never_pruned(rig):
+    codes, front, clock, acc = rig
+    strong = codes.approvals.enroll_device(acc.account_id, "Téléphone", spki())
+    strong.status, strong.approved_via = "approved", "invitation:x"
+    codes.approvals._store_device(strong)
+    made = []
+    for i in range(ec.MAX_LOGIN_DEVICES + 3):
+        clock.t += timedelta(minutes=1)
+        codes._limits = ec._Limiter()  # les limites d'envoi (fenêtre en temps réel) ne sont pas l'objet de ce test
+        codes.start("camille@example.org", "fr", "ip")
+        made.append(codes.verify("camille@example.org", front.codes[-1][1], f"web-{i}", spki(), "ip")["device_id"])
+    left = {d.id for d in codes.approvals.list_devices(acc.account_id)}
+    assert strong.id in left  # l'appareil qui décide reste
+    logins = [d for d in codes.approvals.list_devices(acc.account_id) if d.approved_via == "email-code"]
+    assert len(logins) <= ec.MAX_LOGIN_DEVICES and made[-1] in left
+
+
+def test_the_cap_removes_the_most_inactive_login_devices_first_never_one_that_still_opens_sessions(rig):
+    """Dev 06.12 : la sonde de qa (appareil email-code créé tôt, mais qui ouvre des sessions chaque jour) partait avec le plafond. Le plafond retire
+    d'abord l'appareil dont la DERNIÈRE SESSION est la plus ancienne, pas le plus ancien créé."""
+    from nokker.approvals.types import Session
+
+    codes, front, clock, acc = rig
+    clock.t += timedelta(minutes=1)
+    codes.start("camille@example.org", "fr", "ip")
+    probe = codes.verify("camille@example.org", front.codes[-1][1], "qa-sonde", spki(), "ip")["device_id"]  # le plus ancien créé
+    for i in range(ec.MAX_LOGIN_DEVICES - 1):
+        clock.t += timedelta(minutes=1)
+        codes._limits = ec._Limiter()
+        codes.start("camille@example.org", "fr", "ip")
+        codes.verify("camille@example.org", front.codes[-1][1], f"web-{i}", spki(), "ip")
+    now = codes.approvals.clock()
+    codes.approvals._store_session(Session(token="tok_probe", user=acc.account_id, device_id=probe, created_at=now + 1000.0,
+                                           expires_at=now + 2000.0))  # la sonde vient d'ouvrir une session
+    clock.t += timedelta(minutes=1)
+    codes._limits = ec._Limiter()
+    codes.start("camille@example.org", "fr", "ip")
+    codes.verify("camille@example.org", front.codes[-1][1], "nouveau", spki(), "ip")  # dépasse le plafond : un appareil part
+    left = {d.id for d in codes.approvals.list_devices(acc.account_id)}
+    assert probe in left and len(left) == ec.MAX_LOGIN_DEVICES
+
+
+def test_a_failed_recovery_mail_is_a_502_send_failed_and_leaves_no_live_code(rig):
+    """Prod 06.12 : POST /v1/devices/recovery/code répondait « sent: true » alors que rien n'était parti (clé étrangère, mail en échec). L'envoi est
+    synchrone : un échec est un CodeError send_failed (502) et aucun code vivant ne reste."""
+    codes, front, _, acc = rig
+    front.fail_send = True
+    with pytest.raises(CodeError) as e:
+        codes.start_recovery(acc.account_id, "camille@example.org", "fr", "ip")
+    assert e.value.code == "send_failed" and e.value.status == 502
+    assert codes.check_recovery(acc.account_id, "000000") is False  # rien de stocké
+    front.fail_send = False
+    codes.start_recovery(acc.account_id, "camille@example.org", "fr", "ip")
+    (mail,) = front.device_notices
+    assert codes.check_recovery(acc.account_id, mail["code"]) is True

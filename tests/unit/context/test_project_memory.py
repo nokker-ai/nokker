@@ -370,7 +370,8 @@ def test_secrets_are_scrubbed_before_anything_is_written(tmp_path):
 def test_memory_tools_are_edits_for_the_local_permissions():
     perms = LocalPermissions(mode=Mode.ACCEPT_EDITS)
     note = ToolCall(id="c1", name="memory_note", arguments={})
-    assert perms.decide(note, Effect.WRITE)[0] is Decision.ALLOW
+    # Une note de mémoire revient comme consigne à chaque conversation : carte dans tous les modes, accept_edits compris.
+    assert perms.decide(note, Effect.WRITE)[0] is Decision.HITL
     assert LocalPermissions(mode=Mode.DEFAULT).decide(note, Effect.WRITE)[0] is Decision.HITL
     assert LocalPermissions(mode=Mode.PLAN).decide(note, Effect.WRITE)[0] is Decision.DENY
 

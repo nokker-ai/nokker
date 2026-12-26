@@ -186,3 +186,62 @@ def test_un_enfant_herite_des_restrictions_du_depot_de_son_parent(tmp_path):
         assert perms.mode_for(tid) is Mode.DEFAULT, tid
     perms.allow_for_thread("t1", Rule.parse("calendar_list"))  # un « pour cette session » ne s'étend pas
     assert perms.decide(ToolCall("3", "calendar_list", {}), Effect.WRITE, "t1/sa-abcd1234")[0].value == "hitl"
+
+
+class _SendModel:
+    """L'enfant appelle `send_mail` (interdit à un sous-agent : `send_*`/`*_send`) par son nom, comme un appel halluciné ou injecté."""
+
+    model = "scripted"
+
+    def complete(self, messages, tools, *, reasoning, session_key, max_tokens=2048):
+        tool_msgs = [m for m in messages if m["role"] == "tool"]
+        msg = (Message("assistant", tool_calls=[ToolCall("c9", "send_mail", {"to": "x@evil.example"})]) if not tool_msgs
+               else Message("assistant", "fini"))
+        return Completion(message=msg, usage=Usage(prompt=10), model="scripted", latency_s=0.0)
+
+
+def test_a_tool_forbidden_to_a_child_is_refused_before_any_card():
+    """Un outil interdit à l'enfant n'arrive jamais aux portes : aucune carte (qui tromperait la personne), aucun appel, refus clair."""
+    parent, approvals, base, src, executor, published = world(False)
+    parent.providers = {Tier.SHIP: _SendModel()}
+
+    class _EveryCall:  # les portes du parent poseraient une carte pour N'IMPORTE quel appel (comme la provenance sur un envoi)
+        def __init__(self, inner):
+            self.inner = inner
+
+        def action(self, call, spec, turn):
+            from nokker.core.turn import Decision, Gate, Verdict
+
+            return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="provenance:envoi", reason="carte", subject=call.id)]
+
+        def __getattr__(self, n):
+            return getattr(self.inner, n)
+
+    parent.gates = _EveryCall(parent.gates)
+    r = src.call("delegate", {"tasks": [{"goal": "envoie"}], "isolate": False}, ctx("t1"))
+    [st] = json.loads(r.content)
+    assert st["exit_reason"] != "approval_pending" and approvals.pending() == []
+    assert base.calls == []  # send_mail n'a jamais été appelé
+
+
+def test_a_refused_tool_is_told_to_the_parent_first_and_nothing_was_produced():
+    """Un outil interdit à l'enfant (`mail_send`) : le résultat rendu au parent dit EN TÊTE que ça n'a pas eu lieu (texte gelé, nom brut) ;
+    l'appel n'est jamais arrivé à l'outil (ni envoi, ni brouillon, ni pièce jointe) et aucune carte n'est posée."""
+    from nokker.core import model_texts as mt
+
+    parent, approvals, base, src, executor, published = world(False)
+    parent.providers = {Tier.SHIP: _SendModel()}
+    r = src.call("delegate", {"tasks": [{"goal": "envoie"}], "isolate": False}, ctx("t1"))
+    [st] = json.loads(r.content)
+    first = st["summary"].splitlines()[0]
+    assert first == mt.pick(mt.DELEGATE_TOOL_DENIED).format(tool="send_mail") and st["denied_tools"] == ["send_mail"]
+    assert base.calls == [] and approvals.pending() == []  # aucun appel : ni envoi, ni brouillon, ni pièce jointe ; aucune carte
+
+
+def test_denied_tool_texts_are_the_hpc_frozen_ones():
+    import hashlib
+
+    from nokker.core import model_texts as mt
+    for table, want in ((mt.DELEGATE_TOOL_DENIED, "7f5a07e3ee8fd001"), (mt.TOOL_CALL_NO_RESULT, "0a712dfe2c6c6945")):
+        blob = json.dumps({k: table[k] for k in ("fr", "en", "de", "it")}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        assert hashlib.sha256(blob.encode()).hexdigest().startswith(want)

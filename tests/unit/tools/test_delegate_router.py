@@ -258,15 +258,15 @@ def test_negative_a_child_card_on_the_real_tool_reaches_the_voice(router_on):
     assert out[0]["routed"][0]["exit_reason"] == "approval_pending"
 
 
-def test_flag_off_conversation_delegate_without_readonly_stays_destructive():
+def test_flag_off_conversation_delegate_without_readonly_is_a_traced_write_not_a_strong_card():
     assert dg.ROUTER["provider"] is None
     src, *_ = setup()
     from nokker.core.ports import call_effect
 
     with thread_scope("t1"):
         spec = next(s for s in src.specs() if s.name == "delegate")
-        assert call_effect(spec, {"tasks": [{"goal": "g"}]}) is Effect.DESTRUCTIVE
-    assert "hitl" in _gate(spec, {"tasks": [{"goal": "g"}]}, "t1")
+        assert call_effect(spec, {"tasks": [{"goal": "g"}]}) is Effect.WRITE  # 06.12 : plus de carte forte pour déléguer
+    assert "hitl" not in _gate(spec, {"tasks": [{"goal": "g"}]}, "t1")
 
 
 

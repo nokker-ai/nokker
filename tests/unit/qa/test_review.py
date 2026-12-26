@@ -122,7 +122,9 @@ def test_advice_down_card_still_posed():
                         Message("assistant", "j'attends")], advisor=CardAdvisor(transport=Transport(fail=True)),
                        approvals=backend)
     k.run_turn(TurnInput("t1", "le disque est plein", sender="alice@example.ch"))
-    assert backend.pending()[0].advice is None
+    from nokker.core.judge_class import UNAVAILABLE
+
+    assert backend.pending()[0].advice == UNAVAILABLE["fr"]  # la mention gelée remplace l'avis ; la carte est posée
 
 
 def test_approval_json_splits_advice_and_risk():
@@ -133,3 +135,19 @@ def test_approval_json_splits_advice_and_risk():
                  args_sha256="x", strength="strong", rule="effect:destructive", advice=format_advice("medium", "réversible"))
     j = approval_to_json(a)
     assert j["advice"] == "réversible" and j["advice_risk"] == "medium"
+
+
+def test_advice_input_names_the_real_target_of_a_delegation_never_a_tier_as_a_place():
+    """06.12 (QA) : l'avis d'une carte `delegate` disait « Vérifiez que le worker "ship" est bien votre machine locale » : un
+    palier (ship) et un rôle (worker) pris pour une machine. L'entrée de la relecture décrit la cible RÉELLE : un sous-agent du
+    noyau, modèle ship ; un palier n'est jamais un lieu d'exécution."""
+    tr = Transport("RISQUE: faible\nAVIS: confie un travail à un sous-agent.")
+    adv = CardAdvisor(transport=tr)
+    turn = Turn(thread_id="t", index=0, input=InputCheck(text="liste les fichiers de ~/nokker sur ma machine"))
+    adv.advise(turn, "delegate", {"tasks": [{"goal": "lister ~/nokker", "role": "worker"}], "tier": "ship"}, "", "strong")
+    prompt = tr.bodies[0]["messages"][0]["content"]
+    assert "sous-agent de Nokker, modèle ship" in prompt
+    assert '"role"' not in prompt and '"tier"' not in prompt  # ni le rôle ni le palier bruts à interpréter
+    assert "jamais une machine" in prompt  # consigne : un palier ou un sous-agent n'est pas un lieu d'exécution
+    adv.advise(turn, "patch", {"path": "a.py"}, "", "strong")  # les autres outils : arguments inchangés
+    assert '"path": "a.py"' in tr.bodies[1]["messages"][0]["content"]

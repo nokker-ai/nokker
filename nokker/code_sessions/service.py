@@ -43,6 +43,7 @@ from nokker.secrets.base import SecretsError, check_name, check_value
 from nokker.tenancy.context import NoTenant, current_tenant, scoped_thread_id, tenant_of_thread, tenant_scope
 from nokker.tenancy.resolve import is_account
 
+from nokker.bubbles.hub import SESSION_TITLE_PLACEHOLDER  # noqa: E402 — titre provisoire du fil, remplacé par le 1er message
 logger = logging.getLogger("nokker.code_sessions")
 
 SETTINGS_REL = (".nokker", "settings.json")
@@ -113,7 +114,7 @@ class CodeSessions:
     # (compte, URL du dépôt) -> [règles] des projets d'équipe qui déclarent ce dépôt (nokker/team/), restreindre seulement
     team_rules: Callable[[str, str], list[dict[str, Any]]] | None = None
     scrub: Callable[[str], str] = lambda s: s  # caviardage du noyau (sorties de hooks)
-    redact: Any = None  # invariants.redact_result (charge d'un post_tool)
+    redact: Any = None  # invariants.redact_result (charge d'un post_tool ; caviardage obligatoire des lectures du terminal)
     checkpoints: Any = None  # SessionCheckpoints (un magasin par session) : oublié à la fermeture
     minor: Callable[[str], bool] | None = None  # foyer (§7.29) : compte → profil mineur ; un mineur n'ouvre pas de session
     # Sous-agents (`subagents.py`) : (registre filtré, fil de l'enfant, observateur) -> noyau de l'enfant, une copie du
@@ -245,7 +246,7 @@ class CodeSessions:
         self._prepare(s, root)
         if self.hub is not None:
             try:
-                self.hub.ensure_thread_for_turn(s.thread_id, user, "session de code" + (f" — {url}" if url else ""))
+                self.hub.ensure_thread_for_turn(s.thread_id, user, SESSION_TITLE_PLACEHOLDER + (f" — {url}" if url else ""))
             except Exception:  # noqa: BLE001 — le fil naîtra au premier tour
                 logger.warning("fil de la session %s non créé au hub", sid, exc_info=True)
         if self.note is not None:
@@ -412,6 +413,23 @@ class CodeSessions:
         except (NoTenant, PathRefused):
             return None
 
+    def read_guard(self) -> Any:
+        """Garde du caviardage obligatoire des lectures (`nokker/tools/read_output_guard.py`), PARTAGÉ par les sources
+        des sessions et par celle qui porte les schémas ; branché sur `redact` (None = toute lecture passe par une carte)."""
+        g = self.__dict__.get("_read_guard")
+        if g is None:
+            from nokker.tools.read_output_guard import ReadOutputGuard, tool_scrubber
+
+            cache: dict[str, Any] = {}
+
+            def provider() -> tuple[Any, bool]:
+                if cache.get("redact") is not self.redact:
+                    cache["redact"], cache["fn"] = self.redact, tool_scrubber(self.redact)
+                return cache["fn"], True
+
+            g = self.__dict__.setdefault("_read_guard", ReadOutputGuard(provider=provider))
+        return g
+
     def _make_source(self, s: CodeSession) -> Any:
         from nokker.tools.code import DEFAULT_SANDBOX_IMAGE, CodeToolSource
 
@@ -424,14 +442,15 @@ class CodeSessions:
                 k8s["egress_proxy"] = setup.proxy_url
             return CodeToolSource(root=root, backend="kubernetes", env_factory=self.cfg.env_factory,
                                   k8s=k8s, sub_path=s.root_rel, instance=self.cfg.instance,
-                                  labels=k8s_labels(self.cfg.instance, s.tenant_id, s.id), **extra)
+                                  labels=k8s_labels(self.cfg.instance, s.tenant_id, s.id), read_guard=self.read_guard(),
+                                  **extra)
         d = self.cfg.docker
         host = d.get("host_root")
         return CodeToolSource(root=root, backend="docker",
                               image=str(d.get("image") or os.environ.get("NOKKER_SANDBOX_IMAGE") or DEFAULT_SANDBOX_IMAGE),
                               network=bool(d.get("network", True)), network_name=d.get("network_name"),
                               host_root=os.path.join(str(host), s.root_rel) if host else None,
-                              instance=self.cfg.instance, **extra)
+                              instance=self.cfg.instance, read_guard=self.read_guard(), **extra)
 
     def _egress_provider(self, tenant: str) -> Any:
         if self.secrets is None:
@@ -681,7 +700,7 @@ class CodeSessions:
                     self.tools(), max_children=n, max_background=n, max_live=n, require_isolation=True,
                     background=True, emit=self._emitter(s), parent_observer=self.parent_observer,
                     note=self.note, state_path=self._subagents_state(s), fork=self.delegate_fork,
-                    tier=self.delegate_tier)
+                    tier=self.delegate_tier, sandboxed=True)  # bac à sable du cloud (jamais le dossier réel)
                 d.bind(self._parent_registry)
                 self._delegates[s.id] = d
         return d
@@ -793,7 +812,7 @@ class TenantCodeTools:
         if self._specs is None:
             from nokker.tools.code import CodeToolSource
 
-            self._specs = CodeToolSource(root=os.getcwd(), backend="local").specs()
+            self._specs = CodeToolSource(root=os.getcwd(), backend="local", read_guard=self.sessions.read_guard()).specs()
         return self._specs
 
     def call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:

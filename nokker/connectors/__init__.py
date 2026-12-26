@@ -51,6 +51,10 @@ def _test_once(kind: str, settings: dict[str, Any], secret: str) -> TestResult:
     except ConnectorError as exc:
         return TestResult(False, scrub(exc.message, secret), exc.code)
     except Exception as exc:  # noqa: BLE001 — un test de connexion ne fait jamais tomber l'API
+        import logging
+
+        logging.getLogger("nokker.connectors").warning("connecteurs : essai %s en échec inattendu : %s: %s", kind,
+                                                       exc.__class__.__name__, scrub(str(exc), secret)[:200])
         return TestResult(False, scrub(f"{exc.__class__.__name__}", secret), "protocol_error")
 
 

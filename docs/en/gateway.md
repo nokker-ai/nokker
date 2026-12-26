@@ -49,8 +49,7 @@ The code is open source (Apache-2.0); the relay is a Nokker service, so the gate
   name only); it sets no other cookie, strips `Cookie` toward your machine and `Set-Cookie` from it. Sign-in routes
   also require the exact `Origin` and `Sec-Fetch-Site: same-origin`, and the private pages cookie only counts for a
   page you open in a tab, never for a frame or a sub-request from another site.
-- **Pages are sandboxed.** They are served with `Content-Security-Policy: sandbox allow-scripts allow-forms
-  allow-popups` (no `allow-same-origin`: a page can read no cookie or storage), `X-Content-Type-Options: nosniff` and
+- **Pages are sandboxed.** They are served with `Content-Security-Policy: default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox` (no `allow-same-origin`: a page can read no cookie or storage), `X-Content-Type-Options: nosniff` and
   `Referrer-Policy: no-referrer`. They are **private**: you open them through a short-lived signed link. A private
   page is never served by its id alone. You can make a page public on purpose (below).
 - **A web session never touches your machine directly.** A hosted session that needs something that lives on your

@@ -179,9 +179,12 @@ def test_delegate_effect_is_read_when_readonly_so_no_strong_card():
     assert spec.effect_for({"tasks": [], "readonly": True, "isolate": False}) is Effect.READ
     assert spec.effect_for({"tasks": [], "readonly": True}) is Effect.READ
     # readonly absent ou faux : règle d'isolation inchangée
-    assert spec.effect_for({"tasks": [], "isolate": False}) is Effect.DESTRUCTIVE
-    assert spec.effect_for({"tasks": [], "readonly": False, "isolate": False}) is Effect.DESTRUCTIVE
-    assert spec.effect_for({"tasks": []}) is Effect.DESTRUCTIVE  # pas de dossier de travail
+    # (en conversation `isolate` n'existe pas : le paramètre est retiré de l'outil, sa valeur n'y change rien)
+    assert spec.effect_for({"tasks": [], "isolate": False}) is Effect.WRITE
+    assert spec.effect_for({"tasks": [], "readonly": False, "isolate": False}) is Effect.WRITE
+    # conversation avec paliers (pas de dossier de travail, donc ni terminal ni outil de code chez l'enfant) : WRITE tracé, sans
+    # carte forte (06.12) ; chaque appel d'outil de l'enfant repasse par les portes du parent, la carte vient au premier effet réel
+    assert spec.effect_for({"tasks": []}) is Effect.WRITE
 
 
 def test_flag_off_no_readonly_parameter_and_effect_unchanged():
@@ -236,6 +239,13 @@ def test_run_child_wraps_the_gates_of_a_readonly_child_only():
         def run_turn(self, inp, stream=None):
             return Turn(thread_id=inp.thread_id, index=0, input=InputCheck(text=""), reply="fait")
 
+    def _chain(g):
+        names = []
+        while g is not None:
+            names.append(type(g).__name__)
+            g = getattr(g, "_inner", None)
+        return names
+
     src, _, _ = make()
     made = []
     src.kernel_factory = lambda reg, tid, obs: (made.append(K(gates=object(), kids=[])), made[-1])[1]
@@ -254,14 +264,15 @@ def test_run_child_wraps_the_gates_of_a_readonly_child_only():
             def action(self, *a):
                 return []
         K.run_turn = lambda self, inp, stream=None: (
-            seen.append(type(self.gates).__name__),
+            seen.append(_chain(self.gates)),
             Turn(thread_id=inp.thread_id, index=0, input=InputCheck(text=""), reply="fait"))[1]
         src.kernel_factory = lambda reg, tid, obs: K(gates=G(), kids=[])
         for extra in ({"readonly": True}, {}):
             src.call("delegate", {"tasks": [{"goal": "g"}], "isolate": False, **extra}, ctx)
     finally:
         dg._ReadonlyGates.action = orig
-    assert seen == ["_ReadonlyGates", "G"]
+    # enrobage voulu : un enfant en lecture seule garde les DEUX (lecture seule par-dessus l'interdiction d'outils), un enfant ordinaire l'interdiction seule
+    assert seen == [["_ReadonlyGates", "_DeniedGates", "G"], ["_DeniedGates", "G"]]
 
 
 # ───────────────────── provenance : héritage des sources lues et refus à la place de la carte ─────────────────────

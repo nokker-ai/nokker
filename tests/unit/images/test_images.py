@@ -28,7 +28,7 @@ from nokker.store.pg import MemoryStore, turn_from_dict, turn_to_dict
 from tests.unit.api.test_server import AllowGates, AllowInvariants, EmptyTools, NoEscalator, NullMem, ShipOnlyPolicy
 
 
-def png(rgb=(255, 0, 0), w=2, h=2) -> bytes:
+def png(rgb=(255, 0, 0), w=64, h=64) -> bytes:
     raw = b"".join(b"\x00" + bytes(rgb) * w for _ in range(h))
 
     def chunk(t: bytes, d: bytes) -> bytes:

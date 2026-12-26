@@ -135,6 +135,7 @@ def test_symlinked_repo_settings_are_ignored(make, tmp_path):
 
 
 def test_repo_hooks_run_in_the_sandbox_after_trust(make, cluster):
+    cluster.with_kubectl = True  # le crochet part par `kubectl exec` direct (faux client : enregistré, jamais lancé)
     hooks = {"hooks": {"pre_tool": [{"match": "write_file", "command": "./check.sh"}]}}
     svc = make(cloner=_settings(hooks), hooks=True)
     s, t = _session(svc, {"repo": {"url": REPO}})

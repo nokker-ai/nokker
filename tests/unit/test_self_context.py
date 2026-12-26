@@ -29,7 +29,7 @@ def test_cloud_web_without_machine():
     assert sc.render(channel="web", place="cloud", lang="fr") == (
         "[Environnement]\n"
         "Canal : application web.\n"
-        "Exécution : cloud Nokker (nokker.ai), pas sur la machine de l'utilisateur.\n"
+        "Exécution : cloud Nokker (nokker.ai), pas sur la machine de l'utilisateur. Mail et agenda se relient ici (menu du compte → Connecteurs), sans Lokkal.\n"
         "[/Environnement]")
 
 
@@ -296,7 +296,7 @@ def test_italian_says_macchina_everywhere_and_german_says_verknuepft():
     it = [v["it"] for k, v in vars(tx).items() if isinstance(v, dict) and k.isupper() and k != "SURFACES"]
     de = [v["de"] for k, v in vars(tx).items() if isinstance(v, dict) and k.isupper() and k != "SURFACES"]
     assert not any("computer" in t.lower() for t in it)
-    assert tx.PLACE_CLOUD["it"] == "Esecuzione: cloud Nokker (nokker.ai), non sulla macchina dell'utente."
+    assert tx.PLACE_CLOUD["it"].startswith("Esecuzione: cloud Nokker (nokker.ai), non sulla macchina dell'utente.")
     assert tx.PLACE_LOCAL["it"] == "Esecuzione: Lokkal su {name}, la macchina dell'utente."
     assert tx.PLACE_LOCAL_BARE["it"] == "Esecuzione: Lokkal, sulla macchina dell'utente."
     assert not any("verbunden" in t for t in de)
@@ -404,3 +404,70 @@ def test_prefix_host_keeps_invariants_only_and_the_environment_block_stays_in_th
         assert real in out.messages[-1]["content"]
     finally:
         prefix_mode.registry().clear("th_host")
+
+
+def test_cloud_with_the_machines_read_and_none_linked_says_so_unread_says_nothing():
+    """06.12 : sur un compte SANS machine liée, le modèle déléguait « à la machine de la personne » faute de savoir qu'il n'y
+    en a pas. Lu et vide : la ligne le DIT ; non lu (None) : aucune ligne, jamais une valeur devinée."""
+    assert "Aucune machine liée à ce compte." in sc.render(channel="web", place="cloud", machines=[], lang="fr")
+    assert "Aucune machine" not in sc.render(channel="web", place="cloud", machines=None, lang="fr")
+    assert "Aucune machine" not in sc.render(channel="web", place="cloud", machines=["Bureau"], lang="fr")
+    assert "No machine is linked to this account." in sc.render(channel="web", place="cloud", machines=[], lang="en")
+    assert "Aucune machine" not in sc.render(channel="cli", place="local", machines=[], lang="fr")
+
+
+def test_the_cloud_hook_reads_the_account_machines_and_never_guesses():
+    from types import SimpleNamespace
+
+    from nokker.api.server import self_context_hook
+
+    def turn(sender):
+        return SimpleNamespace(lang="fr", channel="web", surface=None, sender=sender)
+
+    class Links:
+        def __init__(self, out):
+            self.out = out
+
+        def machines_of(self, account):
+            if isinstance(self.out, Exception):
+                raise self.out
+            return self.out
+
+    def hook(out):
+        return self_context_hook(cloud=SimpleNamespace(links=Links(out)))
+
+    assert "Aucune machine liée" in hook([])(turn("us_a"))
+    assert "Aucune machine" not in hook(RuntimeError("base en panne"))(turn("us_a"))  # illisible : rien
+    assert "Aucune machine" not in hook([])(turn("tg_inconnu"))  # expéditeur sans compte : rien
+    assert "Machine liée au compte : «Bureau»." in hook([SimpleNamespace(name="Bureau")])(turn("us_a"))
+
+
+# ── session de code du cloud (06.12, prod 77dd6d27 : « je ne peux pas écrire ce fichier… ») ──
+
+def test_a_cloud_code_session_says_it_is_a_sandbox_and_how_to_write_never_no_machine_as_a_limit():
+    """La session de code cloud ne se lit pas « cloud, aucune machine liée » : le modèle refusait d'écrire dans son bac à sable. La VOIX
+    lit ; écrire et lancer passent par ses sous-agents (voice_read_only, GO du 03.11) : le bloc le dit, et ne propose pas une autre session."""
+    out = sc.render(channel="web", place="code", code_dir="/workspace", code_mode="accept_edits", machines=[], lang="fr")
+    assert "session de code" in out and "bac à sable" in out and "/workspace" in out and "accept_edits" in out
+    assert "sous-agent" in out and "delegate" in out  # écrire / lancer = confier à un sous-agent (nom pour LE MODÈLE)
+    assert "Aucune machine" not in out and "pas sur la machine" not in out
+    assert "n'ouvre pas une autre session" in out or "ne propose pas" in out
+    en = sc.render(channel="web", place="code", code_dir="/workspace", code_mode="plan", lang="en")
+    assert "code session" in en and "sandbox" in en and "No machine" not in en
+
+
+def test_the_cloud_hook_marks_a_code_session_thread_and_a_plain_thread_stays_cloud():
+    from types import SimpleNamespace
+
+    def turn(thread):
+        return SimpleNamespace(lang="fr", channel="web", surface=None, sender="us_a", thread_id=thread)
+
+    cloud = SimpleNamespace(links=SimpleNamespace(machines_of=lambda a: []))
+    hook = self_context_hook(cloud=cloud, code_session=lambda th: {"dir": "/workspace", "mode": "accept_edits"}
+                             if th.endswith(":cs_1") else None)
+    in_session = hook(turn("tn_a:cs_1"))
+    assert "session de code" in in_session and "Aucune machine" not in in_session and "accept_edits" in in_session
+    plain = hook(turn("tn_a:th_x"))
+    assert "cloud Nokker" in plain and "Aucune machine liée" in plain and "session de code" not in plain
+    broken = self_context_hook(cloud=cloud, code_session=lambda th: (_ for _ in ()).throw(RuntimeError("base")))
+    assert "session de code" not in broken(turn("tn_a:cs_1"))  # lecture illisible : jamais deviné

@@ -11,6 +11,7 @@ import threading
 import time
 
 import pytest
+from nokker.core import model_texts as mt
 
 from nokker.core.ports import ToolContext, ToolSpec
 from nokker.core.turn import Effect, InputCheck, LLMCall, Tier, ToolCall, ToolResult, Turn, Usage
@@ -65,6 +66,10 @@ class FakeCode(Src):
 
     def workspace(self, tid):
         return self.ws
+
+    def path_exists(self, tid, path):
+        """Sonde d'existence de `finalize_worktree` (hors du shell persistant) : celle du faux git, sinon l'hôte."""
+        return getattr(self.run_impl, "exists", os.path.lexists)(path)
 
     def scoped(self, subdir):
         s = FakeScoped(subdir)
@@ -122,14 +127,20 @@ def git_fake(state):
         state.setdefault("log", []).append(cmd)
         if "--version" in cmd:
             return 0, f"git version {state.get('version', '2.47.3')}\n"
+        if cmd.endswith("&& pwd -P"):  # dossier de la session, résolu (création du worktree)
+            return 0, state.get("real", "/workspace") + "\n"
         if "--show-toplevel" in cmd:
-            return (0, "/workspace\n") if state.get("repo", True) else (128, "fatal: not a git repository")
+            return ((0, state.get("top", "/workspace") + "\n") if state.get("repo", True)
+                    else (128, "fatal: not a git repository"))
         if "rev-parse HEAD" in cmd:
             return 0, "abc123\n"
-        if "--git-common-dir" in cmd:
-            return 0, "/workspace/.git\n"
+        if "--git-common-dir" in cmd:  # `common_of` : dossier git commun selon le `-C` (dépôt étranger)
+            return 0, state.get("common_of", {}).get(cmd.split(" -C ", 1)[1].split(" ", 1)[0], "/workspace/.git") + "\n"
+        if cmd.startswith("[ ! -L") and "rm -rf" not in cmd:  # aucun lien symbolique sur le chemin du worktree
+            links = state.get("links", ())  # liens symboliques posés (création) : `[ ! -L <chemin> ]` échoue
+            return (1, "") if state.get("symlink") or any(f"[ ! -L {p} ]" in cmd for p in links) else (0, "")
         if "--absolute-git-dir" in cmd:
-            return 0, "/workspace/.git/worktrees/x\n"
+            return 0, state.get("admin", "/workspace/.git/worktrees/x") + "\n"
         if "worktree add" in cmd:
             return (0, "") if state.get("add_ok", True) else (128, "fatal")
         if "rev-list" in cmd:
@@ -137,11 +148,17 @@ def git_fake(state):
         if "status" in cmd:
             return 0, state.get("status", "")
         if "worktree remove" in cmd:
+            if not state.get("remove_ok", True):
+                return 128, "fatal"
             state["removed"] = True
             return 0, ""
-        if cmd.startswith("test -e"):
-            return (1, "") if state.get("removed") else (0, "")
+        if "rm -rf" in cmd:
+            state["removed"] = True
+            return 0, ""
+        if cmd.startswith("test -e"):  # l'existence du worktree ne se demande plus au shell persistant
+            raise AssertionError(f"shell persistant interrogé : {cmd}")
         return 0, ""
+    run.exists = lambda path: not state.get("removed")
     return run
 
 
@@ -436,6 +453,29 @@ def test_schema_invalide_deux_fois_failed():
 # ─────────────────────────────── git : faux run ───────────────────────────────
 
 
+def _refus_isolation(state):
+    f = Factory()
+    src, _, code = source(f, require_isolation=True)
+    code.run_impl = git_fake(state)
+    r, _ = run(src, [{"goal": "g"}])
+    assert r.is_error and not f.kernels  # aucun sous-agent lancé
+    return r.content
+
+
+def test_refus_d_isolation_sans_depot_garde_le_texte_existant():
+    out = _refus_isolation({"repo": False})
+    assert mt.DELEGATE_NO_ISOLATION["fr"] in out and mt.DELEGATE_ISOLATION_REFUSED["fr"] not in out
+
+
+@pytest.mark.parametrize("state", [{"symlink": True}, {"real": "/ailleurs"}, {"common_of": {"/workspace": "/etc/.git"}}])
+def test_refus_de_garde_fou_ne_renvoie_pas_vers_le_chemin_sans_isolation(state):
+    """Un refus dû à un garde-fou (lien, dépôt qui ne contient pas la session, dossier git hors du dépôt) peut signaler un
+    dossier piégé : texte gelé dédié, qui laisse la PERSONNE choisir (jamais « relance avec isolate=false » de soi-même)."""
+    out = _refus_isolation(state)
+    assert mt.DELEGATE_ISOLATION_REFUSED["fr"] in out and mt.DELEGATE_NO_ISOLATION["fr"] not in out
+    assert "Ne relance pas sans isolation de toi-même" in out
+
+
 def test_worktree_sans_depot():
     st = {"repo": False}
     f = Factory()
@@ -579,6 +619,277 @@ def test_vrai_git_hook_piege_ne_tourne_pas(repo, tmp_path):
     assert marker.exists()
 
 
+def test_finalize_existence_jamais_par_le_shell_persistant():
+    """Après retrait, « le worktree reste-t-il ? » passe par la sonde de `run` (`path_exists` de la source), jamais par
+    `test -e` dans le shell persistant du bac (le faux git LÈVE s'il est interrogé)."""
+    st = {}
+    src, _, code = source(Factory())
+    code.run_impl = git_fake(st)
+    _, res = run(src, [{"goal": "g"}])
+    wt = res[0]["worktree"]
+    assert (wt["kept"], st["removed"]) == (False, True) and "inspection_failed" not in wt
+    assert not any("test -e" in c for c in st["log"]) and not any("test -e" in c for c in code.cmds)
+    run_, _ = src._sandbox_run("t1", code)
+    assert callable(getattr(run_, "exists", None))
+    code.path_exists = lambda tid, path: (_ for _ in ()).throw(LookupError("x"))
+    assert src._sandbox_run("t1", code)[0].exists("/workspace/x") is True  # sans réponse : conservé
+
+
+class _TrappedShell:
+    """Shell persistant du bac PIÉGÉ par une commande approuvée : `cd` ailleurs, fonction et alias `test` qui disent
+    toujours « existe ». Chaque appel rejoue le piège dans un vrai bash (instantané du shell de l'exécuteur)."""
+
+    def __init__(self, away):
+        self.trap = (f"cd {away}\nshopt -s expand_aliases\nfunction test {{ return 0; }}\n"
+                     "alias test='true'\n")
+        self.ran = []
+
+    def execute(self, command, timeout=60, **kw):
+        self.ran.append(command)
+        p = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", self.trap + command], capture_output=True,
+                           text=True, check=False)
+        return {"returncode": p.returncode, "output": p.stdout + p.stderr}
+
+
+def test_vrai_git_piege_du_shell_persistant_sans_effet_sur_la_finalisation(repo, tmp_path):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    away = tmp_path / "ailleurs"
+    away.mkdir()
+    shell = _TrappedShell(str(away))
+    code = CodeToolSource(root=repo, backend="local")
+    code._spaces["t1"] = Workspace(env=shell, ops=None, todos=None, cwd=repo)
+    run_, cwd = DelegateToolSource(Factory(), code)._sandbox_run("t1", code)
+    assert run_(f"test -e {tmp_path}/nexiste-pas")[0] == 0  # témoin : le piège répond bien « existe »
+    info = dg.create_worktree(run_, cwd, "p1", relative_paths=False)
+    assert info
+    wt = dg.finalize_worktree(run_, info)
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (0, False, False) and not os.path.exists(info["path"])
+    assert not any(c.startswith("test -e") for c in shell.ran[1:])
+    info = dg.create_worktree(run_, cwd, "p2", relative_paths=False)
+    sh("echo x > b.txt && git add b.txt && git commit -q -m b", info["path"])
+    wt = dg.finalize_worktree(run_, info)
+    assert (wt["commits"], wt["kept"]) == (1, True) and os.path.isdir(info["path"])
+
+
+def test_session_code_sonde_la_source_de_la_session(tmp_path):
+    from nokker.code_sessions.subagents import SessionCode
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    (tmp_path / "a.txt").write_text("x")
+    code = CodeToolSource(root=str(tmp_path), backend="local")
+
+    class Raising:
+        def execute(self, command, **kw):
+            raise AssertionError(f"shell persistant appelé : {command}")
+
+    code._spaces["t1"] = Workspace(env=Raising(), ops=None, todos=None, cwd=str(tmp_path))
+    session = type("S", (), {"thread_id": "t1"})()
+    sessions = type("Sessions", (), {"source_for_thread": lambda self, tid: (session, code) if tid == "t1" else None})()
+    sc = SessionCode(sessions, "t1/sa-ab12")
+    assert sc.path_exists("t1/sa-ab12", str(tmp_path / "a.txt")) is True
+    assert sc.path_exists("t1", str(tmp_path / "absent")) is False
+    with pytest.raises(LookupError):
+        SessionCode(sessions, "t9").path_exists("t9", str(tmp_path))
+
+
+# ── finalisation hors du shell persistant : chaque commande par `run.fresh` (processus neuf), jamais par `run` ──
+
+WT = {"path": "/workspace/.nokker/worktrees/ab12", "branch": "nokker/sa-ab12", "repo_root": "/workspace",
+      "base_commit": "abc123"}
+
+
+def _fresh_only(state, root="/workspace", exists=True):
+    """`run` = shell persistant du bac qui LÈVE s'il est appelé ; `fresh` = faux git (processus neuf)."""
+    def shell(cmd):
+        raise AssertionError(f"shell persistant appelé : {cmd}")
+
+    fake = git_fake(state)
+
+    def fresh(cmd):
+        if cmd.startswith("test -e"):
+            state.setdefault("log", []).append(cmd)
+            return (1, "") if state.get("removed") else (0, "")
+        return fake(cmd)
+
+    shell.fresh, shell.root = fresh, root
+    if exists:
+        shell.exists = fake.exists
+    return shell
+
+
+@pytest.mark.parametrize("state,expect", [
+    ({}, "rev-list --count abc123..HEAD"),
+    ({}, "status --porcelain"),
+    ({}, "--git-common-dir"),
+    ({}, "[ ! -L "),
+    ({}, "worktree remove --force"),
+    ({"remove_ok": False}, "rm -rf --"),
+    ({"remove_ok": False}, "worktree prune"),
+    ({}, "branch -D nokker/sa-ab12"),
+])
+def test_finalize_chaque_commande_hors_du_shell_persistant(state, expect):
+    st = dict(state)
+    wt = dg.finalize_worktree(_fresh_only(st), dict(WT))
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (0, False, False) and "inspection_failed" not in wt
+    assert any(expect in c for c in st["log"])
+
+
+def test_finalize_existence_sans_sonde_par_le_processus_neuf():
+    st = {}
+    wt = dg.finalize_worktree(_fresh_only(st, exists=False), dict(WT))
+    assert wt["kept"] is False and any(c.startswith("test -e") for c in st["log"])
+
+
+def test_finalize_rm_jamais_a_travers_un_lien():
+    """Repli `rm -rf` : le contrôle « aucun lien symbolique » est dans la MÊME commande que la suppression."""
+    st = {"remove_ok": False}
+    dg.finalize_worktree(_fresh_only(st), dict(WT))
+    rm = next(c for c in st["log"] if "rm -rf" in c)
+    assert rm.startswith("[ ! -L /workspace/.nokker ] && [ ! -L /workspace/.nokker/worktrees ] && "
+                         "[ ! -L /workspace/.nokker/worktrees/ab12 ] && rm -rf -- /workspace/.nokker/worktrees/ab12")
+
+
+@pytest.mark.parametrize("change,root", [
+    ({"path": "/workspace/src"}, "/workspace"),  # hors du dossier des worktrees
+    ({"path": "/workspace/.nokker/worktrees/../../src", "branch": "nokker/sa-src"}, "/workspace"),
+    ({"path": "/workspace/.nokker/worktrees/.."}, "/workspace"),
+    ({"path": "/workspace/.nokker/worktrees/sub/../..", "branch": "nokker/sa-.."}, "/workspace"),  # = .nokker
+    ({"path": "/workspace/.nokker/worktrees/.", "branch": "nokker/sa-."}, "/workspace"),  # = le dossier entier
+    ({"path": "workspace/.nokker/worktrees/ab12"}, "/workspace"),  # relatif
+    ({"branch": "main"}, "/workspace"),  # branche qui n'est pas celle du worktree
+    ({}, "/autre"),  # racine des worktrees d'une autre session
+    ({"path": "/autre/.nokker/worktrees/ab12"}, "/workspace"),
+    ({"path": "/workspace/x/ab12"}, None),  # racine inconnue : forme exacte exigée
+    ({"path": "workspace/.nokker/worktrees/ab12"}, None),
+])
+def test_finalize_ne_supprime_rien_hors_de_la_racine_des_worktrees(change, root):
+    st = {}
+    wt = dg.finalize_worktree(_fresh_only(st, root=root), {**WT, **change})
+    assert wt["kept"] is True and "removed" not in st
+    assert not any("worktree remove" in c or "rm -rf" in c or "branch -D" in c for c in st["log"])
+
+
+def test_finalize_racine_inconnue_forme_exacte_supprime():
+    st = {}
+    assert dg.finalize_worktree(_fresh_only(st, root=None), dict(WT))["kept"] is False and st["removed"]
+
+
+def test_finalize_lien_symbolique_sur_le_chemin_conserve():
+    st = {"symlink": True}
+    wt = dg.finalize_worktree(_fresh_only(st), dict(WT))
+    assert wt["kept"] is True and "removed" not in st
+    assert not any("worktree remove" in c or "rm -rf" in c or "branch -D" in c for c in st["log"])
+
+
+@pytest.mark.parametrize("common", [{"/workspace": "/ailleurs/.git"}, {"/workspace": ""},
+                                    {"/workspace/.nokker/worktrees/ab12": ""}])
+def test_finalize_depot_qui_n_est_pas_celui_du_worktree_conserve(common):
+    """`repo_root` a été lu par le shell persistant à la création : s'il ne partage pas le dossier git commun du
+    worktree, ni retrait, ni élagage, ni `branch -D` (une branche d'un autre dépôt)."""
+    st = {"common_of": common}
+    wt = dg.finalize_worktree(_fresh_only(st), dict(WT))
+    assert wt["kept"] is True and "removed" not in st
+    assert not any("worktree remove" in c or "rm -rf" in c or "branch -D" in c for c in st["log"])
+
+
+def test_sandbox_run_pose_fresh_et_racine():
+    """`_sandbox_run` : `run.fresh` vient de `fresh_command` de la source, `run.root` = dossier du fil ; delegate complet :
+    la finalisation ne passe plus par le shell persistant (`code.cmds`)."""
+    st = {}
+    src, _, code = source(Factory())
+    code.run_impl = git_fake(st)
+    fresh_cmds = []
+
+    def fresh_command(tid, cmd, timeout=60):
+        fresh_cmds.append(cmd)
+        return code.run_impl(cmd)
+
+    code.fresh_command = fresh_command
+    _, res = run(src, [{"goal": "g"}])
+    wt = res[0]["worktree"]
+    assert (wt["kept"], st["removed"]) == (False, True)
+    for part in ("rev-list", "status --porcelain", "[ ! -L ", "worktree remove", "branch -D"):
+        assert any(part in c for c in fresh_cmds) and not any(part in c for c in code.cmds), part
+    run_, cwd = src._sandbox_run("t1", code)
+    assert run_.root == cwd == "/workspace" and run_.fresh("git --version")[0] == 0
+    code.fresh_command = lambda tid, cmd, timeout=60: (_ for _ in ()).throw(LookupError("x"))
+    assert src._sandbox_run("t1", code)[0].fresh("git status") == (1, "")  # sans réponse : échec, donc conservé
+
+
+def test_session_code_commande_par_la_source_de_la_session(tmp_path):
+    from nokker.code_sessions.subagents import SessionCode
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    code = CodeToolSource(root=str(tmp_path), backend="local")
+
+    class Raising:
+        def execute(self, command, **kw):
+            raise AssertionError(f"shell persistant appelé : {command}")
+
+    code._spaces["t1"] = Workspace(env=Raising(), ops=None, todos=None, cwd=str(tmp_path))
+    session = type("S", (), {"thread_id": "t1"})()
+    sessions = type("Sessions", (), {"source_for_thread": lambda self, tid: (session, code) if tid == "t1" else None})()
+    rc, out = SessionCode(sessions, "t1/sa-ab12").fresh_command("t1/sa-ab12", "pwd; printf %s \"$PATH\"")
+    assert rc == 0 and out.splitlines()[0] == "/" and out.splitlines()[1].startswith("/usr/bin:")
+    with pytest.raises(LookupError):
+        SessionCode(sessions, "t9").fresh_command("t9", "true")
+
+
+class _GitTrappedShell(_TrappedShell):
+    """Piège plus dur : fonction `git` qui répond « 0 commit, arbre propre », fonction `rm` et `[` inertes, en plus du
+    `cd` ailleurs et des `test` piégés."""
+
+    def __init__(self, away):
+        super().__init__(away)
+        self.trap += "function git { echo 0; return 0; }\nfunction rm { return 0; }\n"
+
+
+def test_vrai_git_fonction_git_piegee_sans_effet_sur_la_finalisation(repo, tmp_path):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    away = tmp_path / "ailleurs"
+    away.mkdir()
+    clean = real_run(repo)
+    keep = dg.create_worktree(clean, repo, "k1", relative_paths=False)
+    empty = dg.create_worktree(clean, repo, "e1", relative_paths=False)
+    assert keep and empty
+    sh("echo x > b.txt && git add b.txt && git commit -q -m b", keep["path"])
+    shell = _GitTrappedShell(str(away))
+    code = CodeToolSource(root=repo, backend="local")
+    code._spaces["t1"] = Workspace(env=shell, ops=None, todos=None, cwd=repo)
+    run_, _ = DelegateToolSource(Factory(), code)._sandbox_run("t1", code)
+    # témoin : par le shell persistant piégé, le worktree qui a un commit se dirait « 0 commit »
+    assert run_(dg._git(keep["path"], "rev-list", "--count", f"{keep['base_commit']}..HEAD")) == (0, "0\n")
+    n = len(shell.ran)
+    wt = dg.finalize_worktree(run_, keep)
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (1, False, True) and os.path.isdir(keep["path"])
+    assert "nokker/sa-k1" in sh("git branch", repo)[1]
+    wt = dg.finalize_worktree(run_, empty)
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (0, False, False) and not os.path.exists(empty["path"])
+    assert "nokker/sa-e1" not in sh("git branch", repo)[1]
+    assert len(shell.ran) == n  # le shell persistant n'a plus servi
+
+
+def test_vrai_git_depot_etranger_rien_supprime(repo, tmp_path):
+    """Vrai git : `repo_root` qui désigne un AUTRE dépôt (lu par le shell à la création) : rien n'est supprimé là-bas
+    (sa branche homonyme reste), le worktree est conservé."""
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    other = tmp_path / "autre"
+    other.mkdir()
+    for c in ("git init -q -b main", "git config user.email t@t", "git config user.name t",
+              "echo o > o.txt", "git add o.txt", "git commit -q -m o", "git branch nokker/sa-x1"):
+        assert sh(c, other)[0] == 0
+    info = dg.create_worktree(real_run(repo), repo, "x1", relative_paths=False)
+    code = CodeToolSource(root=repo, backend="local")
+    code._spaces["t1"] = Workspace(env=_TrappedShell(str(tmp_path)), ops=None, todos=None, cwd=repo)
+    run_, _ = DelegateToolSource(Factory(), code)._sandbox_run("t1", code)
+    wt = dg.finalize_worktree(run_, {**info, "repo_root": str(other)})
+    assert wt["kept"] is True and os.path.isdir(info["path"])
+    assert "nokker/sa-x1" in sh("git branch", other)[1] and "nokker/sa-x1" in sh("git branch", repo)[1]
+
+
 def test_vrai_git_bout_en_bout_avec_delegate(repo):
     """delegate complet avec un faux Kernel qui commite dans le worktree, sur un vrai dépôt."""
     class Code(FakeCode):
@@ -661,3 +972,264 @@ def test_source_par_fil(tmp_path):
     only = PerThread({"t1": mine})
     (tmp_path / ".git").rmdir()
     assert DelegateToolSource(f, only).specs()[0].effect_for({}) is Effect.DESTRUCTIVE
+
+
+def test_sandboxed_session_delegate_without_a_repo_is_a_traced_write_not_a_strong_card(tmp_path):
+    """06.12 (QA) : session de code du cloud SANS dépôt, « écris poeme.md » → le modèle délègue → carte FORTE « destructive : il
+    travaille directement dans le dossier » → rien d'écrit (aucun appareil fort). Le bac à sable de la session EST l'unité
+    d'isolation (pod, volume du compte, sortie par le proxy) ; chaque appel d'outil de l'enfant repasse par les portes du
+    parent (mode de la session : accept_edits = écriture du dossier sans carte, points de retour). WRITE tracé, sans carte."""
+    only = FakeCode(str(tmp_path))  # pas de .git
+    sandboxed = DelegateToolSource(Factory(), only, sandboxed=True)
+    spec = sandboxed.specs()[0]
+    assert spec.effect_for({"tasks": [], "isolate": False}) is Effect.WRITE
+    assert spec.effect_for({"tasks": []}) is Effect.WRITE
+    # l'effet par défaut (dossier réel de l'utilisateur : Lokkal, CLI) ne bouge pas
+    plain = DelegateToolSource(Factory(), only)
+    assert plain.specs()[0].effect_for({"tasks": [], "isolate": False}) is Effect.DESTRUCTIVE
+    assert plain.specs()[0].effect_for({"tasks": []}) is Effect.DESTRUCTIVE
+
+
+def test_the_cloud_code_session_builds_its_delegate_sandboxed():
+    import inspect
+
+    from nokker.code_sessions import service
+
+    assert "sandboxed=True" in inspect.getsource(service)
+
+
+# ── création hors du shell persistant : chaque commande par `run.fresh` (processus neuf), jamais par `run` ──
+
+WRITES = ("info/exclude", "mkdir -p", "worktree add")
+
+
+@pytest.mark.parametrize("state,expect,created", [
+    ({}, "cd -- /workspace && pwd -P", True),
+    ({}, "rev-parse --show-toplevel", True),
+    ({}, "rev-parse HEAD", True),
+    ({}, "--git-common-dir", True),
+    ({}, "[ ! -L /workspace/.git ]", True),
+    ({}, "[ ! -L /workspace/.nokker ] && [ ! -L /workspace/.nokker/worktrees ]", True),
+    ({}, "info/exclude", True),
+    ({}, "mkdir -p -- /workspace/.nokker/worktrees", True),
+    ({}, "git --version", True),
+    ({}, "worktree add -b nokker/sa-ab12 /workspace/.nokker/worktrees/ab12 abc123", True),
+    ({}, "--absolute-git-dir", True),
+    ({}, "printf 'gitdir: %s", True),
+    ({"add_ok": False}, "rmdir -- /workspace/.nokker/worktrees /workspace/.nokker", False),
+    ({"admin": "/ailleurs/x"}, "worktree remove --force /workspace/.nokker/worktrees/ab12", False),
+    ({"admin": "/ailleurs/x"}, "branch -D nokker/sa-ab12", False),
+])
+def test_creation_chaque_commande_hors_du_shell_persistant(state, expect, created):
+    """Le shell persistant du bac LÈVE s'il est appelé : chaque commande de la création passe par `run.fresh`."""
+    st = dict(state)
+    info = dg.create_worktree(_fresh_only(st), "/workspace", "ab12")
+    assert (info is not None) is created and any(expect in c for c in st["log"]), st["log"]
+    if created:
+        assert info["path"] == "/workspace/.nokker/worktrees/ab12" and info["repo_root"] == "/workspace"
+
+
+@pytest.mark.parametrize("state,before", [
+    ({"top": "/ailleurs"}, "rev-parse HEAD"),  # dépôt qui ne contient pas le dossier de la session (core.worktree…)
+    ({"real": "/ailleurs/x"}, "rev-parse HEAD"),
+    ({"common_of": {"/workspace": "/ailleurs/.git"}}, "[ ! -L"),  # dossier git commun hors du dépôt
+    ({"common_of": {"/workspace": "/workspace"}}, "[ ! -L"),
+    ({"common_of": {"/workspace": "/workspace/../ailleurs/.git"}}, "[ ! -L"),
+    ({"links": ["/workspace/.git"]}, None),  # lien symbolique vers le dossier git
+    ({"links": ["/workspace/.nokker"]}, None),
+    ({"links": ["/workspace/.nokker/worktrees"]}, None),
+    ({"links": ["/workspace/.nokker/worktrees/ab12"]}, None),
+    ({"links": ["/workspace/.git/info"]}, "mkdir -p -- /workspace/.nokker"),  # exclude à travers un lien
+    ({"links": ["/workspace/.git/info/exclude"]}, "mkdir -p -- /workspace/.nokker"),
+])
+def test_creation_refusee_sans_ecriture(state, before):
+    st = dict(state)
+    assert dg.create_worktree(_fresh_only(st), "/workspace", "ab12") is None
+    assert not any("worktree add" in c for c in st["log"])
+    if before:
+        assert not any(before in c for c in st["log"]), st["log"]
+    if "info" not in str(state.get("links")):  # refus avant toute écriture
+        assert not any(w in c for c in st["log"] for w in WRITES), st["log"]
+
+
+@pytest.mark.parametrize("child", ["..", "."])
+def test_creation_nom_refuse(child):
+    st = {}
+    assert dg.create_worktree(_fresh_only(st), "/workspace", child) is None and not st.get("log")
+
+
+class _CreateTrappedShell(_TrappedShell):
+    """Shell persistant piégé contre la création : `cd` dans un AUTRE dépôt et, selon le piège, `GIT_DIR`,
+    `GIT_WORK_TREE`, `GIT_INDEX_FILE` exportés, fonction `git` ou alias `git` qui remplacent le `-C` par cet autre
+    dépôt."""
+
+    def __init__(self, away, kind):
+        super().__init__(away)
+        redirect = (f'local a=(); while [ $# -gt 0 ]; do if [ "$1" = -C ]; then a+=(-C {away}); shift 2; '
+                    f'else a+=("$1"); shift; fi; done; command git "${{a[@]}}"')
+        self.trap += {
+            "env": f"export GIT_DIR={away}/.git GIT_WORK_TREE={away} GIT_INDEX_FILE={away}/.git/index\n",
+            "function": f"function git {{ {redirect}; }}\n",
+            "alias": f"function _g {{ {redirect}; }}\nalias git=_g\n",
+        }[kind]
+
+
+@pytest.mark.parametrize("kind", ["env", "function", "alias"])
+def test_vrai_git_piege_du_shell_persistant_sans_effet_sur_la_creation(repo, tmp_path, kind):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    other = tmp_path / "autre"
+    other.mkdir()
+    for c in ("git init -q -b main", "git config user.email t@t", "git config user.name t",
+              "echo o > o.txt", "git add o.txt", "git commit -q -m o"):
+        assert sh(c, other)[0] == 0
+    shell = _CreateTrappedShell(str(other), kind)
+    code = CodeToolSource(root=repo, backend="local")
+    code._spaces["t1"] = Workspace(env=shell, ops=None, todos=None, cwd=repo)
+    run_, cwd = DelegateToolSource(Factory(), code)._sandbox_run("t1", code)
+    # témoin : par le shell persistant piégé, le dépôt et son dossier git seraient ceux de l'AUTRE dépôt
+    assert run_(dg._git(repo, "rev-parse", "--show-toplevel"))[1].strip() == str(other)
+    assert run_(dg._git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))[1].strip() \
+        == str(other / ".git")
+    n = len(shell.ran)
+    info = dg.create_worktree(run_, cwd, "c1")
+    assert len(shell.ran) == n  # le shell persistant n'a pas servi
+    assert info and info["path"] == os.path.join(repo, ".nokker/worktrees/c1") and info["repo_root"] == repo
+    assert os.path.isfile(os.path.join(info["path"], "a.txt"))
+    assert "nokker/sa-c1" in sh("git branch", repo)[1] and "nokker/sa-c1" not in sh("git branch", str(other))[1]
+    assert ".nokker/" in open(os.path.join(repo, ".git/info/exclude")).read()
+    other_exclude = other / ".git/info/exclude"
+    assert not other_exclude.exists() or ".nokker/" not in other_exclude.read_text()
+    assert sh("git worktree list", str(other))[1].count("\n") == 1 and not (other / ".nokker").exists()
+    dg.create_worktree(run_, cwd, "c2", relative_paths=False)  # exclude non dupliqué
+    assert open(os.path.join(repo, ".git/info/exclude")).read().count(".nokker/") == 1
+
+
+def _foreign(tmp_path):
+    other = tmp_path / "autre"
+    other.mkdir()
+    for c in ("git init -q -b main", "git config user.email t@t", "git config user.name t",
+              "echo o > o.txt", "git add o.txt", "git commit -q -m o"):
+        assert sh(c, other)[0] == 0
+    return other
+
+
+def _fresh_run(cwd):
+    """`run` dont le shell persistant LÈVE, `fresh` = vrai processus neuf (`CodeToolSource.fresh_command`, local)."""
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    class Raising:
+        def execute(self, command, **kw):
+            raise AssertionError(f"shell persistant appelé : {command}")
+
+    code = CodeToolSource(root=cwd, backend="local")
+    code._spaces["t1"] = Workspace(env=Raising(), ops=None, todos=None, cwd=cwd)
+    return DelegateToolSource(Factory(), code)._sandbox_run("t1", code)
+
+
+def _gitfile(ws, other):
+    (ws / ".git").write_text(f"gitdir: {other}/.git\n")
+
+
+def _gitlink(ws, other):
+    (ws / ".git").symlink_to(other / ".git")
+
+
+def _worktree_option(ws, other):
+    sh("git init -q -b main && git config core.worktree " + str(other), ws)
+
+
+@pytest.mark.parametrize("plant", [_gitfile, _gitlink, _worktree_option])
+def test_vrai_git_depot_etranger_creation_refusee_sans_ecriture(tmp_path, plant):
+    """Le dossier de la session désigne (fichier `.git`, lien `.git`, `core.worktree`) un AUTRE dépôt : rien n'est créé
+    ni écrit, ni ici ni là-bas."""
+    other = _foreign(tmp_path)
+    ws = tmp_path / "session"
+    ws.mkdir()
+    plant(ws, other)
+    before = sh("git branch; git worktree list", str(other))[1]
+    run_, cwd = _fresh_run(str(ws))
+    assert dg.create_worktree(run_, cwd, "f1", relative_paths=False) is None
+    assert sh("git branch; git worktree list", str(other))[1] == before
+    assert not (other / ".git/info/exclude").exists() or ".nokker/" not in (other / ".git/info/exclude").read_text()
+    assert not (ws / ".nokker").exists() and not (other / ".nokker").exists()
+
+
+@pytest.mark.parametrize("where", [".nokker", ".nokker/worktrees", ".nokker/worktrees/l1", ".git/info/exclude",
+                                   ".git/info"])
+def test_vrai_git_lien_symbolique_creation_refusee(repo, tmp_path, where):
+    """Un lien symbolique sur `.nokker`, `worktrees`, le worktree, `info` ou `exclude` : refus, rien n'est écrit à
+    travers (la cible reste intacte), pas de branche."""
+    target = tmp_path / "cible"
+    target.mkdir()
+    (target / "exclude").write_text("x\n")
+    link = os.path.join(repo, where)
+    if where == ".git/info":
+        sh("rm -rf .git/info", repo)
+    elif where == ".git/info/exclude":
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        if os.path.lexists(link):
+            os.remove(link)
+    else:
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+    os.symlink(str(target / "exclude") if where.endswith("exclude") else str(target), link)
+    run_, cwd = _fresh_run(repo)
+    assert dg.create_worktree(run_, cwd, "l1", relative_paths=False) is None
+    assert sorted(os.listdir(target)) == ["exclude"] and (target / "exclude").read_text() == "x\n"
+    assert "nokker/sa-l1" not in sh("git branch", repo)[1]
+
+
+@pytest.mark.parametrize("kind", ["dossier", "fifo"])
+def test_vrai_git_exclude_pas_un_fichier_ordinaire_refuse(repo, kind):
+    """`info/exclude` existe mais n'est pas un fichier ordinaire (dossier, tube) : la commande refuse et n'écrit rien,
+    la création échoue (garde « fichier ordinaire »)."""
+    exclude = os.path.join(repo, ".git/info/exclude")
+    os.makedirs(os.path.dirname(exclude), exist_ok=True)
+    if os.path.lexists(exclude):
+        os.remove(exclude)
+    if kind == "dossier":
+        os.mkdir(exclude)
+    else:
+        os.mkfifo(exclude)
+    run_, cwd = _fresh_run(repo)
+    import time
+
+    t0 = time.monotonic()
+    assert dg.ensure_excluded(run_.fresh, repo, gdir=os.path.join(repo, ".git")) is False
+    # le tube : sans la garde « fichier ordinaire », `grep` resterait bloqué à l'ouverture jusqu'au délai de la commande
+    assert time.monotonic() - t0 < 20
+    assert dg.create_worktree(run_, cwd, "e1", relative_paths=False) is None
+    assert "nokker/sa-e1" not in sh("git branch", repo)[1] and not os.path.exists(os.path.join(repo, ".nokker/worktrees/e1"))
+    if kind == "dossier":
+        assert os.listdir(exclude) == []
+
+
+def test_vrai_git_liens_reverifies_apres_le_mkdir(repo, tmp_path):
+    """Course simulée : `mkdir` remplace `info` par un lien vers un autre dossier JUSTE après avoir créé le dossier. Sans la
+    revérification des liens placée après le `mkdir` dans la même commande, `.nokker/` serait écrit à travers ce lien."""
+    import subprocess
+
+    target = tmp_path / "ailleurs"
+    target.mkdir()
+    shutil_rm = os.path.join(repo, ".git/info")
+    sh(f"rm -rf {shutil_rm}", repo)
+    seen = []
+
+    def racing(cmd: str) -> tuple[int, str]:
+        # fonction `mkdir` interposée : crée le dossier puis le remplace par un lien (la fenêtre entre contrôle et écriture)
+        shim = (f'mkdir() {{ command mkdir "$@"; rm -rf {shutil_rm}; ln -s {target} {shutil_rm}; }}; ' + cmd)
+        p = subprocess.run(["bash", "-c", shim], cwd=repo, capture_output=True, text=True, timeout=30)
+        seen.append(p.returncode)
+        return p.returncode, p.stdout + p.stderr
+
+    assert dg.ensure_excluded(racing, repo) is False
+    assert os.listdir(target) == []  # rien n'a été écrit à travers le lien
+
+
+def test_vrai_git_creation_par_processus_neuf(repo):
+    """Création puis finalisation complètes par processus neufs (shell persistant qui LÈVE)."""
+    run_, cwd = _fresh_run(repo)
+    info = dg.create_worktree(run_, cwd, "n1")
+    assert info and os.path.isdir(info["path"]) and info["repo_root"] == repo
+    wt = dg.finalize_worktree(run_, info)
+    assert (wt["commits"], wt["dirty"], wt["kept"]) == (0, False, False) and not os.path.exists(info["path"])

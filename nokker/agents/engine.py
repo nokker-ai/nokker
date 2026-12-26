@@ -65,7 +65,7 @@ _APPROVAL_REF = re.compile(r"\[approval:([A-Za-z0-9_-]{1,64})\]")
 # Lectures toujours permises dans un passage qui restreint ses outils (`tools` de la carte).
 _ALWAYS_TOOLS = frozenset({"memory_search", "memory_get", "clarify", "tool_find", "escalate_to_human"})
 # Cartes des planchers (`nokker/tools/ssh.py::PROD_RULE`, `TRUST_RULE`) : jamais levées par une règle d'agent.
-_FLOOR_RULES = frozenset({"ops:prod", "ops:trust_host",
+_FLOOR_RULES = frozenset({"ops:prod", "ops:prod:session", "ops:trust_host", "ops:prod:secret_env",
                           # boîte mail posée dans Lokkal : envoi et corbeille, carte forte jamais levée par une règle
                           "permissions:local_connector_strong",
                           # profil mineur d'un foyer (X23) : envoi externe et destructif, carte forte de son représentant

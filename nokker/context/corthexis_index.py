@@ -85,6 +85,12 @@ class CorthexisSemanticIndex:
     # ───────────── écriture ─────────────
 
     def index_episode(self, ep: Episode, body: str) -> None:
+        from nokker.core import erasures
+
+        tenant = tenant_of_thread(ep.thread_id)
+        if erasures.last(tenant) > 0:  # compte supprimé (effacement général du locataire) : plus rien ne s'écrit
+            logger.info("indexation de session abandonnée (compte effacé)")
+            return
         project = project_of(ep.thread_id)
         d = self.root / project
         d.mkdir(parents=True, exist_ok=True)
@@ -92,7 +98,7 @@ class CorthexisSemanticIndex:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(render_note(ep, body), encoding="utf-8")
         tmp.replace(path)  # atomique : l'indexeur ne lit jamais un fichier à moitié écrit
-        self._remember_tenant(project, tenant_of_thread(ep.thread_id))
+        self._remember_tenant(project, tenant)
         self._enqueue(project)
 
     def enqueue_project(self, project: str) -> None:

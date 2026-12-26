@@ -18,7 +18,7 @@ CTX = ToolContext(thread_id="th_1", turn_index=0, channel="api")
 
 @pytest.fixture(autouse=True)
 def _classify(monkeypatch):
-    monkeypatch.setattr("nokker.tools.code.classify_command", lambda command: Effect.WRITE)
+    monkeypatch.setattr("nokker.tools.code.classify_command", lambda command, *a, **k: Effect.WRITE)
 
 
 RECOGNISED = [

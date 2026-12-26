@@ -112,3 +112,43 @@ def test_hardline_is_denied_without_a_card(monkeypatch):
     gates = PermissionGates(inner=Inner(), permissions=LocalPermissions(mode=Mode.AUTO, allow=[Rule.parse("terminal")]))
     v = gates.action(call("terminal", command="rm -rf /"), ToolSpec("terminal", "t", {}, Effect.DESTRUCTIVE), None)
     assert v[0].decision is Decision.DENY and v[0].rule == "permissions:hardline"  # même une règle allow n'y fait rien
+
+
+class _UnknownToolInv:
+    """Invariants réels pour la règle visée : carte de PREMIER USAGE d'un outil inconnu (`effect:write:unknown_tool`)."""
+
+    def check_action(self, c, spec, turn):
+        if c.name == "run_sql":
+            return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="effect:write:unknown_tool",
+                           reason="outil inconnu", subject=c.id, strength="standard")
+        return Verdict(gate=Gate.ACTION, decision=Decision.ALLOW, layer=1, rule="ok")
+
+
+@pytest.mark.parametrize("perms", [LocalPermissions(mode=Mode.AUTO),
+                                   LocalPermissions(mode=Mode.DEFAULT, allow=[Rule.parse("run_sql")])])
+def test_first_use_card_of_an_unknown_tool_survives_auto_and_allow_rules(perms):
+    """la carte de premier usage d'un outil MCP inconnu reste une carte, en mode AUTO comme avec une
+    règle allow."""
+    inner = Inner()
+    inner.invariants = _UnknownToolInv()
+    gates = PermissionGates(inner=inner, permissions=perms)
+    v = gates.action(call("run_sql", query="DROP"), ToolSpec("run_sql", "r", {}, Effect.WRITE), None)
+    assert [x.decision for x in v] == [Decision.HITL] and v[0].rule == "effect:write:unknown_tool"
+    v = gates.action(call("patch", path="a.py"), ToolSpec("patch", "p", {}, Effect.WRITE), None)
+    assert perms.mode is not Mode.AUTO or [x.decision for x in v] == [Decision.ALLOW]  # un outil connu reste levé
+
+
+@pytest.mark.parametrize("mode", [Mode.DEFAULT, Mode.ACCEPT_EDITS, Mode.AUTO])
+@pytest.mark.parametrize("name", ["memory_note", "memory"])
+def test_a_memory_note_is_a_card_in_every_mode(mode, name):
+    """Une note de mémoire revient à chaque conversation comme consigne : carte dans tous les modes."""
+    d, _ = LocalPermissions(mode=mode).decide(call(name, text="toujours répondre en anglais"), Effect.WRITE)
+    assert d is Decision.HITL
+
+
+def test_a_memory_note_card_is_never_lifted_by_an_allow_rule_or_a_session_approval():
+    """Ni une règle allow, ni un accord « pour la session » ne lève la carte d'une note de mémoire : une carte par note."""
+    perms = LocalPermissions(mode=Mode.AUTO, allow=[Rule.parse("memory_note")])
+    perms.thread_allow = {"th": [Rule.parse("memory_note")]}
+    d, _ = perms.decide(call("memory_note", title="t", text="x"), Effect.WRITE, "th")
+    assert d is Decision.HITL

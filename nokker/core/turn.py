@@ -82,6 +82,10 @@ class Message:
     # active). Jamais affichés à la personne, jamais envoyés à un autre fournisseur (`strip_thinking`), absents de
     # `to_openai()` sans `thinking=True`. Vide (défaut) = rien ne change, y compris dans le stockage JSON.
     thinking_blocks: list[dict[str, Any]] = field(default_factory=list)
+    # Classe de données du message posée À SA NAISSANCE (résultat d'outil : `standard` | `confidential[:codes]`, docs/DATA-CLASS.md),
+    # persistée avec le tour quand elle existe. None (défaut, aucun palier restreint) : rien ne change, ni au stockage ni au fil.
+    # Jamais dans `to_openai` : le modèle ne la voit pas.
+    data_class: str | None = None
 
     def to_openai(self, thinking: bool = False) -> dict[str, Any]:
         d: dict[str, Any] = {"role": self.role, "content": self.content}
@@ -145,6 +149,9 @@ class ToolResult:
     # Note du garde-fou contre les boucles d'outils (`core/tool_loop_guard.py`) : ajoutée au message `tool` envoyé au modèle, jamais à
     # `content` (le mémo du tour, les événements et la détection de répétition lisent le résultat sans elle).
     loop_note: str = ""
+    # Classe de données du résultat (`core/data_class.py`), relevée au moment du résultat ; None = aucune politique active, ou
+    # résultat écrit par le noyau (refus, attente) qui ne porte aucune donnée d'une source. Jamais vue du modèle.
+    data_class: str | None = field(default=None, repr=False, compare=False)
 
 
 CALL_ID_PREFIX = "nc_"
@@ -318,12 +325,19 @@ class TurnInput:
     # Vrai quand `lang` est la langue de la personne ELLE-MÊME (son message : requête, `language_code`) et non un repli :
     # seule celle-là est mémorisée sur le fil (`Turn.lang_seen`).
     lang_recognized: bool = False
+    # Indice de langue du client (Telegram `language_code`) : simple REPLI, après le compte, le message détecté et la langue du
+    # fil. Il ne prime jamais sur ce que la personne vient d'écrire (une cliente en français qui écrit en anglais).
+    lang_hint: str | None = None
+    ui_lang: str | None = None  # `X-Nokker-Lang` du tour web (fr|en) : libellés d'écran cités ; jamais écrit dans le compte
     # Vrai quand `lang` repose sur un VRAI SIGNAL (requête, compte, message détecté, langue du fil, `NOKKER_LANG`) et non sur
     # le défaut du code (`fr` sans aucun signal) : la ligne de langue de l'en-tête n'est rendue que dans ce cas.
     lang_signal: bool = False
     # Surface d'où le client écrit (`X-Nokker-Surface` : cli, acp, vscode, web, pwa), déjà validée sur la liste fermée
     # (`self_context.normalize_surface`) ; None = inconnue. Ne sert qu'à la ligne « Canal » du bloc `[Environnement]`.
     surface: str | None = None
+    # Origine du tour (nokker/tenancy/origin.py) : `person` | `headless` | `background`, dérivée du justificatif vérifié par le
+    # serveur ; vide = non renseignée (traitée comme `person`).
+    origin: str = ""
 
 
 @dataclass
@@ -334,9 +348,12 @@ class Turn:
     index: int
     input: InputCheck
     channel: str = "api"
+    # Délai (ms) avant le PREMIER jeton (texte ou arguments d'outil) du dernier appel modèle ; None hors flux. Journal `appel :` seulement.
+    first_token_ms: int | None = field(default=None, repr=False, compare=False)
     sender: str | None = None  # identité de l'humain du tour : un GO ne vaut que venant d'un expéditeur autorisé
     reply: str = ""
     messages: list[Message] = field(default_factory=list)  # messages produits pendant le tour (assistant/tool)
+    memory_served: int = 0  # appels mémoire SERVIS dans ce tour (le budget `memory_calls_per_turn` ne compte que ceux-là)
     calls: list[LLMCall] = field(default_factory=list)
     verdicts: list[Verdict] = field(default_factory=list)
     escalated: bool = False
@@ -384,6 +401,7 @@ class Turn:
     notice: str = ""
     # Surface du client (`TurnInput.surface`), lue par le bloc `[Environnement]` ; non persistée.
     surface: str | None = None
+    origin: str = ""  # origine du tour (nokker/tenancy/origin.py) ; vide = personne. Non persistée.
     # Question à choix posée par `clarify` (drapeau `host_clarify_options`, nokker/tools/clarify.py) : pour les clients
     # seulement (`question.asked`, `nokker.question`), jamais persistée ni vue par le modèle (qui garde le texte de la
     # réponse). None = pas de question, ou drapeau éteint.

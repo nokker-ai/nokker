@@ -70,9 +70,23 @@ MAX_IN_FLIGHT = 64
 RESPONSE_TIMEOUT = 60
 DELEGATION_RESPONSE_TIMEOUT = 900   # délégation (X21) : chat/completions synchrone d'un agent, jusqu'à 15 min
 STREAM_IDLE = 3600
-RECHECK_EVERY = 600
+RECHECK_EVERY = 60            # revalidation de chaque tunnel ouvert auprès de nokker.ai (GATEWAY.md §4.1 : renommage, révocation)
+PING_EVERY = 25
+TICK = 5                       # pas de la boucle de surveillance d'un tunnel
+GONE_TTL = 86400               # un nom retiré (renommé, révoqué) répond 404 « inconnu » pendant 24 h
+GONE_MAX = 5000
 PAGE_RE = re.compile(r"^[A-Za-z0-9._~-]+(/[A-Za-z0-9._~-]+)*$")
 NAME_RE = re.compile(r"^(?!-)(?!.*--)[a-z0-9-]{3,30}(?<!-)$")
+# Mêmes noms réservés que le noyau (nokker/cloud/link.py::RESERVED_NAMES, docs/GATEWAY.md §4) : jamais attribués, donc l'adresse
+# répond 404 « inconnu » (et non « ta machine est hors ligne »). Si le noyau allonge sa liste, allonger celle-ci.
+RESERVED_NAMES = frozenset({
+    "login", "support", "admin", "relay", "api", "www", "mail", "nokker", "app", "status", "help", "secure", "account",
+    "google", "microsoft", "apple", "github", "gitlab", "stripe", "paypal", "amazon", "cloudflare", "openai", "anthropic"})
+
+
+def valid_name(name: str) -> bool:
+    """Forme valide ET non réservée (réservés : la liste ci-dessus et tout nom commençant par « nokker »)."""
+    return bool(NAME_RE.match(name)) and name not in RESERVED_NAMES and not name.startswith("nokker")
 HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "trailer",
        "proxy-authorization", "proxy-authenticate", "host", "content-length"}
 STRIP_REQ = HOP | {"cookie", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
@@ -93,7 +107,9 @@ SCREEN_WS_MAX = 2              # flux d'écran simultanés par machine
 SCREEN_WS_MAX_S = 20 * 60      # durée maximale d'un flux (le ticket vaut 15 min)
 SCREEN_WS_CHUNK = 256 * 1024
 CAST_FRAME_QS_RE = re.compile(r"^(?:exp=[0-9]{10,12}&sig=[0-9a-f]{32}|sig=[0-9a-f]{32}&exp=[0-9]{10,12})$")
-PAGES_CSP = "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+# = nokker/pages/store.py::PAGES_CSP (relais et noyau servent la MÊME valeur ; test d'égalité) : pages du modèle SANS script,
+# ni formulaire, ni fenêtre, ni cadre, aucun appel réseau (mesures de front du 23.12.2026).
+PAGES_CSP = ("default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox")
 PAGES_TOKEN_MAX_TTL = 60          # jeton de pages : exp − iat (BUBBLES §10.3)
 CAP_TTL = 3600                    # capacité d'URL des iframes
 EXPIRED_HTML = ('<!doctype html><meta charset="utf-8"><title>Lien expiré</title>'
@@ -102,6 +118,33 @@ EXPIRED_HTML = ('<!doctype html><meta charset="utf-8"><title>Lien expiré</title
 RT_COOKIE = "__Host-nk_rt"        # renouvellement de la connexion par la passerelle (§7.3)
 RT_MAX_AGE = 30 * 86400
 GW_BODY_MAX = 8 << 10
+OFFLINE_TEXT = "Ta machine est hors ligne : lance Lokkal sur elle.\n"
+
+
+UNREACHABLE_TEXT = "Ta machine ne répond pas : vérifie que Lokkal tourne sur elle.\n"
+
+
+def unreachable_response() -> web.Response:
+    """Tunnel ouvert mais la machine n'a pas répondu comme il faut : 503 + Retry-After, pour la même raison que offline_response."""
+    return web.Response(status=503, text=UNREACHABLE_TEXT, headers={"Retry-After": "10", "Cache-Control": "no-store"})
+
+
+SLOW_TEXT = "Ta machine met trop de temps à répondre : réessaie dans un instant.\n"
+
+
+def slow_response() -> web.Response:
+    """Délai de réponse dépassé : 503 + Retry-After (le bord Cloudflare remplace aussi le corps d'une 504)."""
+    return web.Response(status=503, text=SLOW_TEXT, headers={"Retry-After": "10", "Cache-Control": "no-store"})
+
+
+def offline_response(headers=None) -> web.Response:
+    """Machine sans tunnel. 503 + Retry-After, PAS 502 : le bord Cloudflare remplace tout corps de 502/504 par son
+    « error code: 502 » (16 octets, mesuré le 06.12.2026 sur un nom valide sans machine) ; une 503 arrive intacte."""
+    h = {"Retry-After": "10", "Cache-Control": "no-store"}
+    h.update(headers or {})
+    return web.Response(status=503, text=OFFLINE_TEXT, headers=h)
+
+
 GW_RATE = (20, 60.0)              # /_gw : 20 requêtes par minute et par IP
 PUBLIC_ID_RE = re.compile(r"^[A-Za-z0-9_-]{24}$")   # id public d'une page (≠ page_id), tiré au hasard à la publication
 PUBLIC_MAX = 6 << 20              # corps d'une page publique (5 Mio de page + marge)
@@ -109,9 +152,7 @@ PUBLIC_RATE_IP = (60, 60.0)       # par page et par IP : 60 vues par minute
 PUBLIC_RATE_PAGE = (1200, 60.0)   # par page, toutes IP : 1200 vues par minute
 # Pages publiques : leur propre JS en ligne seulement, aucune source externe, aucun appel réseau, aucun formulaire,
 # jamais dans un cadre ; origine opaque (sandbox sans allow-same-origin). Rien de ce que le relais ajoute n'est un script.
-PUBLIC_CSP = ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; "
-              "font-src data:; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'; "
-              "frame-ancestors 'none'; sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox")
+PUBLIC_CSP = ("default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; sandbox")  # = nokker/pages/store.py::PUBLIC_PAGES_CSP
 PUBLIC_PERMISSIONS = ("camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), "
                       "hid=(), clipboard-read=(), display-capture=(), publickey-credentials-get=()")
 
@@ -170,6 +211,9 @@ class Settings:
 
 # --------------------------------------------------------------------------------------------- identités
 MachineCheck = Callable[[str], Awaitable[Machine | None]]
+# Verdict d'une REVALIDATION : « ok » (la machine), « refused » (jeton refusé : révoquée, 401/403/404), « unavailable »
+# (nokker.ai injoignable ou en 5xx : le tunnel est GARDÉ, une panne du noyau ne ferme pas les tunnels).
+MachineVerify = Callable[[str], Awaitable[tuple[str, Machine | None]]]
 TokenCheck = Callable[[str], Awaitable[dict | None]]
 CorePost = Callable[..., Awaitable[tuple[int, Any]]]   # (chemin, corps, client_ip=…) → (statut, JSON) ; 0 = injoignable
 Presence = Callable[[str, bool], Awaitable[None]]               # (jeton de machine, en ligne)
@@ -199,6 +243,24 @@ class CoreClient:
         except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as e:
             log.warning("vérification de machine impossible : %s", e)
             return None
+
+    async def machine_verdict(self, token: str) -> tuple[str, Machine | None]:
+        """Même appel que `machine`, mais qui distingue un REFUS (révocation : le tunnel doit tomber) d'une indisponibilité
+        (le tunnel reste). Sert à la revalidation toutes les 60 s."""
+        try:
+            async with self.http.get(f"{self.s.core_url}/v1/gateway/machine",
+                                     headers={"Authorization": f"Bearer {token}"},
+                                     timeout=aiohttp.ClientTimeout(total=10)) as r:
+                if r.status in (401, 403, 404):
+                    return "refused", None
+                if r.status != 200:
+                    return "unavailable", None
+                d = await r.json()
+                return "ok", Machine(str(d["machine_id"]), str(d["name"]), str(d["tenant"]), bool(d.get("inference")),
+                                     pages_public=d.get("pages_public") is True)
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as e:
+            log.warning("revalidation de machine impossible : %s", e)
+            return "unavailable", None
 
     async def presence(self, token: str, online: bool) -> None:
         """Présence du tunnel (X15) : nokker.ai marque la machine en ligne / hors ligne sans attendre le prochain
@@ -319,7 +381,7 @@ def set_host_cookie(r: web.StreamResponse, name: str, value: str, *, samesite: s
 def with_report(html: bytes, href: str) -> bytes:
     """Lien de signalement d'une page publique, ajouté par le relais (docs/BUBBLES.md §10.4) : un lien, aucun script,
     avant le dernier `</body>` (sinon à la fin)."""
-    a = (f'<a data-nokker-report href="{escape(href, quote=True)}" target="_blank" rel="noopener noreferrer" '
+    a = (f'<a data-nokker-report href="{escape(href, quote=True)}" rel="noopener noreferrer" '
          'style="position:fixed;right:8px;bottom:8px;z-index:2147483647;padding:3px 8px;'
          'font:12px/1.4 system-ui,sans-serif;background:#fff;color:#444;border:1px solid #bbb;border-radius:4px;'
          'text-decoration:none">Signaler cette page</a>').encode()
@@ -462,12 +524,15 @@ class Relay:
     def __init__(self, s: Settings, check_machine: MachineCheck, check_token: TokenCheck,
                  core_post: CorePost | None = None, presence: Presence | None = None,
                  mirror_page: MirrorPage | None = None, mirror_public: MirrorPublic | None = None,
-                 used_tokens: Any = None, public_check: PublicCheck | None = None):
+                 used_tokens: Any = None, public_check: PublicCheck | None = None,
+                 verify_machine: MachineVerify | None = None):
         self.s = s
         self.mirror_page, self.mirror_public = mirror_page, mirror_public
         self.public_check = public_check  # registre de modération de nokker.ai ; None = aucune page publique servie
         self.check_machine, self.check_token, self.core_post = check_machine, check_token, core_post
         self.presence = presence
+        self.verify_machine = verify_machine or self._verify_by_check
+        self.gone: dict[str, float] = {}   # noms retirés (renommage, révocation) → fin de validité (monotonic)
         self._bg: set[asyncio.Task] = set()
         self.reg = Registry()
         # jti des jetons de pages consommés : mémoire (une réplique) ou registre partagé de nokker.ai
@@ -475,6 +540,27 @@ class Relay:
         self.gw_rate = RateLimit(*GW_RATE)
         self.pub_ip_rate = RateLimit(*PUBLIC_RATE_IP)
         self.pub_page_rate = RateLimit(*PUBLIC_RATE_PAGE)
+
+    async def _verify_by_check(self, token: str) -> tuple[str, Machine | None]:
+        """Sans client dédié (tests, usages simples) : `check_machine` seul ; None vaut refus."""
+        m = await self.check_machine(token)
+        return ("ok", m) if m is not None else ("refused", None)
+
+    def _forget(self, name: str) -> None:
+        now = time.monotonic()
+        if len(self.gone) >= GONE_MAX:
+            for k in [k for k, exp in self.gone.items() if exp < now] or [next(iter(self.gone))]:
+                self.gone.pop(k, None)
+        self.gone[name] = now + GONE_TTL
+
+    def is_gone(self, name: str) -> bool:
+        exp = self.gone.get(name)
+        if exp is None:
+            return False
+        if exp < time.monotonic():
+            del self.gone[name]
+            return False
+        return True
 
     # ---- routage par Host
     def parse_host(self, host: str) -> tuple[str, str] | None:
@@ -489,11 +575,11 @@ class Relay:
             return None
         if label.endswith("--pages"):
             name = label[: -len("--pages")]
-            return ("pages", name) if NAME_RE.match(name) else None
+            return ("pages", name) if valid_name(name) else None
         if label.endswith("--pub"):
             name = label[: -len("--pub")]
-            return ("pub", name) if NAME_RE.match(name) else None
-        return ("app", label) if NAME_RE.match(label) else None
+            return ("pub", name) if valid_name(name) else None
+        return ("app", label) if valid_name(label) else None
 
     async def handle(self, req: web.Request) -> web.StreamResponse:
         where = self.parse_host(req.headers.get("Host", ""))
@@ -511,10 +597,13 @@ class Relay:
                 return await self.tunnel(req)
             return web.Response(status=404, text="inconnu\n")
         t = self.reg.by_name.get(name)
+        if t is None and self.is_gone(name):
+            # nom renommé ou révoqué : « inconnu », jamais « hors ligne » (GATEWAY.md §4.1)
+            return web.Response(status=404, text="inconnu\n", headers={"Cache-Control": "no-store"})
         if t is None:
             if kind == "pages" and self.mirror_page is not None:
                 return await self.pages_offline(req, name)
-            return web.Response(status=502, text="machine hors ligne\n", headers={"Cache-Control": "no-store"})
+            return offline_response({"Cache-Control": "no-store"})
         if kind == "pages":
             return await self.pages(req, t)
         return await self.app(req, t)
@@ -539,6 +628,7 @@ class Relay:
             return ws
         t = Tunnel(m, ws, tok)
         await self.reg.put(t)
+        self.gone.pop(m.name, None)          # le nom est de nouveau porté par une machine
         log.info("tunnel ouvert : %s (%s)", m.name, m.machine_id)
         self._signal(tok, True)
         keep = asyncio.create_task(self._keepalive(t))
@@ -569,22 +659,40 @@ class Relay:
         task.add_done_callback(self._bg.discard)
 
     async def _keepalive(self, t: Tunnel) -> None:
-        """Ping toutes les 25 s ; revérifie le compte toutes les 10 min (inférence, révocation, nom)."""
-        last = time.monotonic()
+        """Ping toutes les 25 s ; revalide le tunnel auprès de nokker.ai toutes les 60 s (même appel qu'à l'ouverture,
+        GET /v1/gateway/machine) : machine révoquée, nom changé, inférence perdue → le tunnel est fermé. Une panne de
+        nokker.ai (injoignable, 5xx) ne ferme RIEN."""
+        last_ping = last_check = time.monotonic()
+        unavailable = False
         while not t.ws.closed:
-            await asyncio.sleep(25)
-            try:
-                await t.send({"t": "ping"})
-            except (TunnelClosed, ConnectionError):
-                return
-            if time.monotonic() - last >= RECHECK_EVERY:
-                last = time.monotonic()
-                m = await self.check_machine(t.token)
-                if m is None or not m.inference or m.name != t.machine.name:
-                    log.info("tunnel %s fermé : compte ou jeton plus valable", t.machine.name)
-                    await t.ws.close(code=4003, message=b"machine ou compte plus autorise")
+            await asyncio.sleep(TICK)
+            now = time.monotonic()
+            if now - last_ping >= PING_EVERY:
+                last_ping = now
+                try:
+                    await t.send({"t": "ping"})
+                except (TunnelClosed, ConnectionError):
                     return
-                t.machine.pages_public = m.pages_public  # droit de publier retiré : ses pages publiques tombent
+            if now - last_check < RECHECK_EVERY:
+                continue
+            last_check = time.monotonic()
+            verdict, m = await self.verify_machine(t.token)
+            if verdict == "unavailable":
+                if not unavailable:
+                    log.warning("revalidation du tunnel %s impossible (nokker.ai indisponible) : tunnel gardé", t.machine.name)
+                unavailable = True
+                continue
+            unavailable = False
+            if verdict == "refused" or m is None or m.name != t.machine.name or m.machine_id != t.machine.machine_id:
+                self._forget(t.machine.name)     # 404 « inconnu » pour l'ancien nom (révoquée ou renommée)
+                log.info("tunnel %s fermé : machine révoquée ou nom changé", t.machine.name)
+                await t.ws.close(code=4003, message=b"machine ou nom plus valable")
+                return
+            if not m.inference:
+                log.info("tunnel %s fermé : compte sans inférence", t.machine.name)
+                await t.ws.close(code=4003, message=b"compte plus autorise")
+                return
+            t.machine.pages_public = m.pages_public  # droit de publier retiré : ses pages publiques tombent
 
     # ---- requêtes du navigateur
     async def app(self, req: web.Request, t: Tunnel) -> web.StreamResponse:
@@ -613,7 +721,7 @@ class Relay:
         """Pont WebSocket navigateur ↔ tunnel ↔ écran noVNC de `sites-chrome` (via le web de la machine). La machine
         vérifie le ticket et ouvre le flux local (`wsok`) ; sinon 403, rien n'est accepté côté navigateur."""
         if t.closed.is_set():
-            return web.Response(status=502, text="machine hors ligne\n")
+            return offline_response()
         if t.screens >= SCREEN_WS_MAX:
             return web.Response(status=503, text="écran déjà ouvert\n", headers={"Retry-After": "5"})
         sid = next(t.ids)
@@ -654,7 +762,7 @@ class Relay:
             await ws.close()
             return ws
         except (asyncio.TimeoutError, TunnelClosed):
-            return web.Response(status=502, text="machine injoignable\n")
+            return unreachable_response()
         finally:
             t.screens -= 1
             t.streams.pop(sid, None)
@@ -718,7 +826,7 @@ class Relay:
         """Machine éteinte : la copie gardée en miroir, jamais sans preuve (docs/LOKKAL.md §7.23). Mêmes preuves et mêmes
         en-têtes qu'en ligne ; nokker.ai vérifie que le nom est une machine active du locataire prouvé (et la machine du
         jeton), que le compte a le miroir, et rend la copie avec son bandeau. Tout refus : « machine hors ligne »."""
-        offline = web.Response(status=502, text="machine hors ligne\n", headers={"Cache-Control": "no-store"})
+        offline = offline_response({"Cache-Control": "no-store"})
         if req.method not in ("GET", "HEAD"):
             return web.Response(status=405, text="méthode refusée\n")
         host = f"{name}.{self.s.domain}"
@@ -910,18 +1018,18 @@ class Relay:
             index = hdrs.get("x-nokker-index") == "1"
         else:
             if self.mirror_public is None:
-                return web.Response(status=502, text="machine hors ligne\n", headers=ns)
+                return offline_response(ns)
             st, data = await self.mirror_public({"host": f"{name}.{self.s.domain}", "public_id": pid})
             if st == 410:
                 return gone
             page = data.get("page") if st == 200 and isinstance(data, dict) else None
             if not isinstance(page, dict):
-                return web.Response(status=502, text="machine hors ligne\n", headers=ns)
+                return offline_response(ns)
             try:
                 html = base64.b64decode(str(page.get("html_b64") or ""), validate=True)
                 copy_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(page.get("mirrored_at") or 0)))
             except (ValueError, TypeError, OverflowError):
-                return web.Response(status=502, text="machine hors ligne\n", headers=ns)
+                return offline_response(ns)
             index = page.get("index") is True
         report = f"{self.s.report_url}?url={quote(f'https://{host}/{pid}', safe='')}"
         headers = self.public_headers(index)
@@ -971,7 +1079,7 @@ class Relay:
                       pages_host: str | None = None, location_prefix: str | None = None,
                       response_timeout: float | None = None, strip: frozenset = frozenset()) -> web.StreamResponse:
         if t.closed.is_set():
-            return web.Response(status=502, text="machine hors ligne\n")
+            return offline_response()
         if req.content_length and req.content_length > MAX_BODY:
             return web.Response(status=413, text="corps trop gros\n")
         headers = [[k, v] for k, v in req.headers.items() if k.lower() not in STRIP_REQ and k.lower() not in strip]
@@ -1015,7 +1123,7 @@ class Relay:
             await emit(prev or b"", False)
             f = await asyncio.wait_for(st.queue.get(), response_timeout or RESPONSE_TIMEOUT)
             if f.get("t") != "res":
-                return web.Response(status=502, text="machine injoignable\n")
+                return unreachable_response()
             out = {k: v for k, v in f.get("headers", []) if k.lower() not in STRIP_RES}
             if location_prefix:
                 for k, v in list(out.items()):      # redirection relative du noyau : reste sous la capacité
@@ -1044,12 +1152,12 @@ class Relay:
             await self._cancel(t, sid)
             if resp is not None:
                 return resp
-            return web.Response(status=504, text="la machine ne répond pas\n")
+            return slow_response()
         except (ConnectionResetError, asyncio.CancelledError):
             await self._cancel(t, sid)
             raise
         except TunnelClosed:
-            return resp or web.Response(status=502, text="machine hors ligne\n")
+            return resp or offline_response()
         finally:
             t.streams.pop(sid, None)
             t.slots.release()
@@ -1069,7 +1177,7 @@ class Relay:
 CORS_ORIGINS = frozenset({"https://app.nokker.ai", "capacitor://localhost", "https://localhost"})
 CORS_METHODS = "GET, POST, PUT, PATCH, DELETE"
 CORS_ALLOW_HEADERS = ("Authorization", "Content-Type", "X-Session-Id", "X-Nokker-Stream-Tokens", "Last-Event-ID",
-                      "User-Agent", "X-Nokker-Surface")
+                      "User-Agent", "X-Nokker-Surface", "X-Nokker-Kinds")
 _CORS_ALLOWED_LOWER = frozenset(h.lower() for h in CORS_ALLOW_HEADERS)
 CORS_EXPOSE = "Retry-After"
 CORS_MAX_AGE = 600
@@ -1139,7 +1247,7 @@ async def main() -> None:
     core = CoreClient(s, http)
     used = CoreUsedTokens(lambda b: core.relay_post("/v1/gateway/pages-jti", b, timeout=5)) \
         if s.jti_store == "core" else None
-    relay = Relay(s, core.machine, core.token, core.post, core.presence,
+    relay = Relay(s, core.machine, core.token, core.post, core.presence, verify_machine=core.machine_verdict,
                   mirror_page=core.mirror_page if s.core_key else None,
                   mirror_public=core.mirror_public if s.core_key else None, used_tokens=used,
                   public_check=core.public_check if s.core_key else None)

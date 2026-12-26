@@ -40,6 +40,14 @@ ERROR_DOWN = _l("Le modèle de Nokker ne répond pas ({why}).", "Nokker's model 
                 "Das Modell von Nokker antwortet nicht ({why}).", "Il modello di Nokker non risponde ({why}).")
 REASON_DOWN = _l("le modèle de Nokker ne répond pas ({why})", "Nokker's model is not responding ({why})",
                  "Das Modell von Nokker antwortet nicht ({why})", "il modello di Nokker non risponde ({why})")
+# Coffre distant (OpenBao) non relu à l'échéance : le tour s'arrête AVANT tout appel au modèle (9.48.1). Texte GELÉ par HPC (empreinte
+# vérifiée par tests/unit/vault/test_known_fresh.py) : ne pas retoucher sans nouveau gel.
+VAULT_UNAVAILABLE = _l(
+    "Rien n'a été envoyé : le coffre de tes secrets n'a pas répondu à temps, et Nokker n'envoie rien au modèle tant qu'il ne peut pas le vérifier. Ton message est gardé : réessaie dans un instant. Si ça dure, vérifie que le coffre de Nokker tourne sur cette machine.",
+    "Nothing was sent: your secrets vault did not answer in time, and Nokker sends nothing to the model until it can check it. Your message is kept: try again in a moment. If it keeps happening, check that Nokker's vault is running on this machine.",
+    "Nichts wurde gesendet: Der Tresor deiner Zugangsdaten hat nicht rechtzeitig geantwortet, und Nokker sendet nichts an das Modell, solange es ihn nicht prüfen kann. Deine Nachricht bleibt erhalten: Versuche es gleich noch einmal. Wenn es anhält, prüfe, ob der Tresor von Nokker auf diesem Rechner läuft.",
+    "Non è stato inviato nulla: l'archivio delle tue credenziali non ha risposto in tempo, e Nokker non invia nulla al modello finché non può verificarlo. Il tuo messaggio è conservato: riprova tra un attimo. Se il problema persiste, verifica che l'archivio di Nokker sia in funzione su questo computer.")
+
 # Quota d'inférence atteint (403/429 `quota_exceeded` de l'amont) : PAS une panne, donc ni « ne répond pas » ni « réessaie ».
 # Deux phrases : `{when}` est la date/heure de renouvellement lisible (`loop.quota_when`) ; sans `retry_at`, la variante
 # « bientôt ». Le tour échoue une fois, avec cette phrase seule (aucun repli de palier, aucune escalade).
@@ -64,6 +72,22 @@ ERROR_NEUTRAL = _l("Une erreur est survenue.", "Something went wrong.", "Es ist 
                    "Si è verificato un errore.")
 RETRY = _l("Réessaie dans un moment.", "Try again in a moment.", "Versuche es in einem Moment noch einmal.",
            "Riprova tra un momento.")
+# Carte d'une commande qui LANCE un fichier dont le contenu n'est pas affiché (`approvals/runs_file.py`, champ `runs_file[].label`) :
+# `{path}` = chemin échappé et tronqué au milieu sans couper le nom du fichier. Texte GELÉ par HPC (24.12.2026, empreinte de la variante
+# « suivi » : fabd6e95cf9c7926043fdc20b6466a4533e54bd7f83e454825ed6960c2f473e3). Le suffixe commun des libellés s'ajoute APRÈS, ailleurs.
+RUNS_FILE_UNSHOWN = _l(
+    "Lance le fichier {path} : son contenu n'est pas affiché ici. Approuve seulement si tu sais ce qu'il contient.",
+    'Runs the file {path}: its content is not shown here. Approve only if you know what it contains.',
+    'Startet die Datei {path}: Ihr Inhalt wird hier nicht angezeigt. Gib nur frei, wenn du weißt, was sie enthält.',
+    'Avvia il file {path}: il suo contenuto non è mostrato qui. Approva solo se sai cosa contiene.')
+# Carte d'une commande qui LANCE un fichier que la personne n'a pas nommé (`qa/provenance.py`, règle « fichier lancé ») : `{path}` = chemin
+# échappé et tronqué au milieu sans couper le nom (`approvals/runs_file.shown_path`). Texte GELÉ par HPC (24.12.2026, empreinte
+# f7b3f01953a8edaa38c90c2e90fec70acc96eda0ae2fcb8e686be3b6b575a6c8). Le suffixe commun de carte s'ajoute APRÈS, à l'affichage.
+RUNS_FILE_UNNAMED = _l(
+    "Lance le fichier {path}, que tu n'as pas nommé dans ta demande : son contenu peut venir d'une page, d'un mail ou d'un autre fichier non fiable. Approuve seulement si tu sais ce qu'il contient.",
+    "Runs the file {path}, which you did not name in your request: its content may come from a page, an email or another untrusted file. Approve only if you know what it contains.",
+    "Startet die Datei {path}, die du in deiner Anfrage nicht genannt hast: Ihr Inhalt kann von einer Seite, einer E-Mail oder einer anderen nicht vertrauenswürdigen Datei stammen. Gib nur frei, wenn du weißt, was sie enthält.",
+    "Avvia il file {path}, che non hai nominato nella tua richiesta: il suo contenuto può provenire da una pagina, un'email o un altro file non affidabile. Approva solo se sai cosa contiene.")
 # Session avec `mcp_required` : un serveur indispensable ne répond pas, le tour n'a pas eu lieu (sans appel du modèle). Aucun nom de serveur
 # (les noms de la config sont internes : ils restent dans `error.servers` et l'événement hôte), ni adresse, ni jeton.
 MCP_REQUIRED_UNAVAILABLE = _l(
@@ -110,6 +134,40 @@ THREAD_MODEL_DOWN = _l(
     "Gespräch oder entferne die Auswahl, um zum üblichen Modell zurückzukehren.",
     "Il modello «{name}» scelto per questa conversazione non risponde ({why}). Scegline un altro per questa "
     "conversazione, oppure togli la scelta per tornare al modello abituale.")
+
+# Palier choisi pour UN fil (Ship / Deep, `route/thread_tier.py`) qui ne répond pas : jamais de repli vers un autre palier, le
+# choix reste posé. [À GELER HPC : texte vu par la personne, non gelé.]
+THREAD_TIER_DOWN = _l(
+    "Le palier « {tier} » choisi pour cette conversation ne répond pas ({why}). Ton choix est conservé : réessaie dans "
+    "un instant, ou repasse en Auto pour que Nokker choisisse lui-même.",
+    "The \"{tier}\" tier chosen for this conversation is not responding ({why}). Your choice is kept: try again in a "
+    "moment, or switch back to Auto and let Nokker choose.",
+    "Die für diese Unterhaltung gewählte Stufe «{tier}» antwortet nicht ({why}). Deine Wahl bleibt erhalten: Versuche es "
+    "gleich noch einmal oder wechsle zurück zu Auto, damit Nokker selbst wählt.",
+    "Il livello «{tier}» scelto per questa conversazione non risponde ({why}). La tua scelta resta: riprova tra un "
+    "attimo, oppure torna ad Auto e lascia scegliere a Nokker.")
+
+# Palier choisi pour le fil mais non servi sur cette installation. [À GELER HPC]
+THREAD_TIER_ABSENT = _l(
+    "Le palier « {tier} » choisi pour cette conversation n'est pas disponible pour le moment. Ton choix est conservé : "
+    "réessaie plus tard, ou repasse en Auto pour que Nokker choisisse lui-même.",
+    "The \"{tier}\" tier chosen for this conversation is not available right now. Your choice is kept: try again "
+    "later, or switch back to Auto and let Nokker choose.",
+    "Die für diese Unterhaltung gewählte Stufe «{tier}» ist im Moment nicht verfügbar. Deine Wahl bleibt erhalten: "
+    "Versuche es später noch einmal oder wechsle zurück zu Auto, damit Nokker selbst wählt.",
+    "Il livello «{tier}» scelto per questa conversazione non è disponibile al momento. La tua scelta resta: riprova più "
+    "tardi, oppure torna ad Auto e lascia scegliere a Nokker.")
+
+# Deep choisi pour le fil, plafond du jour atteint : Deep n'est jamais offert en plus. [À GELER HPC]
+THREAD_TIER_DEEP_CAP = _l(
+    "Tu as atteint la limite de Deep pour aujourd'hui. Ton choix « Deep » est conservé : repasse en Auto ou en Ship "
+    "pour continuer maintenant, ou reviens demain.",
+    "You have reached today's Deep limit. Your \"Deep\" choice is kept: switch to Auto or Ship to continue now, or "
+    "come back tomorrow.",
+    "Du hast das heutige Deep-Limit erreicht. Deine Wahl «Deep» bleibt erhalten: Wechsle zu Auto oder Ship, um jetzt "
+    "weiterzumachen, oder komm morgen wieder.",
+    "Hai raggiunto il limite di Deep per oggi. La tua scelta «Deep» resta: passa ad Auto o a Ship per continuare "
+    "subito, oppure torna domani.")
 
 # Modèle BYOK de la personne qui ne répond pas : début commun, puis la phrase d'action de la classe de panne.
 BYOK_HEAD = _l(
@@ -276,6 +334,7 @@ ALL_TABLES: dict[str, dict[str, str]] = {
     "ERROR_DOWN": ERROR_DOWN, "REASON_DOWN": REASON_DOWN, "ERROR_NEUTRAL": ERROR_NEUTRAL, "RETRY": RETRY,
     "DEEP_FALLBACK_NOTICE": DEEP_FALLBACK_NOTICE, "CANNOT_CONTINUE": CANNOT_CONTINUE, "CANNOT_CONTINUE_BARE": CANNOT_CONTINUE_BARE,
     "THREAD_MODEL_DOWN": THREAD_MODEL_DOWN, "BYOK_HEAD": BYOK_HEAD,
+    "THREAD_TIER_DOWN": THREAD_TIER_DOWN, "THREAD_TIER_ABSENT": THREAD_TIER_ABSENT, "THREAD_TIER_DEEP_CAP": THREAD_TIER_DEEP_CAP,
     "TRANSMIT": TRANSMIT, "TRANSMIT_BARE": TRANSMIT_BARE, "TRANSMIT_TEAM": TRANSMIT_TEAM,
     "TRANSMIT_TEAM_BARE": TRANSMIT_TEAM_BARE, "NEED_YOU": NEED_YOU, "NEED_YOU_BARE": NEED_YOU_BARE,
     "TENANT_STOP": TENANT_STOP, "TENANT_STOP_BARE": TENANT_STOP_BARE, "CANCEL": CANCEL, "NOTE_NOT_TRIED": NOTE_NOT_TRIED, "FOLLOW_CHAIN": FOLLOW_CHAIN,
@@ -320,6 +379,9 @@ __all__ = [
     "TENANT_STOP",
     "TENANT_STOP_BARE",
     "THREAD_MODEL_DOWN",
+    "THREAD_TIER_ABSENT",
+    "THREAD_TIER_DEEP_CAP",
+    "THREAD_TIER_DOWN",
     "TRANSMIT",
     "TRANSMIT_BARE",
     "TRANSMIT_TEAM",

@@ -18,6 +18,9 @@ TOKEN_HDR = "Bearer {}"
 
 @pytest.fixture()
 def recorded(monkeypatch):
+    # Le faux environnement annonce un conteneur qu'il n'a pas : le retrait des anciens instantanés (un `docker exec`) n'a pas
+    # d'objet ici ; il est couvert par test_ssh / test_code.
+    monkeypatch.setattr(CodeToolSource, "_retire_snapshots", lambda self, env: None)
     class _Calls(list):
         applied: dict
 
@@ -50,6 +53,8 @@ def recorded(monkeypatch):
         lambda cid: applied.get("limits") or (calls[int(cid[3:])].kw["memory"] * 1024 * 1024,
                                               round(calls[int(cid[3:])].kw["cpu"] * 1e9))))
     calls.applied = applied
+    # Le démon répond (`docker version`) : simulé aussi, sinon le test dépend du binaire docker de la machine.
+    monkeypatch.setattr("nokker.local.api.check_sandbox", lambda *a, **kw: None)
     return calls
 
 

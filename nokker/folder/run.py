@@ -83,7 +83,9 @@ def folder_kernel(base: Any, source: Any, prefix_path: str = PREFIX_PATH) -> Any
     reg = Registry(sources=[source])
     ctx = base.context
     names = {f.name for f in dataclasses.fields(ctx)} if dataclasses.is_dataclass(ctx) else set()
-    changes: dict[str, Any] = {"tools": reg, "prefix_path": prefix_path, "profile_path": None,
+    # `profile_path` N'EST PAS annulé : c'est le profil de l'OPÉRATEUR (SOUL, consigne : `local.profile_path`), pas du contenu de
+    # fichier ; un dossier piégé n'y peut rien (nokker/local/prompt.py). Les autres couches du noyau commun restent coupées.
+    changes: dict[str, Any] = {"tools": reg, "prefix_path": prefix_path,
                                "project_memory": None, "plan": None, "young_profile": None}
     if getattr(ctx, "product_prefix_path", None) is not None:
         changes["product_prefix_path"] = prefix_path

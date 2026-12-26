@@ -14,7 +14,7 @@ from nokker.house.room import (
     AskHouseSource,
     HouseRoom,
 )
-from nokker.house.roster import UNAVAILABLE, Settings, mention_of
+from nokker.house.roster import Settings, mention_of
 from nokker.team.model import TeamError
 from nokker.tenancy.context import tenant_of_thread, tenant_scope
 from tests.unit.house.conftest import (
@@ -84,7 +84,8 @@ def test_mention_goes_to_that_agent_only(w):
 def test_agent_without_provider_answers_a_fixed_sentence_without_model(w):
     before = w.brain.calls
     out = post(w, w.adult, "@agenda on a quoi demain ?")
-    assert out["reply"]["text"] == UNAVAILABLE.format(name="Agenda") and w.brain.calls == before
+    text = out["reply"]["text"]
+    assert "Agenda" in text and "calendrier familial" in text and w.brain.calls == before  # dit quoi faire, sans modèle
 
 
 def test_memoire_reads_the_household_notes(w):
@@ -314,3 +315,19 @@ def test_post_text_is_bounded_and_needs_a_household(w):
 
 def test_room_class_is_importable_without_flag():
     assert HouseRoom.__name__ == "HouseRoom" and make_world
+
+
+def test_ask_house_never_puts_a_tool_name_in_what_the_models_read(w):
+    """QA 06.12 : Nina répondait « via l'outil ask_house ». Le message de l'agent de la salle portait « (ask_house) »
+    (recopié dans sa réponse, qui revient telle quelle au modèle de la session) ; aucune consigne de la salle ni la
+    description de l'outil ne disaient de taire le nom. Le texte vu par l'agent ne nomme plus l'outil ; la salle et
+    l'outil disent de parler en mots simples."""
+    from nokker.house.roster import COMMON_RULES
+    from nokker.qa.tool_names import tool_names_in
+
+    names = ["ask_house", "consulter", "memoire_foyer", "veille_lire"]
+    agent = w.room.settings.agents["intendant"]
+    msg = w.room.message_for(_member(w, w.adult), agent, "Tout est calme ?", origin={"kind": "ask_house"}, depth=0)
+    assert tool_names_in(msg, names) == [] and "posée depuis une de ses sessions" in msg
+    assert "Ne nomme jamais un outil" in COMMON_RULES and COMMON_RULES in msg
+    assert "jamais le nom de cet outil" in ASK_HOUSE_DESC and "je demande aux agents de la maison" in ASK_HOUSE_DESC

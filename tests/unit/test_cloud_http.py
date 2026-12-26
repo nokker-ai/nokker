@@ -20,6 +20,8 @@ from tests.unit.api.test_server import make_kernel
 
 class FakeRouter(BaseHTTPRequestHandler):
     seen: list = []
+    headers_seen: list = []  # en-têtes reçus du relais, en minuscules
+    split_usage = False  # vrai : la ligne d'usage part en DEUX écritures séparées (deux lectures réseau côté relais)
 
     def log_message(self, *a):
         pass
@@ -27,12 +29,21 @@ class FakeRouter(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
         FakeRouter.seen.append((self.headers.get("Authorization"), body.get("model")))
+        FakeRouter.headers_seen.append({k.lower(): v for k, v in self.headers.items()})
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"bon"}}]}\n\n')
-            self.wfile.write(b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n')
+            line = b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n'
+            if FakeRouter.split_usage:
+                cut = line.index(b'"completion_tokens"') + 5  # au milieu d'un nom de clé
+                self.wfile.write(line[:cut])
+                self.wfile.flush()
+                time.sleep(0.15)
+                self.wfile.write(line[cut:])
+            else:
+                self.wfile.write(line)
             self.wfile.write(b"data: [DONE]\n\n")
             return
         out = json.dumps({"choices": [{"message": {"content": "ok"}}],
@@ -64,8 +75,8 @@ def cloud():
     router.shutdown()
 
 
-def _call(port, path, body=None, token=None, raw=False):
-    headers = {"Content-Type": "application/json"}
+def _call(port, path, body=None, token=None, raw=False, headers_extra=None):
+    headers = {"Content-Type": "application/json", **(headers_extra or {})}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=headers,
@@ -144,7 +155,7 @@ def test_lokkal_session_tool_goes_through_the_gateway_with_a_delegation():
         return httpx.Response(200, json={"choices": [{"message": {"content": "tests verts"}}]})
 
     tools = LokkalSessionTools(links=svc, signer=signer, client=httpx.Client(transport=httpx.MockTransport(gateway)))
-    assert tools.specs()[0].effect.value == "destructive"
+    assert tools.specs()[0].effect.value == "write"  # passer la main n'est pas destructif : la machine passe ses propres portes (QA 06.12)
     r = tools.call("lokkal_session", {"cwd": "/home/p/app", "task": "corrige"},
                    ToolContext(thread_id="th_web", turn_index=0, channel="api", sender="us_pierre"))
     assert not r.is_error and json.loads(r.content)["reply"] == "tests verts"
@@ -448,3 +459,196 @@ def test_gateway_login_code_pkce_refresh_rotation_and_reuse(cloud):
     assert _call(port, "/v1/gateway/refresh", {"refresh_token": t4["refresh_token"], "host": host})[0] == 400
     # l'ancien chemin (session du compte → jeton d'accès) reste, sans code
     assert _call(port, "/v1/gateway/token", {}, token="sess-pierre")[0] == 200
+
+
+def _lokkal_gate_world(load_age):
+    """Un compte `us_pierre` avec une machine « atelier » dont la dernière charge a `load_age` secondes (None : jamais vue)."""
+    from nokker.cloud.link import LinkService
+    from nokker.cloud.lokkal_session import LokkalSessionGates
+    from nokker.core.turn import Decision, Gate, Verdict
+
+    svc = LinkService()
+    d = svc.device("atelier")
+    svc.approve(d["user_code"], "us_pierre", "tn_pierrepierre")
+    svc.token(d["device_code"])
+    m = svc.machines_of("us_pierre")[0]
+    if load_age is not None:
+        svc.store.set_load(m.id, "tn_pierrepierre", {"cpu": 1}, svc.clock() - load_age)
+
+    class Inner:
+        def action(self, call, spec, turn):
+            return [Verdict(gate=Gate.ACTION, decision=Decision.ALLOW, layer=1, rule="effect:write", subject=call.id)]
+
+    return LokkalSessionGates(inner=Inner(), links=svc, clock=svc.clock)
+
+
+def test_lokkal_session_card_is_strong_with_a_true_label_and_an_offline_machine_is_refused_without_any_card():
+    """Dev 06.12 : deux cartes FORTES « destructif » pour une tâche de lecture, alors que la machine du propriétaire n'était plus en ligne depuis le 25.11.
+    Machine en ligne : UNE carte FORTE au libellé vrai (machine, dossier, lecture et modification, suppression/envoi/dépense redemandés) ; hors ligne : refus tout de suite, « ta machine n'est pas en ligne »."""
+    from types import SimpleNamespace
+
+    from nokker.core.turn import Decision, ToolCall
+
+    turn = SimpleNamespace(sender="us_pierre", thread_id="tn_pierrepierre:th_w")
+    call = ToolCall(id="c", name="lokkal_session", arguments={"cwd": "/x", "task": "lis le README"})
+    for age in (None, 3600):  # jamais vue ; vue il y a une heure
+        v = _lokkal_gate_world(age).action(call, None, turn)
+        assert [x.decision for x in v] == [Decision.DENY] and "pas en ligne" in v[0].reason and "atelier" in v[0].reason
+    online = _lokkal_gate_world(5)
+    v = online.action(call, None, turn)
+    assert [x.decision for x in v] == [Decision.HITL] and v[0].strength == "strong" and v[0].rule == "lokkal:session"
+    assert v[0].reason.startswith("Tâche confiée à ta machine « atelier » : dans le dossier /x, elle pourra lire et modifier des fichiers")
+    assert "destructi" not in v[0].reason and "suppression, envoi et dépense te seront redemandés" in v[0].reason
+    assert [x.decision for x in online.action(ToolCall(id="c2", name="web_search", arguments={}), None, turn)] == [Decision.ALLOW]
+    unknown = online.action(ToolCall(id="c3", name="lokkal_session", arguments={"machine": "autre"}), None, turn)
+    assert [x.decision for x in unknown] == [Decision.ALLOW]  # machine inconnue : l'outil répond « précise la machine », pas de carte
+
+
+def test_a_pending_lokkal_session_card_expires_with_the_reason_when_the_machine_stays_offline():
+    """Dev 06.12 : l'alerte « waiting for your approval: lokkal_session » restait affichée chez le propriétaire alors que sa machine était hors ligne depuis
+    le 25.11. Carte en attente + machine hors ligne depuis plus de 10 min : expirée « machine hors ligne » à la lecture ; machine en ligne ou
+    vue il y a peu : la carte reste."""
+    from nokker.approvals.memory import InMemoryApprovals
+    from nokker.cloud.lokkal_session import lokkal_stale_reason
+    from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
+    from nokker.tenancy.context import scoped_thread_id, tenant_scope
+    from nokker.tenancy.store import MemoryTenancy
+
+    tenancy = MemoryTenancy()
+    acc = tenancy.create_account("p@example.org")
+    gate = _lokkal_gate_world(None)  # une machine sans charge
+    links = gate.links
+    d = links.device("bureau")
+    links.approve(d["user_code"], acc.account_id, acc.tenant_id)
+    links.token(d["device_code"])
+    approvals = InMemoryApprovals()
+    approvals.stale_reason = lokkal_stale_reason(links, tenancy, clock=links.clock)
+    with tenant_scope(acc.tenant_id):
+        turn = Turn(thread_id=scoped_thread_id(acc.tenant_id, "w"), index=0, input=InputCheck(text="x"), sender=acc.account_id)
+        card = approvals.request(turn, ToolCall(id="c", name="lokkal_session", arguments={"cwd": "/x", "task": "lis"}),
+                                 Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="lokkal:session", reason="r",
+                                         strength="standard"), None)
+        m = links.machines_of(acc.account_id)[0]
+        links.store.set_load(m.id, acc.tenant_id, {"cpu": 1}, links.clock() - 60)  # vue il y a 1 min : hors ligne depuis peu
+        assert [a.id for a in approvals.pending()] == [card.id]
+        links.store.set_load(m.id, acc.tenant_id, {"cpu": 1}, links.clock() - 7200)  # vue il y a 2 h
+        assert approvals.pending() == [] and approvals.get(card.id).status == "expired"
+        assert approvals._load_events(card.id)[-1][1]["reason"] == "machine hors ligne"
+
+
+def test_usage_cut_between_two_network_reads_is_still_counted(cloud):
+    """Sous-comptage trouvé le 22.12 : la ligne `usage` coupée entre deux lectures n'était lue dans aucune des deux."""
+    port, _, usage = cloud
+    dev = _call(port, "/v1/link/device", {"machine": "Portable"})[1]
+    _call(port, "/v1/link/approve", {"user_code": dev["user_code"]}, token="sess-pierre")
+    mt = _call(port, "/v1/link/token", {"device_code": dev["device_code"]})[1]["machine_token"]
+    FakeRouter.split_usage = True
+    try:
+        status, sse = _call(port, "/v1/inference/chat/completions", {"model": "m", "messages": [], "stream": True},
+                            token=mt, raw=True)
+    finally:
+        FakeRouter.split_usage = False
+    assert status == 200 and b"[DONE]" in sse
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline and not usage:
+        time.sleep(0.02)
+    assert [(u[0], u[2]) for u in usage] == [("tn_pierre", {"prompt_tokens": 7, "completion_tokens": 2})]
+
+
+USAGE_LINE = b'data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\n'
+STREAM = (b'data: {"choices":[{"delta":{"content":"bon"}}],"usage":null}\n\n' + USAGE_LINE + b"data: [DONE]\n\n")
+
+
+def test_scanner_finds_the_usage_whatever_the_cut_point():
+    expected = {"prompt_tokens": 7, "completion_tokens": 2}
+    for cut in range(len(STREAM) + 1):
+        sc = cloud_http._UsageScanner()
+        got = sc.feed(STREAM[:cut]) or None
+        got = sc.feed(STREAM[cut:]) or got
+        got = sc.finish() or got
+        assert got == expected, cut
+
+
+def test_scanner_one_byte_at_a_time_and_crlf_and_no_final_newline():
+    expected = {"prompt_tokens": 7, "completion_tokens": 2}
+    for stream in (STREAM, STREAM.replace(b"\n", b"\r\n"), STREAM.rstrip(b"\n")):
+        sc, got = cloud_http._UsageScanner(), None
+        for i in range(len(stream)):
+            got = sc.feed(stream[i:i + 1]) or got
+        assert (sc.finish() or got) == expected
+
+
+def test_scanner_ignores_null_usage_keeps_the_last_real_one_and_never_grows_without_bound():
+    sc = cloud_http._UsageScanner()
+    got = sc.feed(b'data: {"usage": {"a": 1}}\n\ndata: {"usage": null}\n\n')
+    assert got == {"a": 1}
+    assert sc.feed(b'data: {"usage": {"a": 2}}\n\n') == {"a": 2}
+    sc.feed(b"x" * (cloud_http._UsageScanner.MAX_PENDING + 10))  # une « ligne » démesurée est abandonnée, pas accumulée
+    assert len(sc._pending) <= cloud_http._UsageScanner.MAX_PENDING
+    bad = cloud_http._UsageScanner()
+    assert bad.feed(b'data: {"usage": {oops\n\n') is None and bad.dropped == 1
+
+
+
+# ── relais d'inférence : `X-Gate-Class` et `X-Nokker-Client` (liste fermée, jamais abaissé, rien d'inventé) ──
+
+def _machine_token(port):
+    dev = _call(port, "/v1/link/device", {"machine": "Portable"})[1]
+    _call(port, "/v1/link/approve", {"user_code": dev["user_code"]}, token="sess-pierre")
+    return _call(port, "/v1/link/token", {"device_code": dev["device_code"]})[1]["machine_token"]
+
+
+def _relay(port, mt, **headers):
+    FakeRouter.headers_seen.clear()
+    status, out = _call(port, "/v1/inference/chat/completions", {"model": "m", "messages": []}, token=mt, headers_extra=headers)
+    return status, out, (FakeRouter.headers_seen[-1] if FakeRouter.headers_seen else None)
+
+
+def test_gate_class_is_relayed_from_the_closed_list(cloud):
+    port, _, _ = cloud
+    mt = _machine_token(port)
+    for value in ("standard", "confidential", "  standard "):
+        status, _out, seen = _relay(port, mt, **{"X-Gate-Class": value})
+        assert status == 200 and seen["x-gate-class"] == value.strip()
+
+
+@pytest.mark.parametrize("bad", ["", "Standard", "STANDARD", "restricted", "standard,confidential", "standard\tx", "1", "null"])
+def test_unknown_gate_class_is_a_400_and_never_reaches_the_router(cloud, bad):
+    port, _, _ = cloud
+    mt = _machine_token(port)
+    status, out, seen = _relay(port, mt, **{"X-Gate-Class": bad})
+    assert status == 400 and out["error"]["code"] == "bad_gate_class" and seen is None
+
+
+def test_no_header_from_the_client_means_nothing_is_added(cloud):
+    port, _, _ = cloud
+    mt = _machine_token(port)
+    status, _out, seen = _relay(port, mt)
+    assert status == 200 and "x-gate-class" not in seen  # le plancher de la clé côté Router s'applique
+
+
+def test_the_relay_floor_can_only_raise_the_class(cloud):
+    port, _, _ = cloud
+    mt = _machine_token(port)
+    c = cloud_http._cloud
+    try:
+        for floor, sent, expected in (("confidential", "standard", "confidential"), ("confidential", None, "confidential"),
+                                      ("standard", "confidential", "confidential"), ("standard", "standard", "standard"),
+                                      ("standard", None, "standard"), (None, "standard", "standard"), ("weird", "standard", "confidential")):
+            c.class_floor = (lambda m, s, f=floor: f) if floor is not None else None
+            _status, _out, seen = _relay(port, mt, **({"X-Gate-Class": sent} if sent else {}))
+            assert seen.get("x-gate-class") == expected, (floor, sent)
+        c.class_floor = lambda m, s: (_ for _ in ()).throw(RuntimeError("boom"))  # plancher illisible : confidentiel
+        assert _relay(port, mt, **{"X-Gate-Class": "standard"})[2]["x-gate-class"] == "confidential"
+        c.class_floor = None
+        assert "x-gate-class" not in _relay(port, mt)[2]
+    finally:
+        c.class_floor = None
+
+
+def test_client_tag_follows_the_same_mechanism(cloud):
+    port, _, _ = cloud
+    mt = _machine_token(port)
+    assert _relay(port, mt, **{"X-Nokker-Client": "lokkal"})[2]["x-nokker-client"] == "lokkal"
+    assert "x-nokker-client" not in _relay(port, mt, **{"X-Nokker-Client": "Pas Valide!"})[2]  # invalide : ignorée
+    assert "x-nokker-client" not in _relay(port, mt)[2]  # absente : rien d'ajouté

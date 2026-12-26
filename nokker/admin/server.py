@@ -10,6 +10,7 @@ Routes (toutes sauf `/admin/healthz` exigent un jeton Cloudflare Access vérifi�
   GET /admin/v1/audit    journal (owner seulement)
   GET /admin/v1/accounts comptes et locataires de la bêta, palier (owner/ops ; journalisé : accounts.list)
   GET /admin/v1/usage?days=  tours par compte et par jour, plafonds effectifs (owner/ops ; journalisé : usage.list)
+  GET /admin/v1/usage/summary?days=  comptes DISTINCTS refusés par règle / passés à 80 % par jour : nombres seulement (owner/ops)
   GET /admin/v1/flags    drapeaux allumés de la config (owner/ops)
   GET /admin/v1/stats    sans module candidatures : agrégats de la bêta (comptes, tours du jour) au lieu des candidatures
 Module candidatures désactivé (`admin_candidatures: false`, bêta OVH) : /applications*, /invite* répondent 404
@@ -159,7 +160,7 @@ def make_admin_handler(store: AdminStore, verifier: AccessVerifier, front: Any =
                 if path == "/admin/v1/me":
                     self._json(200, {"email": email, "role": role, "candidatures": candidatures,
                                      "candidatures_note": "" if candidatures else note})
-                elif path in ("/admin/v1/accounts", "/admin/v1/usage", "/admin/v1/flags"):
+                elif path in ("/admin/v1/accounts", "/admin/v1/usage", "/admin/v1/usage/summary", "/admin/v1/flags"):
                     self._beta_get(path, email, role, qs)
                 elif path == "/admin/v1/vouchers" or _VCODES_RE.match(path):
                     self._vouchers_get(path, email, role, qs)
@@ -212,6 +213,12 @@ def make_admin_handler(store: AdminStore, verifier: AccessVerifier, front: Any =
                 plans = overview.plans()
                 store.record(email, "accounts.list", "accounts")
                 self._json(200, accounts_view(overview.accounts(), plans, role))
+                return
+            if path == "/admin/v1/usage/summary":
+                days = max(1, min(3, int(qs.get("days", 2))))
+                fn = getattr(overview, "usage_summary", None)
+                self._json(200, {"days": fn(days, now) if fn is not None else {}, "keep_days": 2,
+                                 "note": "comptes distincts par jour et par événement ; aucun identifiant"})
                 return
             days = max(1, min(MAX_DAYS, int(qs.get("days", 7))))
             rows, plans = overview.usage_rows(days, now)

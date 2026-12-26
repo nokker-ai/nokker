@@ -74,6 +74,9 @@ class TenantRegistry:
         # les sources marquées `conversation_only` (le delegate de conversation, `delegate_tenants`) n'y sont pas offertes,
         # pour que `delegate` y soit celui des sessions (worktree, fond, status/cancel). None : un jeu par locataire.
         self.has_session: Any = None
+        # Fil « Premiers pas » (`first_steps_thread(fil)` : vrai pour le fil épinglé d'un compte, docs/GUIDE.md §10) : ses outils
+        # (`first_steps_only`) ne sont offerts QUE dans ce fil, schéma absent ailleurs. None : drapeau `first_steps` éteint.
+        self.first_steps_thread: Any = None
         # Drapeau `code_tools_session_only` : hors d'un fil à session vivante, les sources marquées `code_session_only`
         # (outils des sessions de code) sont absentes du jeu. Faux (défaut) : rien ne change.
         self.session_only: bool = False
@@ -119,6 +122,12 @@ class TenantRegistry:
 
         other = "plain" if self.session_only else "all"
         thread = current_thread()
+        if thread and self.first_steps_thread is not None:
+            try:
+                if self.first_steps_thread(thread):
+                    return "first_steps"
+            except Exception:  # noqa: BLE001 — fil illisible : un fil ordinaire
+                logger.warning("fil Premiers pas illisible", exc_info=True)
         if not thread or self.has_session is None:
             return other
         try:
@@ -153,6 +162,10 @@ class TenantRegistry:
         if reg is not None:
             return reg
         sources, sure = self._available(tid)
+        if scope != "first_steps":  # schéma ABSENT hors du fil Premiers pas
+            sources = [s for s in sources if not getattr(s, "first_steps_only", False)]
+        elif self.session_only:
+            sources = [s for s in sources if not getattr(s, "code_session_only", False)]
         if scope == "session":  # le delegate des sessions (worktree), pas celui de conversation (régression cf497c9)
             sources = [s for s in sources if not getattr(s, "conversation_only", False)]
         elif scope == "plain":  # schéma ABSENT hors d'un fil de session, pas seulement refusé à l'appel

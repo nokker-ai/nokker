@@ -231,3 +231,155 @@ def test_different_subjects_do_not_supersede_each_other():
         svc.write_value(A, key="port api", value="8080", title="p", text="port api : 8080")
         svc.write_value(A, key="port base", value="5432", title="p", text="port base : 5432")
         assert len([n for n in svc.listing(A)["notes"] if n.get("key")]) == 2
+
+
+# ── tâche de fond : fil annulé ou compte suspendu/effacé = aucun appel du palier, aucune écriture ──
+def _live_world(model, cancelled=None):
+    """Comme `_world`, avec un état de compte qui change pendant le test (suspension, effacement)."""
+    status = {A: "active"}
+    store = MemoryLongStore(lambda _a: None)
+
+    def account_for_tenant(t):
+        st = status.get(A)
+        return Acc(A, t, st) if t == TA and st == "active" else None  # même règle que `Tenancy.account_for_tenant`
+
+    svc = LongMemory(store=store, embedder=HashEmbedder(), account_for_tenant=account_for_tenant)
+    return svc, ValueCapture(long=svc, complete=model, enabled=True, cancelled=cancelled), status
+
+
+def test_a_suspended_account_gets_no_router_call_and_no_write():
+    model = Model(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, status = _live_world(model)
+    status[A] = "suspended"  # suspendu après le déclenchement, avant que la tâche ne démarre
+    with tenant_scope(TA):
+        assert cap.capture(A, "th_1", T1, "silence") == 0
+        assert svc.listing(A)["notes"] == []
+    assert model.asked == []
+
+
+def test_a_background_capture_queued_before_the_suspension_makes_no_router_call():
+    import threading
+
+    gate = threading.Event()
+
+    class Slow(Model):
+        def __call__(self, messages):
+            gate.wait(5)
+            return super().__call__(messages)
+
+    model = Slow(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, status = _live_world(model)
+    cap.background = True
+    with tenant_scope(TA):
+        cap("th_1", T1, "silence")  # occupe l'unique ouvrier
+        cap("th_2", T1, "silence")  # en file, compte encore actif au déclenchement
+        status[A] = "suspended"
+        gate.set()
+        cap._pool.shutdown(wait=True)  # noqa: SLF001
+    assert len(model.asked) == 1  # seule la capture déjà en route a appelé le palier
+
+
+def test_a_cancelled_thread_gets_no_router_call():
+    model = Model(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model, cancelled=lambda tid: tid == "th_1")
+    with tenant_scope(TA):
+        assert cap.capture(A, "th_1", T1, "silence") == 0
+    assert model.asked == []
+
+
+def test_a_cancelled_turn_does_not_trigger_its_own_capture():
+    model = Model(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model)
+    t = _turn(1, "Le budget marketing est fixé à 5000 francs.")
+    t.error = "cancelled"
+    with tenant_scope(TA):
+        cap("th_1", [t], "turn")
+    assert model.asked == []
+
+
+def test_an_account_erased_during_the_call_gets_nothing_written():
+    class Eraser(Model):
+        def __call__(self, messages):
+            out = super().__call__(messages)
+            status[A] = "erased"  # effacement pendant l'appel du palier (job démarré avant)
+            return out
+
+    model = Eraser(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, status = _live_world(model)
+    with tenant_scope(TA):
+        assert cap.capture(A, "th_1", T1, "silence") == 0
+        assert svc.listing(A)["notes"] == []
+    assert len(model.asked) == 1
+
+
+def test_close_stops_the_capture_pool_and_a_later_call_reopens_it():
+    import threading
+
+    model = Model(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model)
+    cap.background = True
+    with tenant_scope(TA):
+        cap("th_1", T1, "silence")
+        cap.close()  # les captures en file d'abord, puis plus aucun fil
+        assert not [t for t in threading.enumerate() if t.name.startswith("nokker-capture")]
+        assert len(model.asked) == 1
+        cap._pool = None  # noqa: SLF001 — déjà fait par close() : idempotent
+        cap.close()
+        cap("th_1", T2, "silence")  # un appel suivant rouvre un pool
+        cap.close()
+    assert len(model.asked) == 2
+
+
+# ── effacement : une capture retenue avant un « effacer la mémoire » n'écrit plus rien (nokker/core/erasures.py) ──
+def _erase_a_note(svc):
+    """« Effacer la mémoire » par la personne : une note de son compte retirée par la route (`LongMemory.delete`)."""
+    name = svc.write(A, scope="user", title="Ville", text="La personne vit au bord du lac.")["note"]["name"]
+    assert svc.delete(A, name) is True
+
+
+def test_a_capture_queued_before_erasing_the_memory_rewrites_nothing():
+    import threading
+
+    gate = threading.Event()
+
+    class Slow(Model):
+        def __call__(self, messages):
+            gate.wait(5)
+            return super().__call__(messages)
+
+    model = Slow(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model)
+    cap.background = True
+    with tenant_scope(TA):
+        cap("th_1", T1, "silence")  # occupe l'unique ouvrier
+        cap("th_2", T1, "silence")  # en file avant l'effacement
+        _erase_a_note(svc)
+        gate.set()
+        cap.close()
+        assert svc.listing(A)["notes"] == []  # compte toujours actif : seule la génération d'effacement refuse
+
+
+def test_a_capture_started_before_the_erasure_writes_nothing_when_erased_during_the_call():
+    class Eraser(Model):
+        def __call__(self, messages):
+            out = super().__call__(messages)
+            _erase_a_note(svc)  # effacement pendant l'appel du palier (capture démarrée avant)
+            return out
+
+    model = Eraser(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model)
+    with tenant_scope(TA):
+        assert cap.capture(A, "th_1", T1, "silence") == 0
+        assert svc.listing(A)["notes"] == []
+    assert len(model.asked) == 1
+
+
+def test_a_capture_queued_after_the_erasure_writes_normally():
+    model = Model(_vals({"key": "budget marketing", "value": "5000 francs", "turn": 1}))
+    svc, cap, _status = _live_world(model)
+    cap.background = True
+    with tenant_scope(TA):
+        _erase_a_note(svc)
+        cap("th_1", T1, "silence")  # mise en file APRÈS l'effacement
+        cap.close()
+        assert [n["title"] for n in svc.listing(A)["notes"]] == ["budget marketing"]

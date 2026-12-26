@@ -73,7 +73,7 @@ class Hook:
             return True
         from nokker.core.turn import ToolCall
 
-        return Rule.parse(self.match).matches(ToolCall(id="hook", name=name, arguments=arguments))
+        return Rule.parse(self.match).matches(ToolCall(id="hook", name=name, arguments=arguments), scope="any")
 
 
 def parse_hooks(block: Any, source: str) -> list[Hook]:

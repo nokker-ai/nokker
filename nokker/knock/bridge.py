@@ -139,6 +139,19 @@ class RoomAudioOutput:
         self.room_audio.say(line.room, line.text, recipient=line.recipient, privacy=privacy)
 
 
+def _two_stage(config: Any) -> Any:
+    """Voix en deux temps si `voice.two_stage.enabled` (défaut false : None, chemin d'origine)."""
+    from nokker.voice import two_stage
+
+    if not two_stage.Settings.from_config(getattr(config, "voice", None)).enabled:
+        return None
+    from nokker.voice.tts import provider_from_config
+
+    tts = getattr(config, "tts", None) or {}
+    provider = provider_from_config(tts) if tts.get("enabled") else None
+    return two_stage.build(config, tts_provider=provider)
+
+
 def configure_knock(config: Any, kernel: Any, approvals: Any, *, local: bool, bridge: Any = None,
                     room_audio: Any = None) -> KnockHub | None:
     """Hub du heurtoir, et sa pompe si home-bridge est configuré. Lokkal seulement ; drapeau éteint : None."""
@@ -161,7 +174,7 @@ def configure_knock(config: Any, kernel: Any, approvals: Any, *, local: bool, br
     if room_audio is None:
         logger.warning("heurtoir : ambient.room_audio éteint, rien ne sera dit dans la pièce")
     hub = KnockHub(cfg, approvals=approvals, presence=BridgePresence(bridge) if bridge is not None else None,
-                   ambient=ambient, voice=KernelVoice(kernel, ambient))
+                   ambient=ambient, voice=KernelVoice(kernel, ambient, _two_stage(config)))
     hub.pump = None
     if bridge is None:
         logger.warning("heurtoir : NOKKER_HOME_BRIDGE_URL / NOKKER_HOME_BRIDGE_TOKEN absents, aucun déclencheur ne "

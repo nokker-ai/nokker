@@ -92,12 +92,17 @@ _SPECS: tuple[tuple[str, str, Effect, dict[str, Any]], ...] = (
      {"type": "object", "required": ["document_id", "member"], "properties": {
          "document_id": {"type": "string"},
          "member": {"type": "string", "description": "e-mail du membre du foyer"}}}),
+    ("paper_share_household", "Partage un papier avec le FOYER : tous les adultes du foyer et l'agent Courrier de la salle Maison le "
+     "lisent (lecture seule), après carte. Le papier reste à toi ; tu retires le partage quand tu veux, sans carte.",
+     Effect.WRITE,
+     {"type": "object", "required": ["document_id"], "properties": {"document_id": {"type": "string"}}}),
     ("paper_tax_report", "Dossier fiscal d'une année : relevés eCH-0196 reçus, établissements attendus qui manquent, "
      "relevés à confirmer. Lecture seule.", Effect.READ,
      {"type": "object", "properties": {"year": {"type": "integer", "description": "défaut : l'année écoulée"}}}),
 )
 PAPER_TOOLS = tuple(n for n, *_ in _SPECS)
-CARD_TOOLS = frozenset({"paper_calendar_add", "paper_bill_due", "paper_payment_prepare", "paper_share"})
+CARD_TOOLS = frozenset({"paper_calendar_add", "paper_bill_due", "paper_payment_prepare", "paper_share",
+                        "paper_share_household"})
 
 
 def untrusted(payload: Any) -> str:
@@ -184,6 +189,11 @@ class PaperTools:
                     svc.share_target(a.get("member"))
                     return out({"shared": False, "message": "rien n'est partagé sans carte approuvée"})
                 return out(svc.share(a.get("document_id"), a.get("member")))
+            if name == "paper_share_household":
+                if not ctx.approval_id:
+                    svc.document(a.get("document_id"))
+                    return out({"shared": False, "message": "rien n'est partagé sans carte approuvée"})
+                return out(svc.share_household(a.get("document_id")))
         except PaperError as e:
             return out(str(e), True)
         return out(mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), True)

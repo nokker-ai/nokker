@@ -85,7 +85,8 @@ def _addresses(value: Any) -> list[str]:
     return [a for a in (_as_text(x).strip() for x in raw) if a]
 
 
-def _line(key: str, value: Any, known: KnownSecrets | None, *, label: str | None = None) -> dict[str, Any]:
+def _line(key: str, value: Any, known: KnownSecrets | None, *, label: str | None = None,
+          masked: bool = False) -> dict[str, Any]:
     line: dict[str, Any] = {"key": key, "label": label or LABELS.get(key, key)}
     if key in ADDRESSES:
         items, redacted = [], False
@@ -102,7 +103,7 @@ def _line(key: str, value: Any, known: KnownSecrets | None, *, label: str | None
         line["value"] = shown
         if length > limit:
             line["truncated"], line["length"] = True, length
-    if redacted:
+    if redacted or masked:
         line["redacted"] = True
     return line
 
@@ -131,20 +132,71 @@ def _headline(tool: str, arguments: dict[str, Any]) -> str:
     return f"Outil « {tool[:60]} » (non classé chez nokker.ai : traité comme un envoi externe)"
 
 
-def summarize(tool: str, arguments: dict[str, Any], known: KnownSecrets | None = None) -> dict[str, Any]:
+def summarize(tool: str, arguments: dict[str, Any], known: KnownSecrets | None = None,
+              shown: dict[str, Any] | None = None) -> dict[str, Any]:
     """Résumé de l'appel `tool(arguments)` tel que nokker.ai le montre avant la signature. `arguments` sont ceux dont
-    l'empreinte a été vérifiée contre le défi : ce sont exactement ceux qui partiront à l'appel."""
+    l'empreinte a été vérifiée contre le défi : ce sont exactement ceux qui partiront à l'appel. `shown` : la vue
+    masquée par la machine (`display_arguments`, déjà validée par `masked_view`) ; les lignes la montrent, la classe et la
+    phrase de tête restent celles des vrais arguments."""
     from nokker.cloud.relay import call_class
 
+    view = shown if shown is not None else arguments
     order = FIELDS.get(tool, ())
     keys = [k for k in order if k in arguments and arguments[k] not in (None, "", [])]
     keys += sorted(k for k in arguments if k not in order and arguments[k] not in (None, "", []))
-    lines = [_line(k, arguments[k], known) for k in keys[:MAX_LINES]]
+    lines = [_line(k, view[k], known, masked=view[k] != arguments[k]) for k in keys[:MAX_LINES]]
     if len(keys) > MAX_LINES:
         rest = len(keys) - MAX_LINES
         lines.append({"key": "_more", "label": "Autres arguments", "value": _plural(rest, "autre", "autres")})
     cls = call_class(tool, arguments)
     return {"tool": tool, "class": cls.value, "headline": _headline(tool, arguments), "lines": lines, "erased": False}
+
+
+MAX_MASKS = 64  # poignées au plus dans une valeur de la vue masquée
+
+
+def _masks(raw: str, shown: str) -> bool:
+    """`shown` est-il `raw` où des morceaux NON VIDES ont été remplacés par des poignées `[secret:…]`, et rien d'autre ?
+    Chaque poignée vaut « au moins un caractère » ; les morceaux de texte restent mot pour mot et dans l'ordre (premier
+    emplacement possible : correct pour des jokers seuls, et linéaire)."""
+    from nokker.qa.secrets import HANDLE_RE
+
+    if shown == raw:
+        return True
+    pieces = HANDLE_RE.split(shown)
+    if len(pieces) == 1 or len(pieces) - 1 > MAX_MASKS or not raw.startswith(pieces[0]):
+        return False
+    pos = len(pieces[0])
+    for piece in pieces[1:-1]:
+        at = raw.find(piece, pos + 1)
+        if at < 0:
+            return False
+        pos = at + len(piece)
+    last = pieces[-1]
+    return raw.endswith(last) and len(raw) - len(last) >= pos + 1
+
+
+def masked_view(arguments: dict[str, Any], shown: Any) -> dict[str, Any] | None:
+    """La vue `display_arguments` d'une machine (valeurs de SON coffre remplacées par des poignées avant le dépôt), si
+    elle ne fait QUE masquer : mêmes clés, mêmes valeurs hors poignées, destinataires et invités jamais masqués. Sinon
+    None : le résumé est rendu des vrais arguments, comme sans vue (un voleur du jeton n'y cache rien d'autre)."""
+    if not isinstance(shown, dict) or set(shown) != set(arguments):
+        return None
+    for key, raw in arguments.items():
+        got = shown[key]
+        if got == raw:
+            continue
+        if key in ADDRESSES:
+            return None
+        if isinstance(raw, str) and isinstance(got, str):
+            ok = _masks(raw, got)
+        elif isinstance(raw, list) and isinstance(got, list) and len(raw) == len(got):
+            ok = all(isinstance(r, str) and isinstance(g, str) and _masks(r, g) for r, g in zip(raw, got))
+        else:
+            ok = False
+        if not ok:
+            return None
+    return dict(shown)
 
 
 def machine_summary(tool: str | None) -> dict[str, Any]:
@@ -161,4 +213,5 @@ def erased(summary: dict[str, Any] | None) -> dict[str, Any] | None:
     return {**summary, "lines": [], "erased": True}
 
 
-__all__ = ["FIELDS", "LABELS", "MAX_EXCERPT", "erased", "machine_summary", "summarize"]
+__all__ = ["ADDRESSES", "FIELDS", "HUMAN", "LABELS", "MAX_EXCERPT", "erased", "machine_summary", "masked_view",
+           "summarize"]

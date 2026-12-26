@@ -36,7 +36,10 @@ logger = logging.getLogger("nokker.core.live_input")
 
 # Outil → champs texte suivis en direct (le premier rencontré est LE champ du bloc). `page_create` n'a qu'un chemin.
 LIVE_TOOLS: dict[str, tuple[str, ...]] = {"write_file": ("content",), "patch": ("new_string", "patch"),
-                                          "page_create": ()}
+                                          "page_create": (), "atelier_propose": ("files",), "atelier_repair": ("files",)}
+# Outils dont le code est un objet imbriqué `files: {chemin: texte}` : lu par `PartialFiles`, publié en `task.code` (Atelier) et
+# non en `tool.input.delta`.
+NESTED_FILES_TOOLS = frozenset({"atelier_propose", "atelier_repair"})
 EVERY_S = 0.1
 EVERY_CHARS = 2048
 MAX_CHARS = 200_000
@@ -239,6 +242,70 @@ class PartialObject:
         return i
 
 
+class PartialFiles(PartialObject):
+    """Lecteur incrémental de `{"manifest": {...}, "files": {"main.py": "code", ...}, ...}` : le code de CHAQUE fichier sort au fil de
+    l'eau (`on_text("files", morceau)`), précédé d'un en-tête `# ── nom ──` (même rendu que `atelier.code.render`) ; le reste
+    (manifeste, autres clés) est sauté. JSON qui ne suit pas cette forme : `broken` (plus rien, jamais une exception)."""
+
+    def __init__(self, on_text: Callable[[str, str], None], on_string: Callable[[str, str], None]) -> None:
+        super().__init__({"files"}, on_text, on_string)
+        self._files_started = False
+
+    def feed(self, s: str) -> None:  # noqa: C901 — petit automate à états
+        i, n = 0, len(s)
+        while i < n:
+            st = self.state
+            if st in ("broken", "end"):
+                return
+            c = s[i]
+            if st == "value" and self.key == "files" and c == "{":
+                self.state, i = "fkey_or_end", i + 1
+            elif st == "fkey_or_end":
+                if c == '"':
+                    self.state, self._buf, self._buf_len = "fkey", [], 0
+                elif c == "}":
+                    self.state = "after"
+                elif not (c.isspace() or c == ","):
+                    self.state = "broken"
+                i += 1
+            elif st == "fkey":
+                i, closed = self._string_chunk(s, i, self._keep)
+                if closed:
+                    self.fname = "".join(self._buf)[:PATH_CHARS]
+                    self.state = "fcolon"
+            elif st == "fcolon":
+                if c == ":":
+                    self.state = "fvalue"
+                elif not c.isspace():
+                    self.state = "broken"
+                i += 1
+            elif st == "fvalue":
+                if c.isspace():
+                    i += 1
+                elif c == '"':
+                    self.state, i = "ftext", i + 1
+                    head = "\n" if self._files_started else ""
+                    self._files_started = True
+                    self.on_text("files", f"{head}# ── {self.fname} ──\n")
+                else:
+                    self.state = "broken"
+            elif st == "ftext":
+                i, closed = self._string_chunk(s, i, lambda t: self.on_text("files", t))
+                if closed:
+                    self.state = "fafter"
+            elif st == "fafter":
+                if c == ",":
+                    self.state = "fkey_or_end"
+                elif c == "}":
+                    self.state = "after"
+                elif not c.isspace():
+                    self.state = "broken"
+                i += 1
+            else:  # tout le reste (manifeste, autres clés) : l'automate à plat de la classe mère, un caractère à la fois
+                super().feed(c)
+                i += 1
+
+
 class WindowedScrub:
     """Le caviardage avec retenue de `ScrubbedDeltas`, sur une fenêtre glissante (voir la docstring du module).
 
@@ -315,7 +382,8 @@ class LiveCall:
         self._last = float("-inf")
         self._v4a_line = ""  # fin de ligne pas encore close (en-têtes `*** Update File:` du mode patch)
         self.text = WindowedScrub(owner.scrub, self.safe, owner.holdback)
-        self.parser = PartialObject(set(LIVE_TOOLS.get(name, ())), self._on_text, self._on_string)
+        self.parser: PartialObject = (PartialFiles(self._on_text, self._on_string) if name in NESTED_FILES_TOOLS
+                                      else PartialObject(set(LIVE_TOOLS.get(name, ())), self._on_text, self._on_string))
 
     # ── entrées du lecteur ──
     def _on_string(self, key: str, value: str) -> None:
@@ -388,8 +456,9 @@ class LiveCall:
             self.pending = ""
         self.ended = True
 
-    def finish(self) -> None:
-        """Les arguments sont complets : la retenue du caviardage sort, puis le reste en attente."""
+    def finish(self, length: bool = False) -> None:
+        """Les arguments sont complets : la retenue du caviardage sort, puis le reste en attente. `length` : l'appel modèle s'est
+        arrêté sur sa limite de sortie, donc les arguments sont COUPÉS (Atelier : « écriture interrompue »)."""
         if self.ended:
             return
         self.text.flush()
@@ -397,6 +466,8 @@ class LiveCall:
             self._end(truncated=True)
             return
         self._maybe_emit(force=True)
+        if self.name in NESTED_FILES_TOOLS and self.call_id:  # fin du direct : l'observateur vide son tampon de ligne
+            self._emit("", end=True, interrupted=length or self.parser.broken)
 
     def discard(self) -> None:
         if self.seq > 0 and self.call_id:
@@ -441,19 +512,19 @@ class LiveToolInputs:
             logger.exception("lecture en direct des arguments en échec")
             self.dead = True
 
-    def _each(self, method: str) -> None:
+    def _each(self, method: str, *args: Any) -> None:
         try:
             with self._lock:
                 for call in self.calls.values():
                     if call is not None:
-                        getattr(call, method)()
+                        getattr(call, method)(*args)
         except Exception:  # noqa: BLE001
             logger.exception("direct des arguments : %s en échec", method)
         self.dead = True
 
-    def finish(self) -> None:
+    def finish(self, length: bool = False) -> None:
         if not self.dead:
-            self._each("finish")
+            self._each("finish", length)
 
     def discard(self) -> None:
         dead, self.dead = self.dead, False

@@ -131,6 +131,12 @@ class Invite:
     kind: str = "team"  # `household` : invitation dans un foyer (migration 039)
     profile: str = "adult"  # foyer : profil déclaré par le payeur (adult | teen | child), recopié dans l'adhésion
     first_name: str = ""  # foyer : prénom saisi par le payeur (migration 072), recopié dans le compte à l'acceptation
+    # foyer : mail d'invitation (migration 097). `mail_state` : "" (aucun envoi tenté) | "sent" | "failed" ; `mail_error` : code
+    # court (jamais le texte d'une exception) ; `mail_count` : envois tentés, renvois compris (limite côté service).
+    mail_state: str = ""
+    mail_at: float | None = None
+    mail_error: str = ""
+    mail_count: int = 0
 
 
 @dataclass

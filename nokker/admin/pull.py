@@ -44,7 +44,8 @@ class TelegramText:
 
     def send(self, text: str) -> None:
         for chat_id in self.chat_ids:
-            body = json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True}).encode()
+            body = json.dumps({"chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+                               "link_preview_options": {"is_disabled": True}}).encode()
             req = urllib_request.Request(f"https://api.telegram.org/bot{self.bot_token}/sendMessage", data=body,
                                          method="POST", headers={"Content-Type": "application/json"})
             try:

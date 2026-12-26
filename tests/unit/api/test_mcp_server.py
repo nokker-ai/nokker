@@ -96,21 +96,30 @@ def srv():
     s.stop()
 
 
-def test_tools_listed_and_send_read_list_round_trip(srv):
+def _send(s, key, tid, message):
+    """Un fil écrit par l'API du noyau ."""
+    st, data = call(s, "POST", "/v1/chat/completions", {"model": "nokker", "stream": False,
+                                                        "messages": [{"role": "user", "content": message}]},
+                    key=key, headers={"X-Session-Id": tid})
+    assert st == 200, data
+    return data
+
+
+def test_tools_listed_and_read_list_round_trip(srv):
     s, a, _ = srv
     base = f"http://127.0.0.1:{s.port}"
+    _send(s, "key-a", "f1", "Bonjour")
 
     async def flow(session):
         names = sorted(t.name for t in (await session.list_tools()).tools)
-        sent = _payload(await session.call_tool("nokker_thread_send", {"message": "Bonjour", "thread_id": "f1"}))
         listed = _payload(await session.call_tool("nokker_threads_list", {}))
         read = _payload(await session.call_tool("nokker_thread_read", {"thread_id": "f1"}))
         mem = _payload(await session.call_tool("nokker_memory_search", {"query": "budget"}))
-        return names, sent, listed, read, mem
+        return names, listed, read, mem
 
-    names, sent, listed, read, mem = mcp(base, "key-a", flow)
-    assert names == ["nokker_memory_search", "nokker_thread_read", "nokker_thread_send", "nokker_threads_list"]
-    assert sent == {"thread_id": "f1", "reply": "Réponse de Nokker."}
+    names, listed, read, mem = mcp(base, "key-a", flow)
+    # `nokker_thread_send` RETIRÉ (un client MCP tiers ne doit pas pouvoir écrire un « vas-y » pris pour un GO)
+    assert names == ["nokker_memory_search", "nokker_thread_read", "nokker_threads_list"]
     assert [t["id"] for t in listed["threads"]] == [f"{a.tenant_id}:f1"]  # forme de l'API : préfixé par le locataire
     assert [(m["role"], m["content"]) for m in read["messages"]] == [("user", "Bonjour"),
                                                                      ("assistant", "Réponse de Nokker.")]
@@ -120,7 +129,7 @@ def test_tools_listed_and_send_read_list_round_trip(srv):
 def test_accounts_are_isolated(srv):
     s, a, b = srv
     base = f"http://127.0.0.1:{s.port}"
-    mcp(base, "key-a", lambda ses: ses.call_tool("nokker_thread_send", {"message": "secret de A", "thread_id": "fa"}))
+    _send(s, "key-a", "fa", "secret de A")
 
     async def as_b(session):
         listed = _payload(await session.call_tool("nokker_threads_list", {}))
@@ -133,8 +142,7 @@ def test_accounts_are_isolated(srv):
     assert read.is_error and "inconnu ou interdit" in read.content[0].text
     assert mem["results"][0]["note"] == f"note-{b.tenant_id}" and a.tenant_id not in json.dumps(mem)
     # même identifiant de fil chez B : un AUTRE fil (préfixé par son locataire), sans rien de A
-    sent = mcp(base, "key-b", lambda ses: ses.call_tool("nokker_thread_send", {"message": "x", "thread_id": "fa"}))
-    assert not sent.is_error
+    _send(s, "key-b", "fa", "x")
     st, one = call(s, "GET", "/v1/threads/fa", key="key-b")
     assert st == 200 and "secret de A" not in json.dumps(one)
 
@@ -144,7 +152,7 @@ def test_invalid_token_is_refused(srv):
 
     async def flow(session):
         return [await session.call_tool(n, args) for n, args in (
-            ("nokker_threads_list", {}), ("nokker_thread_send", {"message": "x"}),
+            ("nokker_threads_list", {}), ("nokker_thread_read", {"thread_id": "x"}),
             ("nokker_memory_search", {"query": "q"}))]
 
     for r in mcp(f"http://127.0.0.1:{s.port}", "faux-jeton", flow):
@@ -176,3 +184,12 @@ def test_token_never_on_the_command_line(tmp_path):
         read_token("X", str(f))
     f.chmod(0o600)
     assert read_token("X", str(f)) == "abc"
+
+
+def test_mcp_serve_has_no_send_tool_in_this_version():
+    """un message venu de `nokker mcp serve` n'est jamais un accord humain : l'outil qui
+    écrivait dans un fil est retiré de cette version, aucun autre outil n'écrit."""
+    import nokker.mcp_server as m
+
+    src = open(m.__file__, encoding="utf-8").read()
+    assert 'name="nokker_thread_send"' not in src and "chat/completions" not in src

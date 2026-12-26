@@ -46,6 +46,8 @@ def main(argv: list[str] | None = None) -> int:
     from nokker.egress.proxy import ProxyConfig, serve
 
     ca = CertAuthority.load_or_create(os.environ.get("NOKKER_EGRESS_CA_DIR") or "/var/lib/nokker-egress/ca")
+    if os.environ.get("NOKKER_EGRESS_CA_PUBLIC_DIR"):
+        ca.publish(os.environ["NOKKER_EGRESS_CA_PUBLIC_DIR"])
     upstream = None
     if os.environ.get("NOKKER_EGRESS_UPSTREAM_CA"):
         upstream = ssl.create_default_context()
@@ -54,7 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = ProxyConfig(ca=ca, control_key=_key(), listen_host=os.environ.get("LISTEN_HOST", "0.0.0.0"),
                       listen_port=int(os.environ.get("LISTEN_PORT", "3128")),
                       control_host=os.environ.get("CONTROL_HOST", "0.0.0.0"),
-                      control_port=int(os.environ.get("CONTROL_PORT", "3129")), pins=pins, upstream_ssl=upstream)
+                      control_port=int(os.environ.get("CONTROL_PORT", "3129")), pins=pins, upstream_ssl=upstream,
+                      ssh_hosts_file=os.environ.get("NOKKER_EGRESS_SSH_HOSTS") or None)
     asyncio.run(serve(cfg))
     return 0
 

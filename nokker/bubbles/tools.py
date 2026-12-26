@@ -267,13 +267,13 @@ class BubbleToolSource:
         return ToolResult(call_id="", name=name, content=mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), is_error=True)
 
     def _show(self, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        import re
+        from nokker.core.addresses import fetch_targets
 
-        raw = str(arguments.get("url") or "")
-        m = re.search(r"https?://\S+", raw)
-        if not m:
+        # La garde de provenance juge EXACTEMENT cette liste (même fonction) : le serveur n'extrait rien d'un texte.
+        found = fetch_targets("bubble_show", arguments)
+        if not found:
             return ToolResult(call_id="", name="bubble_show", content="URL https:// requise.", is_error=True)
-        url = m.group(0).rstrip(").,;")
+        url = found[0]
         title = str(arguments.get("title") or "").strip() or url
         b = self.hub.create_bubble(ctx.thread_id, ctx.sender, kind="media", title=title[:200],
                                    state={"url": url, "mime": "text/html", "poster": None, "preview": None},

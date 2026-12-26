@@ -32,6 +32,7 @@ from datetime import UTC, datetime
 from dataclasses import dataclass, field
 from typing import Any
 
+from nokker.core import erasures
 from nokker.core import model_texts as mt
 from nokker.core.ports import Recall, ToolContext, ToolSpec
 from nokker.core.turn import ToolResult
@@ -170,6 +171,8 @@ class LongNote:
         if self.key:
             d.update({"key": self.key, "value": self.value, "source_thread": self.source_thread,
                       "source_turn": self.source_turn})
+        elif self.source_thread:  # note libre écrite depuis un fil : d'où elle vient (effacement ciblé)
+            d.update({"source_thread": self.source_thread, "source_turn": self.source_turn})
         if self.superseded_by:
             d.update({"superseded_by": self.superseded_by, "superseded_at": self.superseded_at})
         return d
@@ -229,6 +232,17 @@ def same_subject(a: str, b: str, va: str = "", vb: str = "") -> bool:
 
 def _norm(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", text or "").lower().split())
+
+
+def _ts(at: Any) -> float | None:
+    """Date d'une proposition (ISO 8601 ou secondes) en secondes ; None si illisible."""
+    if isinstance(at, (int, float)) and not isinstance(at, bool):
+        return float(at)
+    try:
+        d = datetime.fromisoformat(str(at))
+    except (TypeError, ValueError):
+        return None
+    return (d if d.tzinfo else d.replace(tzinfo=UTC)).timestamp()
 
 
 def note_name(kind: str, title: str, text: str, created: float) -> str:
@@ -666,8 +680,33 @@ class LongMemory:
     settings: Settings = field(default_factory=Settings)
     scrub: Callable[[str], str] | None = None
     review: bool = False  # quarantaine allumée (`memory_pending`) : un membre peut proposer au foyer
+    tombstones: Any = None  # pierre tombale (nokker/memory/tombstones.py) ; None : génération du processus seule
     now_fn: Callable[[], float] = time.time
     _last_warn: float = field(default=0.0, init=False, repr=False)
+    _captured: dict = field(default_factory=dict, init=False, repr=False)  # (compte, fil) -> [(clé, valeur, instant)]
+    _captured_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    # ── valeurs écrites par la capture, rendues au tour suivant du MÊME fil ──
+    CAPTURED_TTL_S = 1800.0
+
+    def note_captured(self, account_id: str, thread_id: str, key: str, value: str) -> None:
+        """La capture vient d'ÉCRIRE (clé, valeur) pour ce fil : le prochain rappel de ce fil les rend telles quelles."""
+        if not thread_id or not key:
+            return
+        with self._captured_lock:
+            now = time.monotonic()
+            for k in [k for k, v in self._captured.items() if v and now - v[-1][2] > self.CAPTURED_TTL_S]:
+                del self._captured[k]  # bornée : un fil qui ne revient pas n'accumule rien
+            self._captured.setdefault((account_id, thread_id), []).append((key, value, now))
+            del self._captured[(account_id, thread_id)][:-8]
+
+    def _take_captured(self, account_id: str, thread_id: str) -> list[tuple[str, str]]:
+        if not thread_id:
+            return []
+        with self._captured_lock:
+            rows = self._captured.pop((account_id, thread_id), [])
+        now = time.monotonic()
+        return [(k, v) for k, v, at in rows if now - at <= self.CAPTURED_TTL_S]
 
     # ── comptes ──
     def actor(self, account_id: str) -> Actor:
@@ -735,15 +774,19 @@ class LongMemory:
         return title, text
 
     def write(self, account_id: str, *, scope: str, kind: str = "fact", title: str, text: str, audience: str = "all",
-              origin: str = "app", provenance: str | None = None) -> dict[str, Any]:
+              origin: str = "app", provenance: str | None = None, source_thread: str | None = None,
+              source_turn: int | None = None) -> dict[str, Any]:
         """Geste du compte (route, `provenance = person`) ou fait approuvé : `{note}` écrite, ou `{pending}`
         (proposition d'un membre au foyer, relue par le payeur). `provenance` absente : doute, tiers
         (nokker/memory/provenance.py)."""
         from nokker.memory.provenance import for_new_fact
 
+        explicit = provenance == PERSON and origin == "app"  # geste de la personne (route), jamais un écrivain différé
         provenance = for_new_fact(provenance)
         actor = self.actor(account_id)
         title, text = self._clean(kind, title, text, audience, scope)
+        if explicit and self.tombstones is not None:  # elle redit ce nom ou ce contenu : il n'est plus enterré
+            self.tombstones.lift(actor.account_id, actor.tenant_id, title, text)
         m = None
         if scope == "household":
             m = self._member(account_id)
@@ -755,7 +798,7 @@ class LongMemory:
             if equivalent(n.text, text):  # T6 : note équivalente active, quel que soit son type
                 return {"note": n.public(account_id), "duplicate": True}
         return {"note": self._put(actor, scope, m, kind, title, text, audience, account_id, origin,
-                                  provenance).public(account_id)}
+                                  provenance, source_thread, source_turn).public(account_id)}
 
     def write_value(self, account_id: str, *, key: str, value: str, kind: str = "fact", title: str, text: str,
                     origin: str = "capture", provenance: str | None = None, source_thread: str | None = None,
@@ -865,7 +908,8 @@ class LongMemory:
         return None
 
     def _put(self, actor: Actor, scope: str, m: Membership | None, kind: str, title: str, text: str, audience: str,
-             author: str, origin: str, provenance: str = THIRD_PARTY_UNKNOWN) -> LongNote:  # doute = tiers
+             author: str, origin: str, provenance: str = THIRD_PARTY_UNKNOWN, source_thread: str | None = None,
+             source_turn: int | None = None) -> LongNote:  # doute = tiers
         now = float(self.now_fn())
         if scope == "household" and (m is None or m.tenant_id != actor.tenant_id or m.payer_account != actor.account_id):
             raise LongMemoryError(403, "payer_only", mt.pick(mt.MEMORY_PAYER_WRITES))
@@ -873,7 +917,7 @@ class LongMemory:
                      account_id=actor.account_id, tenant_id=actor.tenant_id, author_account=author,
                      household_id=m.household_id if scope == "household" and m else None,
                      audience=audience if scope == "household" else "all", origin=origin, created_at=now,
-                     updated_at=now, provenance=provenance)
+                     updated_at=now, provenance=provenance, source_thread=source_thread, source_turn=source_turn)
         vec, model = self._embed_doc(title, text)
         self.store.put(actor, n, vec, model)
         return n
@@ -904,6 +948,9 @@ class LongMemory:
         meta = self.store.pending_meta(actor, note.id)
         author, audience = meta if meta else (acc, "all")
         title, text = self._clean(note.kind, note.title, note.text, audience, "household")
+        if self.buried(actor, title, text, _ts(getattr(note, "at", None))):  # écrivain différé : refus, sans contenu
+            log.info("mémoire longue : proposition au foyer refusée (pierre tombale)")
+            raise LongMemoryError(404, "unknown_note", "note inconnue")
         # proposition écrite par un membre (route) : ses mots
         return self._put(actor, "household", m, note.kind, title, text, audience, author, f"pending:{note.id}",
                          PERSON).name
@@ -914,9 +961,33 @@ class LongMemory:
         n = self.store.find(actor, name, m)
         if n is None:
             raise LongMemoryError(404, "unknown_note", "note inconnue")
+        if not erasures.allow(account_id):  # débit borné par compte : le statut et le code des limites, aucun texte neuf
+            raise LongMemoryError(429, "rate_limited", "rate_limited")
+        gen = erasures.erase(account_id)  # AVANT : une capture ou un titre déjà en file n'écrit plus (nokker/core/erasures.py)
+        if self.tombstones is not None:  # persistante, AVANT le retrait : en échec, la note reste (rien ne revient)
+            at = float(self.now_fn())
+            self.tombstones.tombstone(actor.account_id, actor.tenant_id, n.title, n.text, at, gen)
+            if (n.tenant_id, n.account_id) != (actor.tenant_id, actor.account_id):
+                # contribution d'un membre au foyer : la pierre va AUSSI chez le détenteur (payeur, locataire du foyer,
+                # celui de la note retirée), où son approbation la relit — aucune lecture d'un autre locataire
+                self.tombstones.tombstone(n.account_id, n.tenant_id, n.title, n.text, at, gen)
         if not self.store.delete(actor, n):
             raise LongMemoryError(403, "forbidden", "une note du foyer se retire par le payeur ou par son auteur")
+        with self._captured_lock:  # valeurs « capturées à l'instant » (mémoire du processus) : plus rendues
+            for k in [k for k in self._captured if k[0] == account_id]:
+                del self._captured[k]
         return True
+
+    def buried(self, actor: Actor, title: str | None, text: str | None, source_date: float | None = None) -> bool:
+        """Écrivains DIFFÉRÉS ou automatiques : ce nom ou ce contenu a-t-il été effacé par la personne, ou la source
+        est-elle antérieure à son dernier effacement GÉNÉRAL ? Pierre tombale illisible : enterré (rien n'est écrit)."""
+        if self.tombstones is None:
+            return False
+        try:
+            return bool(self.tombstones.is_tombstoned(actor.account_id, actor.tenant_id, title, text, source_date))
+        except Exception:  # noqa: BLE001
+            log.warning("mémoire longue : pierre tombale illisible, écriture différée refusée", exc_info=True)
+            return True
 
     def set_audience(self, account_id: str, name: str, audience: str) -> dict[str, Any]:
         if audience not in AUDIENCES:
@@ -1049,6 +1120,12 @@ class LongMemory:
         journalisée (`nokker_long_recall_log`)."""
         if not query.strip():
             return []
+        just = [Recall(note="captured:" + key, text=mt.pick(mt.CAPTURED_JUST_NOW).format(key=key, value=value), score=2.0,
+                       provenance=PERSON) for key, value in self._take_captured(account_id, thread_id)]
+        return just + self._recall(account_id, query, k, thread_id)
+
+    def _recall(self, account_id: str, query: str, k: int, thread_id: str) -> list[Recall]:
+        held = erasures.current()  # un effacement pendant la recherche : rien n'est rappelé ni journalisé
         try:
             user, hh, _m = self._search(account_id, query, k)
         except LongMemoryError:
@@ -1068,6 +1145,9 @@ class LongMemory:
                            {"user": self.settings.user_k, "household": self.settings.household_k}, k)
         rest = self._remaining_values(account_id, {r.note for r in out})
         out += rest
+        if erasures.erased_since(held, account_id):
+            log.info("mémoire longue : rappel abandonné (effacement pendant la recherche)")
+            return []
         self._journal(account_id, thread_id, query, len(user) + len(hh), out)
         # Consigne de non-invention, SEULEMENT quand le bloc de rappel porte des valeurs (aucun texte de plus sinon). Dans le
         # bloc du tour : retiré de l'historique rejoué, jamais dans le préfixe stable.
@@ -1139,6 +1219,9 @@ class LongMemoryPort:
                 continue
             title = text if len(text) <= MAX_TITLE else text[:MAX_TITLE - 3].rstrip() + "…"
             try:
+                if self.service.buried(self.service.actor(self.account_id), title, text):
+                    log.info("fait proposé non écrit (pierre tombale, fil %s)", thread_id)
+                    continue
                 self.service.write(self.account_id, scope="user", kind="fact", title=title, text=text,
                                    origin=f"propose:{thread_id}", provenance=provenance)
             except Exception:

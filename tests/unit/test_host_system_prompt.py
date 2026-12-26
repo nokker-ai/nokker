@@ -357,7 +357,7 @@ def test_a_client_account_or_open_server_never_sets_a_system_prompt(tmp_path, ca
     api = _api(tmp_path)
     cap = Capture()
     approvals = InMemoryApprovals()
-    approvals.verify_session = lambda token: SimpleNamespace(user="us_web123456") if token == "jeton-web" else None  # type: ignore[method-assign]
+    approvals.verify_session = lambda token: SimpleNamespace(user="us_web123456", device_id="dev_web") if token == "jeton-web" else None  # type: ignore[method-assign]
     tenancy = SimpleNamespace(account=lambda aid: SimpleNamespace(status="active", tenant_id="tn_aaaaaaaaaaaa"))
     httpd = _serve(_kernel(cap), api, {api.token: LOCAL_OWNER}, approvals=approvals, tenancy=tenancy)
     caplog.set_level(logging.INFO)
@@ -370,6 +370,69 @@ def test_a_client_account_or_open_server_never_sets_a_system_prompt(tmp_path, ca
         assert HOSTILE not in json.dumps(cap.calls[-1]["messages"]) and cap.system == plain
         assert not host_prompt.registry()._by_thread and HOSTILE not in caplog.text  # aucun fil n'en porte
         assert "role=system ignoré" in caplog.text
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def _origin_http(tmp_path, kind_lookup, device_exists=True):
+    """Un vrai tour par HTTP avec une session d'appareil dont la consultation `device_kind` est `kind_lookup`, sous `non_person_share` = 0,1 de
+    10 tours par jour (donc 1 tour hors personne par jour)."""
+    from nokker.tenancy.limits import MemoryUsage, TenantLimits
+
+    api = _api(tmp_path)
+    cap = Capture()
+    approvals = InMemoryApprovals()
+    device_id = approvals.enroll_device("us_web123456", "web", "spki-w").id if device_exists else "appareil-absent"
+    approvals.verify_session = lambda token: SimpleNamespace(user="us_web123456", device_id=device_id) if token == "jeton-web" else None  # type: ignore[method-assign]
+    approvals.device_kind = kind_lookup  # type: ignore[method-assign]
+    tenancy = SimpleNamespace(account=lambda aid: SimpleNamespace(status="active", tenant_id="tn_aaaaaaaaaaaa"))
+    kernel = _kernel(cap)
+    kernel.limits = TenantLimits(counter=MemoryUsage(), mode="soft", hard_turns_per_day=10, non_person_share=0.1)
+    httpd = _serve(kernel, api, {api.token: LOCAL_OWNER}, approvals=approvals, tenancy=tenancy)
+    return httpd, cap
+
+
+def test_a_failed_device_kind_lookup_still_answers_and_the_turn_is_counted_and_refused_as_a_non_person(tmp_path, caplog):
+    """(1) le tour RÉPOND (pas de connexion coupée) ; (2) origine de repli `headless` ; (3) QUOTA APPLIQUÉ : avec la part hors personne atteinte,
+    le tour en repli est refusé comme un non-personne, pas compté comme une personne."""
+    def broken(_device_id):
+        raise ConnectionError("base indisponible")
+
+    httpd, cap = _origin_http(tmp_path, broken)
+    try:
+        status, first = _chat(httpd, [{"role": "user", "content": "un"}], session="th_a", token="jeton-web")
+        assert status == 200 and first["choices"][0]["message"]["content"] == "ok"  # (1)
+        status, second = _chat(httpd, [{"role": "user", "content": "deux"}], session="th_b", token="jeton-web")
+        assert status == 200 and "limite" in second["choices"][0]["message"]["content"].lower()  # (3) la part hors personne (1 tour) est atteinte
+        assert len(cap.calls) == 1  # refusé AVANT le modèle
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_live_session_whose_device_is_absent_from_the_table_is_counted_and_refused_as_a_non_person(tmp_path):
+    """Défense en profondeur (A) : session valide, appareil introuvable (supprimé, base reprise) → `headless`, même si `device_kind` rendrait
+    `person` pour un appareil inconnu (contrat inchangé pour les autres appelants)."""
+    httpd, cap = _origin_http(tmp_path, lambda _d: "person", device_exists=False)
+    try:
+        status, first = _chat(httpd, [{"role": "user", "content": "un"}], session="th_a", token="jeton-web")
+        assert status == 200 and first["choices"][0]["message"]["content"] == "ok"
+        status, second = _chat(httpd, [{"role": "user", "content": "deux"}], session="th_b", token="jeton-web")
+        assert status == 200 and "limite" in second["choices"][0]["message"]["content"].lower() and len(cap.calls) == 1
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_healthy_person_device_is_never_limited_by_the_share_on_the_same_setup(tmp_path):
+    """Contre-épreuve : même montage, consultation saine rendant `person` → tous les tours passent (le repli ne touche pas le cas normal)."""
+    httpd, cap = _origin_http(tmp_path, lambda _d: "person")
+    try:
+        for n in range(3):
+            status, body = _chat(httpd, [{"role": "user", "content": f"tour {n}"}], session=f"th_{n}", token="jeton-web")
+            assert status == 200 and body["choices"][0]["message"]["content"] == "ok"
+        assert len(cap.calls) == 3
     finally:
         httpd.shutdown()
         httpd.server_close()

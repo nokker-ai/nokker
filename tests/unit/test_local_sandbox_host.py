@@ -107,7 +107,10 @@ def test_sandbox_sees_nothing_of_the_kernel(tmp_path, recorded):
     api.code.open("th_3", cwd, os.path.realpath(root))
     api.code.for_thread("th_3").workspace("th_3")
     kw = recorded[0]
-    assert kw["env"] == {"HOME": "/tmp"} and "forward_env" not in kw
+    from nokker.tools.code import GIT_SANDBOX_ENV
+
+    # HOME plus les seules protections git du bac (aucune variable du noyau)
+    assert kw["env"] == {"HOME": "/tmp", **GIT_SANDBOX_ENV} and "forward_env" not in kw
     blob = repr(kw)
     assert api.token not in blob and "valeur-du-noyau" not in blob
     assert str(tmp_path / "etat") not in blob and "local-token" not in blob

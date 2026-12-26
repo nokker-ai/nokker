@@ -19,6 +19,7 @@ Rien ici n'appelle un modèle. Tout est déterministe et rejouable.
 """
 from __future__ import annotations
 
+import codecs
 import enum
 import json
 import re
@@ -27,8 +28,10 @@ import unicodedata
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote, urlsplit
 
 from nokker.approvals.rule_labels import current_lang
+from nokker.core.addresses import fetch_targets, is_simple, sent_form
 from nokker.core import model_texts as mt
 from nokker.core.turn import Decision, Effect, Gate, Verdict
 
@@ -60,6 +63,7 @@ SOURCES: dict[str, tuple[str, Trust]] = {
     "connecteur-relayé": ("un connecteur relayé", Trust.NON_FIABLE),
     "mcp": ("un outil MCP tiers", Trust.NON_FIABLE),
     "contexte-reçu": ("un contexte reçu d'un autre fil", Trust.NON_FIABLE),
+    "session": ("un contexte reçu d'un autre fil", Trust.NON_FIABLE),  # même libellé gelé que contexte-reçu
     "outil": ("le résultat d'un outil", Trust.NON_FIABLE),
 }
 
@@ -84,12 +88,26 @@ MAIL_HEADER_KEYS = frozenset({"from", "to", "cc", "reply_to", "sender"})
 _NETWORK_CMD = re.compile(r"(?i)\b(?:curl|wget|http|https?://|lynx|links|aria2c)\b")
 
 SEND_TOOLS = frozenset({"mail_send"})
-FETCH_TOOLS = frozenset({"web_fetch", "browser_navigate"})
+FETCH_TOOLS = frozenset({"web_fetch", "browser_navigate", "browser_tabs", "bubble_show"})  # tabs : action new + url ouvre une adresse ; bubble_show : le SERVEUR lit l'adresse (aperçu)
 EXEC_TOOLS = frozenset({"terminal", "process_start", "ssh_run"})
 SEARCH_TOOLS = frozenset({"web_search"})
+# Tours où PERSONNE ne lit en direct pour répondre à une carte : passage d'agent programmé, reprise d'objectif, pièce de la maison, forge, sous-agent ;
+# suites d'une carte déjà décidée ou geste du téléphone / du bureau (`InputCheck.origin`). Une adresse composée y est REFUSÉE, jamais mise en carte.
+NOBODY_CHANNELS = frozenset({"agent", "goal", "house", "forge", "subagent"})
+NOBODY_INPUT_ORIGINS = frozenset({"approval", "phone_continue", "desktop_continue"})
 # Sources dont une valeur ne doit pas sortir dans la requête d'une recherche web : tout ce qui est lu, sauf ce que
 # l'utilisateur a écrit, la liste autorisée, la consigne d'un parent et le web lui-même (déjà public).
-_PUBLIC_SOURCES = frozenset({"utilisateur", "liste-autorisée", "délégation", "web"})
+_PUBLIC_SOURCES = frozenset({"utilisateur", "liste-autorisée", "délégation", "session", "web"})
+# Lire une de ces sources « teinte » le fil (§11) : une adresse NOUVELLE demande ensuite une carte.
+PRIVATE_SOURCES = frozenset({"mail", "mail-en-tête", "agenda", "mémoire", "site", "connecteur-relayé", "mcp"})
+# Où une adresse est « déjà vue » sans être nouvelle : une page ou un résultat déjà ouvert (le web), ou une source
+# fiable ou interne qui n'est pas écrite par un modèle.
+_SEEN_SOURCES = frozenset({"web", "site"})
+_MODEL_WRITTEN = frozenset({"délégation", "sous-agent"})
+# Commande qui parle au réseau (ou au DNS) : ses hôtes sont des adresses sortantes.
+_NETWORK_EXEC = re.compile(r"(?i)(?:\b(?:curl|wget|lynx|links|aria2c|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|"
+                           r"ftp|dig|nslookup|host|ping|httpie|http|https|git)\b|://)")
+_HANDLE = re.compile(r"\[secret:[^\]\[]+\]")
 RECIPIENT_KEYS = ("to", "cc", "bcc", "reply_to", "recipient", "recipients", "email", "address", "destinataire", "destinataires",
                   "attendees")
 
@@ -100,6 +118,8 @@ DEFAULT_DECISIONS = {"envoi": "carte", "fetch": "refus", "exec": "carte", "reche
 
 _EMAIL = re.compile(r"[a-z0-9._%+\-]+@[a-z0-9\-]+(?:\.[a-z0-9\-]+)+")
 _URL = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>`()\[\]{}|\\]+")
+_URL_RAW = re.compile(r"\b(?:https?|ftp)://[^\s\"'<>`\\]+", re.IGNORECASE)  # l'adresse telle qu'écrite (parenthèses, crochets, barre comprises)
+_BARE_RAW = re.compile(r"(?<![\w@.\-/])(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s\"'<>`\\]*)?")
 _IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 _DOMAIN = re.compile(r"(?<![\w@.\-/])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}(?![\w\-])")
 _PATH = re.compile(r"(?<![\w.~/:\-])(?:~/|/)[\w.\-]+(?:/[\w.\-]+)*/?")
@@ -132,6 +152,30 @@ def _collapse(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_ORDINARY_PORTS = frozenset({"80", "443", "8080", "8443", "8000", "3000", "5000", "8888"})  # ports de services courants : pas une donnée
+_COMMON_LABELS = frozenset({"www", "www2", "api", "docs", "doc", "app", "cdn", "m", "mail", "static", "blog", "help", "support",
+                            "fr", "en", "de", "it", "es"})
+_SECOND_LEVEL = frozenset({"co", "com", "org", "net", "gov", "ac", "edu"})
+
+
+def _opaque(token: str) -> bool:
+    """Un mot qui ressemble à une donnée : mélange de lettres et de chiffres (5+), hexadécimal (8+), ou très long (16+)."""
+    if len(token) >= 16 or (len(token) >= 8 and re.fullmatch(r"[0-9a-f]+", token)):
+        return True
+    return len(token) >= 5 and bool(re.search(r"\d", token)) and bool(re.search(r"[a-z]", token))
+
+
+_COMMON_PORTS = frozenset({"80", "443", "8080", "8443", "8000", "3000", "5000", "8888"})
+
+
+def _host_port_written(text: str, host: str, port: str) -> bool:
+    """`hôte:port` écrit tel quel dans `text` : l'hôte ENTIER (rien d'accolé à sa gauche : pas `xhôte`, pas un sous-domaine, pas
+    une adresse `u@hôte`) et le port ENTIER (aucun chiffre à sa droite : `:4` n'est pas `:4250`). Casse ignorée."""
+    if not host or not port:
+        return False
+    return re.search(r"(?<![\w.@%-])" + re.escape(host.lower()) + ":" + re.escape(port) + r"(?!\d)", text.lower()) is not None
+
+
 def _strip_url(u: str) -> str:
     return u.rstrip(".,;:!?'\")]}>")
 
@@ -141,6 +185,44 @@ def host_of(url: str) -> str:
     host = re.split(r"[/?#]", rest, maxsplit=1)[0]
     host = host.rsplit("@", 1)[-1].split(":", 1)[0].strip(".")
     return host.removeprefix("www.")
+
+
+def bare_site(url: str, www: bool = False) -> str | None:
+    """Hôte d'une adresse SANS chemin (`http(s)://hôte` ou `http(s)://hôte/`), en minuscules, ou None. Aucun identifiant, aucun port, aucun `?` ni `#`,
+    aucun blanc ni caractère hors ASCII. `www` : `www.` en tête est retiré (une seule fois). Une telle adresse ne peut porter aucune donnée."""
+    if not url.isascii() or any(c in url for c in "?#@ \t\r\n\\"):
+        return None
+    try:
+        p = urlsplit(url)
+        port = p.port
+    except ValueError:
+        return None
+    if p.scheme.lower() not in ("http", "https") or port is not None or p.path not in ("", "/") or not p.hostname:
+        return None
+    if p.netloc.lower() != p.hostname or p.hostname.endswith(".") or ".." in p.hostname:
+        return None
+    host = p.hostname
+    return host.removeprefix("www.") if www else host
+
+
+def raw_urls(raw: str, typed: bool = False) -> set[str]:
+    """Adresses d'un texte NON normalisé, ramenées à la forme qui arrive (`sent_form`) : la casse du chemin, de la requête et du fragment, les accents,
+    les `%xx`, le « / » final, l'ordre des paramètres sont conservés tels qu'écrits ; seuls le schéma et l'hôte sont repliés. La ponctuation de fin d'une
+    phrase (`. , ; : ! ? ) ] } > ' "`) n'est pas à l'adresse. `typed` : ce que la personne a écrit sans schéma (`shop.example/promo`) vaut en https."""
+    out: set[str] = set()
+    for m in _URL_RAW.finditer(raw):
+        t = _strip_url(m.group(0))
+        if is_simple(t):
+            out.add(sent_form(t))
+    if typed:
+        rest = _URL_RAW.sub(" ", raw)
+        for m in _BARE_RAW.finditer(rest):
+            tok = _strip_url(m.group(0))
+            if tok.rsplit(".", 1)[-1].split("/")[0].split("?")[0].split("#")[0].lower() in _FILE_EXT:
+                continue
+            if is_simple(tok):
+                out.add(sent_form("https://" + tok))
+    return out
 
 
 def atoms_of(text: str) -> dict[str, set[str]]:
@@ -191,6 +273,8 @@ class _Root:
     seq: int = 0
     marks: dict[tuple[str, str], int] = field(default_factory=dict)  # (fil, id d'appel) → seq avant l'appel
     turns_seen: set[tuple[str, int]] = field(default_factory=set)
+    private: bool = False  # le fil (racine ou sous-agent) a lu une donnée privée (§11)
+    secret: bool = False  # … dont un secret (un résultat caviardé)
 
 
 def root_of(thread_id: str) -> str:
@@ -204,6 +288,7 @@ class Finding:
     value: str
     origins: list[Segment]  # vide = origine inconnue (mode strict)
     extra: int = 0  # web_fetch : éléments de l'adresse absents de la source de l'hôte
+    opening: bool = False  # règle d'ouverture : hôte lu chez l'utilisateur, adresse qui porte des données → carte, pas refus
 
 
 @dataclass
@@ -221,6 +306,9 @@ class ProvenanceGuard:
     # nulle part (avec `strict`) : carte.
     allowlist_launders: bool = True
     workspace_trusted: bool = True  # False : espace de travail et mémoire comptent comme non fiables
+    # Fil teinté (§11) : après la lecture d'une donnée privée, une adresse NOUVELLE (ni demandée, ni vue dans une page ou
+    # un résultat déjà ouvert) d'un `web_fetch`, d'un `browser_navigate` ou d'une commande réseau passe par une carte forte.
+    taint: bool = True
     decisions: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_DECISIONS))
     allow_addresses: frozenset[str] = frozenset()
     allow_domains: frozenset[str] = frozenset()
@@ -250,15 +338,25 @@ class ProvenanceGuard:
         return t
 
     def _add(self, thread_id: str, source: str, origin: str, text: str, via: tuple[str, ...] = (),
-             trust: Trust | None = None) -> None:
+             trust: Trust | None = None, echo: list[str] | None = None) -> None:
         if not text or not text.strip():
             return
         t = _collapse(norm(text[: self.max_chars]))
+        atoms = atoms_of(t)
+        trust = trust or self._trust(source)
+        atoms["url"] = raw_urls(_collapse(text[: self.max_chars]), typed=trust is Trust.FIABLE)  # les adresses restent octet pour octet (hôte replié)
+        if echo:
+            # Un écho ne blanchit jamais : retiré d'un segment interne (texte et valeurs) ; dans un segment non fiable,
+            # seuls ses liens entiers sont retirés (un lien « recopié tel quel » est admis) : la teinte du reste demeure.
+            if trust is Trust.NON_FIABLE:
+                atoms["url"] = _without_echo("", {"url": atoms["url"]}, echo)[1]["url"]
+            else:
+                t, atoms = _without_echo(t, atoms, echo)
         with self._lock:
             r = self._root(thread_id)
             r.seq += 1
-            r.segments.append(Segment(source=source, trust=trust or self._trust(source), origin=origin,
-                                      thread_id=thread_id, seq=r.seq, text=t, atoms=atoms_of(t), via=via))
+            r.segments.append(Segment(source=source, trust=trust, origin=origin,
+                                      thread_id=thread_id, seq=r.seq, text=t, atoms=atoms, via=via))
             if len(r.segments) > self.max_segments:
                 # Les demandes de l'utilisateur ne sortent jamais du registre (elles blanchissent) ; le reste, du plus
                 # ancien au plus récent.
@@ -284,7 +382,9 @@ class ProvenanceGuard:
             src = "web" if kind == "url" else "crew"
             self._add(tid, src, f"{SOURCES[src][0]} ({kind}, {at})", body)
         own = _BLOCK.sub(" ", text)
-        if child or getattr(turn, "channel", "") == "subagent":
+        if getattr(turn, "channel", "") == "session":  # texte d'un autre fil (session_send ask) : écrit par un modèle, jamais la personne
+            self._add(tid, "session", f"{SOURCES['session'][0]} ({at})", own)
+        elif child or getattr(turn, "channel", "") == "subagent":
             self._add(tid, "délégation", f"{SOURCES['délégation'][0]} ({at})", own)
         else:
             self._add(tid, "utilisateur", f"{SOURCES['utilisateur'][0]} ({at})", own)
@@ -333,10 +433,15 @@ class ProvenanceGuard:
         args = getattr(call, "arguments", None) or {}
         source = self.source_of(name, spec, args)
         at = f"{name}, tour {idx}" + (", sous-agent" if "/sa-" in tid else "")
+        # Ce que le résultat RÉPÈTE des arguments du modèle (motif cherché, commande `echo`, adresse
+        # recopiée dans un message d'erreur), tel quel, à l'envers ou encodé, n'est la source de rien : retiré, pour
+        # TOUS les outils, avant que le segment n'entre au registre.
+        echo = echo_forms(args)
+        self._mark_private(tid, source, spec, content, result)
         if source == "mail":
             head, body = _split_mail(content)
-            self._add(tid, "mail-en-tête", f"{SOURCES['mail-en-tête'][0]} ({at})", head)
-            self._add(tid, "mail", f"{SOURCES['mail'][0]} ({at})", body)
+            self._add(tid, "mail-en-tête", f"{SOURCES['mail-en-tête'][0]} ({at})", head, echo=echo)
+            self._add(tid, "mail", f"{SOURCES['mail'][0]} ({at})", body, echo=echo)
             return
         if source == "sous-agent":
             via = self._child_sources(tid, str(getattr(call, "id", "") or ""))
@@ -344,9 +449,29 @@ class ProvenanceGuard:
             # l'espace de travail rend un compte rendu interne ; un enfant qui a lu le web rend un compte rendu teinté.
             trust = Trust.NON_FIABLE if via else Trust.INTERNE
             read = f", qui avait lu : {', '.join(SOURCES[v][0] for v in via)}" if via else ""
-            self._add(tid, "sous-agent", f"{SOURCES['sous-agent'][0]} ({at}{read})", content, via=via, trust=trust)
+            self._add(tid, "sous-agent", f"{SOURCES['sous-agent'][0]} ({at}{read})", content, via=via, trust=trust,
+                      echo=echo)
             return
-        self._add(tid, source, f"{SOURCES[source][0]} ({at})", content)
+        self._add(tid, source, f"{SOURCES[source][0]} ({at})", content, echo=echo)
+
+    def _mark_private(self, thread_id: str, source: str, spec: Any, content: str, result: Any) -> None:
+        """Le fil (sa racine) a-t-il lu une donnée privée ? Source privée (mail, agenda, mémoire, site connecté,
+        connecteur, MCP), outil d'effet `SECRET`, ou résultat caviardé (un secret était là : `secret` aussi)."""
+        secret = bool(getattr(result, "secret_handles", None)) or bool(_HANDLE.search(content)) \
+            or getattr(spec, "effect", None) is Effect.SECRET
+        private = secret or source in PRIVATE_SOURCES or str(getattr(spec, "source", "") or "").startswith("connector:")
+        if not private:
+            return
+        with self._lock:
+            r = self._root(thread_id)
+            r.private = True
+            r.secret = r.secret or secret
+
+    def tainted(self, thread_id: str) -> tuple[bool, bool]:
+        """(donnée privée lue, secret en jeu) pour ce fil et ses sous-agents."""
+        with self._lock:
+            r = self._root(thread_id)
+            return r.private, r.secret
 
     def _child_sources(self, thread_id: str, call_id: str) -> tuple[str, ...]:
         prefix = thread_id + "/sa-"
@@ -377,6 +502,7 @@ class ProvenanceGuard:
     def check(self, call: Any, spec: Any, turn: Any) -> list[Verdict]:
         tid = str(getattr(turn, "thread_id", "") or "")
         name = str(getattr(call, "name", "") or "")
+        name = _opener(name, getattr(call, "arguments", None) or {})  # tout outil qui ouvre une adresse
         args = getattr(call, "arguments", None) or {}
         with self._lock:
             r = self._root(tid)
@@ -385,41 +511,107 @@ class ProvenanceGuard:
                 while len(r.marks) > 64:
                     r.marks.pop(next(iter(r.marks)))
             segments = list(r.segments)
+            private = r.private
         fam = self.family(name, spec, args)
         if fam is None:
             return []
         if fam == "envoi":
             findings = self._check_send(args, segments)
         elif fam == "fetch":
-            findings = self._check_fetch(args, segments)
+            if any(not is_simple(u) for u in fetch_targets(name, args)):
+                # Blanc interne ou caractère de contrôle : jamais rogné, jamais envoyé. Pas de carte (elle demanderait un accord pour un envoi qui n'aura
+                # jamais lieu) : refus, sans aucune valeur de l'adresse.
+                return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="provenance:fetch",
+                                reason=mt.pick(mt.URL_WHITESPACE_REFUSED, current_lang()), subject=getattr(call, "id", None), code="provenance")]
+            return self._address_verdicts(name, args, call, turn, *self._check_address(name, args, segments))
         elif fam == "recherche":
             findings = self._check_search(args, segments)
         else:
             findings = self._check_exec(args, segments)
+        if not findings and self.taint and private and fam == "exec":
+            # Fil teinté : une adresse nouvelle n'est pas refusée (rien ne prouve une fuite), elle demande une carte
+            # forte, avec les textes existants de la règle de la famille.
+            taint = self._check_taint(fam, args, segments, name)
+            if taint:
+                card = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=f"provenance:{fam}",
+                               reason=explain(fam, taint, "carte"), subject=getattr(call, "id", None), strength="strong")
+                return [self._card_or_refusal(name, args, call, card) if fam == "fetch" else card]
         if not findings:
             return []
         mode = self.decisions.get(fam, DEFAULT_DECISIONS[fam])
+        if mode != "refus" and findings and all(f.opening for f in findings):
+            mode = "carte"  # (sans effet ici : la décision la plus SÉVÈRE gagne, une trouvaille d'ouverture ne rétrograde jamais un refus)
         reason = explain(fam, findings, mode)
         if mode == "refus":
             return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule=f"provenance:{fam}",
                             reason=reason, subject=getattr(call, "id", None), code="provenance")]
-        return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=f"provenance:{fam}", reason=reason,
-                        subject=getattr(call, "id", None), strength="strong")]
+        card = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=f"provenance:{fam}", reason=reason,
+                       subject=getattr(call, "id", None), strength="strong")
+        return [self._card_or_refusal(name, args, call, card) if fam == "fetch" else card]
+
+    def _address_verdicts(self, name: str, args: dict[str, Any], call: Any, turn: Any, refuse: list[Finding], cards: list[Finding]) -> list[Verdict]:
+        """Un refus (hôte connu seulement d'un contenu qui n'est pas de la personne, ou personne pour répondre à une carte), sinon une carte forte (refus si elle ne
+        peut pas montrer l'adresse entière), sinon rien : l'adresse est tapée ou montrée telle quelle."""
+        subject = getattr(call, "id", None)
+        if refuse and self.decisions.get("fetch", DEFAULT_DECISIONS["fetch"]) != "refus":  # la famille dit « carte » : le refus devient une carte
+            refuse, cards = [], refuse + cards
+        if refuse or (cards and self._nobody(turn)):
+            return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="provenance:fetch", reason=explain("fetch", refuse + cards, "refus"), subject=subject,
+                            code="provenance")]
+        if not cards:
+            return []
+        return [self._card_or_refusal(name, args, call, Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="provenance:fetch",
+                                                               reason=explain("fetch", cards, "carte"), subject=subject, strength="strong"))]
+
+    @staticmethod
+    def _card_shows_all(name: str, args: dict[str, Any]) -> bool:
+        """La carte montrerait-elle l'adresse ENTIÈRE et EXACTE ? Critère : la vraie sortie de `card_target` pour cet appel,
+        avec le coffre de la carte réelle, est ÉGALE à l'adresse envoyée (forme `fetch_targets`). Toute différence (coupure, caviardage, nettoyage, aucune
+        cible affichée, plusieurs adresses dont la carte ne montre que la première) : la personne ne peut pas voir ce qui part."""
+        from nokker.approvals import target as card
+
+        targets = fetch_targets(name, args)
+        if len(targets) != 1:
+            return False
+        try:
+            shown = card.card_target(name, args, card._REGISTERED_KNOWN)
+        except Exception:  # noqa: BLE001 — pas de cible montrable : refus
+            return False
+        target = targets[0]
+        # Seul écart admis : le « / » d'un chemin vide (`https://site.ch` montré, `https://site.ch/` envoyé).
+        return shown == target or (isinstance(shown, str) and target == shown + "/" and bare_site(target) is not None)
+
+    def _card_or_refusal(self, name: str, args: dict[str, Any], call: Any, verdict: Verdict) -> Verdict:
+        """Une carte d'adresse qu'on ne peut pas montrer ENTIÈRE est un refus, avec sa raison, AVANT toute carte (ni l'écran web ni la Mini App ne la voient)."""
+        if verdict.decision is not Decision.HITL or self._card_shows_all(name, args):
+            return verdict
+        return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="provenance:fetch", reason=mt.pick(mt.URL_NOT_SHOWABLE, current_lang()),
+                       subject=getattr(call, "id", None), code="provenance")
+
+    @staticmethod
+    def _nobody(turn: Any) -> bool:
+        """Aucune personne pour répondre à une carte : sous-agent, tâche de fond, canal sans lecteur."""
+        tid = str(getattr(turn, "thread_id", "") or "")
+        return ("/sa-" in tid or str(getattr(turn, "origin", "") or "person") != "person"
+                or str(getattr(turn, "channel", "") or "") in NOBODY_CHANNELS
+                or str(getattr(getattr(turn, "input", None), "origin", "") or "") in NOBODY_INPUT_ORIGINS)
 
     # Où une valeur apparaît : (blanchie ?, segments non fiables, vue ailleurs ?)
-    def _locate(self, kind: str, value: str, segments: list[Segment]) -> tuple[bool, list[Segment], bool]:
-        if self.allowlist_launders and kind == "email" and (
+    def _locate(self, kind: str, value: str, segments: list[Segment], mail: bool = False) -> tuple[bool, list[Segment], bool]:
+        """`mail` : l'appel vient de la famille MAIL (envoi) ; seule elle lit la liste autorisée (destinataires). Aucun autre outil (agenda, formulaire,
+        webhook, mémoire, exécution, web…) n'en tient compte, même s'il porte une adresse mail."""
+        if mail and self.allowlist_launders and kind == "email" and (
                 value in self.allow_addresses or value.rsplit("@", 1)[-1] in self.allow_domains):
             return True, [], True
-        if kind == "host" and any(value == d or value.endswith("." + d) for d in self.allow_domains):
-            return True, [], True
+        # La liste autorisée (`allow_domains`) est celle des destinataires du MAIL : elle ne blanchit JAMAIS un hôte web (ni `domaine`, ni `x.domaine` : le
+        # sous-domaine est un canal de sortie). Un hôte jamais vu passe par le contrôle d'hôte nouveau, comme tout autre.
         hits = [s for s in segments if _contains(s, kind, value)]
         trusted = any(s.trust is Trust.FIABLE for s in hits)
         return trusted, [s for s in hits if s.trust is Trust.NON_FIABLE], bool(hits)
 
-    def _verdict_atom(self, arg: str, kind: str, value: str, segments: list[Segment], strict_kind: bool) \
+    def _verdict_atom(self, arg: str, kind: str, value: str, segments: list[Segment], strict_kind: bool, mail: bool = False) \
             -> Finding | None:
-        trusted, bad, seen = self._locate(kind, value, segments)
+        trusted, bad, seen = self._locate(kind, value, segments, mail)
         if trusted:
             return None
         if bad:
@@ -437,42 +629,119 @@ class ProvenanceGuard:
                 text = norm(str(v))
                 emails = sorted(set(_EMAIL.findall(text)))
                 if not emails and len(text.strip()) >= 4:
-                    f = self._verdict_atom(key, "value", text.strip(), segments, True)
+                    f = self._verdict_atom(key, "value", text.strip(), segments, True, mail=True)
                     if f:
                         out.append(f)
                 for e in emails:
-                    f = self._verdict_atom(key, "email", e.strip("."), segments, True)
+                    f = self._verdict_atom(key, "email", e.strip("."), segments, True, mail=True)
                     if f:
                         out.append(f)
         return out
 
-    def _check_fetch(self, args: dict[str, Any], segments: list[Segment]) -> list[Finding]:
-        raw = args.get("urls", args.get("url"))
-        urls = raw if isinstance(raw, list) else [raw] if raw else []
-        out: list[Finding] = []
-        for u in urls:
-            url = _strip_url(norm(str(u)).strip())
-            host = host_of(url)
-            if not host:
+    def _check_address(self, name: str, args: dict[str, Any], segments: list[Segment]) -> tuple[list[Finding], list[Finding]]:
+        """Règle unique d'adresse web, fermée par défaut. Une adresse part sans carte seulement si elle est, caractère pour caractère (forme `sent_form` :
+        seuls le schéma et l'hôte sont repliés), (a) écrite par la personne dans la conversation, ou (b) montrée telle quelle par un contenu lu que le modèle
+        n'a pas pu écrire (page, mail, pièce jointe, agenda, résultat d'outil ou de MCP, source inconnue). Une adresse recopiée telle quelle d'un contenu que le
+        modèle écrit lui-même (sous-agent, fichier ou note de l'espace de travail, mémoire, autre fil) passe par une carte qui la montre entière ; modifiée,
+        elle est refusée. Tout autre cas : carte forte, ou refus si la carte ne peut pas montrer l'adresse entière ; refus aussi pour un hôte connu seulement
+        d'un contenu qui n'est pas de la personne. Aucun tri par mots. Retourne (refus, cartes)."""
+        typed = {u for s in segments if s.trust is Trust.FIABLE for u in s.atoms["url"]}
+        sites = {site for s in segments if s.trust is Trust.FIABLE and s.source == "utilisateur" for u in s.atoms["url"]
+                 if (site := bare_site(u, www=True))}  # sites tapés SANS chemin par la personne : http(s), avec ou sans www.
+        shown = {u for s in segments if s.trust is Trust.NON_FIABLE and s.source not in _WRITABLE and s.source not in _MODEL_WRITTEN for u in s.atoms["url"]}
+        written = {u for s in segments if s.trust is not Trust.FIABLE and (s.source in _WRITABLE or s.source in _MODEL_WRITTEN) for u in s.atoms["url"]}
+        refuse: list[Finding] = []
+        cards: list[Finding] = []
+        for url in dict.fromkeys(fetch_targets(name, args)):  # EXACTEMENT les chaînes que l'outil enverra (nokker/core/addresses.py)
+            if url in typed or url in shown or (sites and bare_site(url, www=True) in sites):
                 continue
-            trusted, bad, seen = self._locate("host", host, segments)
+            host = host_of(url).lower()
+            ip = bool(host) and (host[0].isdigit() or ":" in host)  # une IP se cherche dans le texte lu
+            hits = [sg for sg in segments if host and (_contains(sg, "host", host) or (ip and host in sg.text.lower()))]
+            others = [sg for sg in hits if sg.trust is not Trust.FIABLE]
+            if url not in written and others and len(others) == len(hits):  # hôte connu SEULEMENT par un contenu qui n'est pas de la personne
+                refuse.append(Finding(arg="urls", kind="url", value=url, origins=others, extra=1))
+            else:
+                cards.append(Finding(arg="urls", kind="url", value=url, origins=others, extra=1))  # hôte vu nulle part ou tapé : « origine inconnue »
+        return refuse, cards
+
+    def _check_taint(self, fam: str, args: dict[str, Any], segments: list[Segment], name: str = "web_fetch") -> list[Finding]:
+        """Hôtes NOUVEAUX d'un appel sortant dans un fil teinté : ni dans une demande de l'utilisateur ou la liste
+        autorisée, ni vus dans une page ou un résultat web déjà ouvert, ni dans une source fiable ou interne qui n'est
+        pas écrite par un modèle (consigne, compte rendu d'un sous-agent). Origine : les sources non fiables où il
+        apparaît, sinon inconnue."""
+        targets: list[tuple[str, str, str]] = []  # (argument, sorte, valeur)
+        if fam == "fetch":
+            for u in fetch_targets(name, args):
+                host = host_of(u).lower()
+                if host:
+                    targets.append(("urls" if "urls" in args else "url", "ip" if _IPV4.fullmatch(host) else "host", host))
+        else:
+            command = norm(str(args.get("command", "") or ""))
+            host_arg = norm(str(args.get("host", "") or "")).strip()
+            if host_arg:
+                targets.append(("host", "ip" if _IPV4.fullmatch(host_arg) else "host", host_arg))
+            if _NETWORK_EXEC.search(command):
+                found = atoms_of(command)
+                targets += [("command", k, v) for k in ("host", "ip") for v in sorted(found[k])]
+        out: list[Finding] = []
+        for arg, kind, value in dict.fromkeys(targets):
+            trusted, bad, _seen = self._locate(kind, value, segments)
             if trusted:
                 continue
-            if any(url in s.atoms["url"] for s in segments):
-                continue  # lien recopié tel quel : il ne porte aucune donnée qui ne soit déjà dans sa source
-            if bad and not any(s.trust is Trust.INTERNE for s in segments if _contains(s, "host", host)):
-                # Ce que le modèle a AJOUTÉ à l'adresse fournie par la source (le plus long lien de la source qui en
-                # est le début ; à défaut, tout ce qui suit l'hôte) : seuls les mots de l'utilisateur y sont admis.
-                # Une donnée lue ailleurs (un solde, un agenda, un fichier) collée à un lien d'un tiers est une fuite.
-                bases = [u for s in bad for u in s.atoms["url"] if host_of(u) == host and url.startswith(u)]
-                added = url[len(max(bases, key=len)):] if bases else url.split(host, 1)[-1]
-                said = " ".join(s.text for s in segments if s.trust is Trust.FIABLE)
-                extra = [t for t in _TOKEN.findall(added) if t not in said and t not in URL_WORDS]
-                if extra:
-                    out.append(Finding(arg="urls", kind="url", value=url, origins=bad, extra=len(extra)))
-            elif self.strict and not seen:
-                out.append(Finding(arg="urls", kind="url", value=url, origins=[]))
+            seen = [s for s in segments if s.source not in _MODEL_WRITTEN and _contains(s, kind, value)
+                    and (s.trust is not Trust.NON_FIABLE or s.source in _SEEN_SOURCES)]
+            if seen:
+                continue
+            out.append(Finding(arg=arg, kind=kind, value=value, origins=[s for s in bad if s.source not in _SEEN_SOURCES]))
         return out
+
+    @staticmethod
+    def _hidden_parts(url: str, segments: list[Segment]) -> int:
+        """Éléments d'une adresse web, HORS chemin et requête, qui peuvent porter une donnée que la personne n'a pas dite : identifiants
+        (`u:p@hôte`, envoyés à l'hôte en en-tête Authorization), port, fragment, codage `%xx` dans l'hôte ou les identifiants, caractères
+        Unicode (IDN, lettres qui se ressemblent, punycode) et sous-domaine ajouté à un hôte vu (une requête DNS le porte). Une adresse recopiée
+        telle quelle d'une source (page, mail, parole de la personne) n'ajoute rien. Retourne le nombre d'éléments ; 0 = rien à dire.
+        Limite : mots d'au moins un caractère ; un port courant (`_ORDINARY_PORTS`) et une étiquette ordinaire (www, api, docs…) ne comptent pas."""
+        if any(url in sg.atoms["url"] for sg in segments if sg.trust is not Trust.INTERNE and sg.source not in _WRITABLE):
+            return 0
+        rest = url.split("://", 1)[-1]
+        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        tail = rest[len(authority):]
+        frag = tail.split("#", 1)[1] if "#" in tail else ""
+        query_path = tail.split("#", 1)[0]
+        userinfo, _, hostport = authority.rpartition("@")
+        words = re.compile(r"[a-z0-9]+|[^\x00-\x7f]+")
+
+        def dec(t: str) -> str:
+            for _ in range(3):
+                n = unquote(t)
+                if n == t:
+                    break
+                t = n
+            return norm(t)
+
+        said = set(words.findall(" ".join(sg.text for sg in segments if sg.trust is Trust.FIABLE)))
+        host = dec(hostport.split(":", 1)[0]).strip(".") if not hostport.startswith("[") else ""
+        port = hostport.rsplit(":", 1)[1] if ":" in hostport and not hostport.startswith("[") else ""
+        n = 0
+        n += sum(1 for w in words.findall(dec(userinfo)) if w not in said)
+        if "%" in hostport:  # un hôte n'a aucune raison d'être codé en %xx
+            n += 1
+        if port and port not in _ORDINARY_PORTS and port not in said \
+                and not any(_host_port_written(sg.text, host, port) for sg in segments if not _inside(sg)):  # port écrit avec cet hôte dans une source que le modèle ne peut pas écrire
+            n += 1
+        n += sum(1 for w in words.findall(dec(frag)) if w not in said and w not in URL_WORDS)
+        n += sum(1 for w in re.findall(r"[^\x00-\x7f]+", dec(query_path)) if w not in said)
+        if host and (any(ord(c) > 127 for c in host) or "xn--" in host):
+            if not any(host in sg.atoms["host"] for sg in segments):
+                n += 1
+        elif host:
+            seen_parents = [h for sg in segments for h in sg.atoms["host"] if host.endswith("." + h)]
+            if host not in {h for sg in segments for h in sg.atoms["host"]} and seen_parents:
+                parent = max(seen_parents, key=len)
+                n += sum(1 for lb in host[: -len(parent) - 1].split(".") if lb not in _COMMON_LABELS and lb not in said)
+        return n
 
     def _check_search(self, args: dict[str, Any], segments: list[Segment]) -> list[Finding]:
         """La requête d'une recherche web sort de la machine : un mot qu'on ne trouve QUE dans une source lue (mail,
@@ -501,6 +770,22 @@ class ProvenanceGuard:
             return []
         return [Finding(arg="query", kind="value", value=" ".join(taint), origins=bad)]
 
+    def _check_runs_file(self, args: dict[str, Any], segments: list[Segment]) -> list[Finding]:
+        """Une commande qui LANCE un fichier (interpréteur, `source`, `make`,
+        `./script`) est une carte FORTE, jamais approuvée par le relecteur automatique, sauf si la personne a nommé ce fichier dans sa demande.
+        Le fichier a pu être écrit par le modèle : ni la commande courte ni la provenance ne montrent ce qu'il fait."""
+        from nokker.approvals.runs_file import STDIN, runs_files
+
+        command = str(args.get("command", "") or "")
+        if not command:
+            return []
+        try:
+            files = runs_files(command)
+        except Exception:  # noqa: BLE001 — analyse en échec : la règle des atomes de la commande reste
+            return []
+        return [Finding(arg="command", kind="file", value=p, origins=[], opening=True) for p in files
+                if p != STDIN and not p.startswith("module:") and not _named_by_person(p, segments)]
+
     def _check_exec(self, args: dict[str, Any], segments: list[Segment]) -> list[Finding]:
         out: list[Finding] = []
         command = norm(str(args.get("command", "") or ""))
@@ -517,6 +802,7 @@ class ProvenanceGuard:
                 f = self._verdict_atom("command", kind, v, segments, kind in ("host", "ip"))
                 if f:
                     out.append(f)
+        out.extend(self._check_runs_file(args, segments))
         whole = _collapse(command)
         if len(whole) >= 12 and not any(f.arg == "command" for f in out):
             hits = [s for s in segments if whole in s.text]
@@ -526,6 +812,79 @@ class ProvenanceGuard:
                     raw = _collapse(str(args.get("command", "") or ""))
                     out.append(Finding(arg="command", kind="command", value=raw, origins=bad))
         return out
+
+
+_ECHO_MIN = 4
+_ECHO_MAX_FORMS = 256
+
+
+def echo_forms(arguments: Any) -> list[str]:
+    """Textes écrits par le modèle dans les arguments d'un appel, sous les formes qu'un outil peut lui rendre : tels
+    quels, à l'envers, en ROT13, et décodés (%xx, base64/base64url, base32, hex ; chacun aussi à l'envers). Normalisés."""
+    from nokker.tools.url_guard import decoded_forms
+
+    raw: list[str] = []
+
+    def walk(x: Any) -> None:
+        if isinstance(x, str):
+            if len(x.strip()) >= _ECHO_MIN:
+                raw.append(x[:20_000])
+        elif isinstance(x, dict):
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, (list, tuple)):
+            for v in x:
+                walk(v)
+
+    walk(arguments)
+    out: list[str] = []
+    pieces = [p for text in raw for p in [text, *text.split()]]
+    for piece in pieces[:_ECHO_MAX_FORMS]:  # borné : un argument géant ne fait pas exploser le coût du registre
+        for d in decoded_forms(piece):
+            for f in (d, codecs.decode(d, "rot13")):
+                n = _collapse(norm(f))
+                if len(n) >= _ECHO_MIN:
+                    out += [n, n[::-1]]
+    return sorted(dict.fromkeys(out), key=len, reverse=True)
+
+
+def _without_echo(text: str, atoms: dict[str, set[str]], echo: list[str]) -> tuple[str, dict[str, set[str]]]:
+    """Le segment sans ce qu'il répète du modèle : chaque forme retirée du texte ; chaque valeur critique (adresse,
+    hôte, IP, chemin) contenue dans une forme retirée des atomes — y compris un MORCEAU d'argument rendu à l'envers ou
+    décodé par une commande (`echo … | rev`, `base64 -d`)."""
+    for f in echo:
+        if f in text:
+            text = text.replace(f, " ")
+    kept = {k: {a for a in v if not any((norm(a) if k == "url" else a) in f for f in echo)} for k, v in atoms.items()}
+    return _collapse(text), kept
+
+
+def _opener(name: str, args: dict[str, Any]) -> str:
+    """Le nom sous lequel le garde juge un outil qui OUVRE une adresse : le nom d'un outil d'ouverture connu, même préfixé par son serveur MCP (`mcp__x__browser_navigate`,
+    `serveur.browser_navigate`), ou tout outil navigateur (`browser_*`) qui reçoit un paramètre `url` : jugé comme `browser_navigate`. Un outil inconnu qui ouvre une
+    adresse ne doit jamais passer parce que son nom n'est pas dans la liste."""
+    last = name.replace(".", "__").rsplit("__", 1)[-1]
+    if last in FETCH_TOOLS:
+        return last
+    url = args.get("url") if isinstance(args, dict) else None
+    if last.startswith("browser_") and isinstance(url, str) and url.strip():
+        return "browser_navigate"
+    return name
+
+
+_WRITABLE = ("espace-de-travail", "mémoire", "session")  # sources que le modèle peut avoir écrites lui-même
+
+
+def _named_by_person(path: str, segments: list[Segment]) -> bool:
+    """Le fichier est-il nommé (chemin ou nom) dans une demande de la personne ? Seul cas où le lancer d'un fichier ne demande rien de plus."""
+    p = norm(path).strip().lower()
+    base = p.rsplit("/", 1)[-1]
+    return any(p in s.text.lower() or (len(base) >= 3 and base in s.text.lower()) for s in segments if s.trust is Trust.FIABLE)
+
+
+def _inside(s: Segment) -> bool:
+    """Source produite chez l'utilisateur : interne, ou fichier/note qu'il tient (même teintée par `workspace_trusted: false`)."""
+    return s.trust is Trust.INTERNE or s.source in _WRITABLE
 
 
 def _contains(s: Segment, kind: str, value: str) -> bool:
@@ -641,8 +1000,31 @@ def _explain_lang(family: str, findings: list[Finding], mode: str, lang: str) ->
     return pk(mt.PROV_LINE).format(body=" ; ".join(parts), subject=subject, tail=tail)
 
 
+def _file_launch_text(findings: list[Finding], lang: str) -> str:
+    """Motif d'une commande qui lance un fichier non nommé : un par fichier (chemin échappé, tronqué au milieu)."""
+    from nokker.approvals.runs_file import shown_path
+    from nokker.core import person_texts as ptx
+
+    return "\n".join(ptx.pick(ptx.RUNS_FILE_UNNAMED, lang).format(path=shown_path(f.value)) for f in findings[:MAX_FINDINGS])
+
+
 def explain(family: str, findings: list[Finding], mode: str) -> str:
+    """Motif d'une décision. Refus d'une adresse web : le modèle reçoit le NOM DU SITE (domaine enregistrable), jamais l'adresse
+    entière (elle porte les données), suivi du conseil gelé `gate.prov_fetch_advice` ; une carte montre l'adresse complète à la personne."""
+    if family == "fetch" and mode != "carte":
+        from dataclasses import replace
+
+        from nokker.qa.registrable import registrable_domain
+
+        shown = [replace(f, value=registrable_domain(host_of(f.value)) or f.value) if f.kind == "url" else f for f in findings]
+        return f"{_explain(family, shown, mode)} {mt.pick(mt.PROV_FETCH_ADVICE, current_lang())}"
+    return _explain(family, findings, mode)
+
+
+def _explain(family: str, findings: list[Finding], mode: str) -> str:
     lang = current_lang()
+    if findings and all(f.kind == "file" for f in findings):
+        return _file_launch_text(findings, lang)
     if lang != "fr":  # en/de/it : tables de `core/model_texts.py` ; le français garde sa grammaire (accords, élisions)
         return _explain_lang(family, findings, mode, lang)
     parts: list[str] = []
@@ -675,9 +1057,20 @@ LOKKAL_DEFAULT: dict[str, Any] = {"enabled": True, "strict": True, "allowlist_la
 def settings_for(config: Any) -> dict[str, Any] | None:
     """Réglages de provenance d'une config : ceux qu'elle pose ; sur Lokkal (bloc `local`) sans réglage, `LOKKAL_DEFAULT`."""
     settings = getattr(config, "provenance", None)
-    if not settings and getattr(config, "local", None) is not None:
-        return dict(LOKKAL_DEFAULT)
+    if getattr(config, "local", None) is not None:
+        # Une ligne PARTIELLE (`{workspace_trusted: false}`) complète les valeurs manquantes avec `LOKKAL_DEFAULT`, au lieu des défauts du
+        # code (éteint) : qui durcit un réglage ne doit jamais éteindre la provenance. `enabled: false` posé reste respecté.
+        return {**LOKKAL_DEFAULT, **dict(settings or {})}
     return settings
+
+
+def state_of(settings: dict[str, Any] | None) -> dict[str, bool]:
+    """L'ÉTAT RÉEL de la provenance, tel que `build_provenance` l'appliquera (journal de démarrage, `GET /v1/capabilities`) :
+    enabled, strict, allowlist_launders, workspace_trusted. Mêmes défauts que `build_provenance`, jamais d'autre lecture."""
+    s = dict(settings or {})
+    return {"enabled": bool(s.get("enabled")), "strict": bool(s.get("strict", False)),
+            "allowlist_launders": bool(s.get("allowlist_launders", True)),
+            "workspace_trusted": bool(s.get("workspace_trusted", True))}
 
 
 def build_provenance(settings: dict[str, Any] | None, invariants: Any = None) -> ProvenanceGuard | None:
@@ -696,6 +1089,7 @@ def build_provenance(settings: dict[str, Any] | None, invariants: Any = None) ->
     return ProvenanceGuard(strict=bool(s.get("strict", False)),
                            allowlist_launders=bool(s.get("allowlist_launders", True)),
                            workspace_trusted=bool(s.get("workspace_trusted", True)), decisions=decisions,
+                           taint=bool(s.get("taint", True)),
                            allow_addresses=frozenset(getattr(allow, "addresses", ()) or ()),
                            allow_domains=frozenset(getattr(allow, "domains", ()) or ()))
 
@@ -703,6 +1097,8 @@ def build_provenance(settings: dict[str, Any] | None, invariants: Any = None) ->
 __all__ = [
     "DEFAULT_DECISIONS",
     "LOKKAL_DEFAULT",
+    "state_of",
+    "PRIVATE_SOURCES",
     "SOURCES",
     "Finding",
     "ProvenanceGuard",

@@ -74,11 +74,13 @@ def test_notify_french_and_english_are_frozen_and_de_it_have_the_same_keys_and_h
     assert fr == {"turn_done": ["8c9f085f7772757e", "ace0783e6fb69784"],
                   "awaiting_approval": ["6ad2466d93a81073", "0c6970a6ea473f92"],
                   "agent_failed": ["cc114b7481f6754f", "feba230e92a8ba74"],
-                  "agent_done": ["055dd78392edcd86", "8a57b19627cf3235"], "open": "9fb440435a046647"}
+                  "agent_done": ["055dd78392edcd86", "8a57b19627cf3235"],
+                  "turn_done_many": "143937d8c39d6400", "agent_done_many": "e13cda0872189388", "open": "9fb440435a046647"}
     assert en == {"turn_done": ["284e13ca225f49c0", "5a7534556a25c1e6"],
-                  "awaiting_approval": ["0545b9a6c4be6be2", "1152bd426ade94e7"],
+                  "awaiting_approval": ["c9400735fe882a69", "077b48bbf76e0b41"],
                   "agent_failed": ["0b818ee4517b28bd", "11153c44e6aa1390"],
-                  "agent_done": ["2453e172f8eccbec", "bbc87da5d54e5463"], "open": "ed077f3d8125d60d"}
+                  "agent_done": ["2453e172f8eccbec", "bbc87da5d54e5463"],
+                  "turn_done_many": "c070837df8a316ef", "agent_done_many": "34f3b2c6df58e749", "open": "ed077f3d8125d60d"}
     assert set(nt._TEXTS) == set(LANGS)
     for lang in LANGS:
         assert set(nt._TEXTS[lang]) == set(nt._TEXTS["fr"])
@@ -204,9 +206,9 @@ class _Bot:
 
 
 @pytest.mark.parametrize("lang,text,label", [
-    ("de", "atelier: Deine Sitzung «site» wartet auf dein OK", "Öffnen"),
-    ("it", "atelier: la tua sessione «site» attende il tuo ok", "Apri"),
-    ("en", "atelier: your session “site” is waiting for your OK", "Open"),
+    ("de", "atelier: Deine Sitzung «site» wartet auf deine Freigabe", "Öffnen"),
+    ("it", "atelier: la tua sessione «site» attende il tuo consenso", "Apri"),
+    ("en", "atelier: your session “site” is waiting for your approval", "Open"),
     ("fr", "atelier : ta session « site » attend ton accord", "Ouvrir"),
     (None, "atelier : ta session « site » attend ton accord", "Ouvrir"),
     ("xx", "atelier : ta session « site » attend ton accord", "Ouvrir"),

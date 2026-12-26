@@ -365,6 +365,18 @@ def _stop_idle_thread() -> None:
         thread.join(timeout=5.0)
 
 
+# Classe de données du tour (docs/DATA-CLASS.md) : en-tête des appels MCP HTTP. `standard` (défaut, y compris quand le garde-fou est
+# inerte) ou `restricted` (le tour part vers un palier restreint). Une valeur, jamais un contenu. Pas de stdio : aucun en-tête.
+TURN_CLASS_HEADER = "x-nokker-turn-class"
+
+
+def _with_turn_class(base: Any, value: str = "standard") -> Any:
+    """En-têtes de base d'une connexion + la classe du tour ; un appelable reste un appelable (lu à chaque ouverture de session)."""
+    if callable(base):
+        return lambda: {**base(), TURN_CLASS_HEADER: value}
+    return {**(base or {}), TURN_CLASS_HEADER: value}
+
+
 @dataclass(eq=False)
 class McpToolSource:
     """Un serveur MCP streamable-HTTP = une source d'outils. `core_tools` = noms présents au préfixe
@@ -401,7 +413,7 @@ class McpToolSource:
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
 
     def __post_init__(self) -> None:
-        self._io = _SyncMcp(self.url, self.header_source or self.headers, self.timeout_s, guard=self.guard,
+        self._io = _SyncMcp(self.url, _with_turn_class(self.header_source or self.headers), self.timeout_s, guard=self.guard,
                             modern=self.modern, apps=self.apps, task_wait_s=self.task_wait_s,
                             on_list_changed=self.refresh)
         self._cache: list[ToolSpec] | None = None
@@ -527,12 +539,15 @@ class McpToolSource:
         except Exception:
             logger.warning("mcp(%s): %s en fin de tour en échec", self.name, self.close_on_turn_end, exc_info=True)
 
-    def _io_for(self, thread_id: str | None) -> _SyncMcp:
+    def _io_for(self, thread_id: str | None, ctx: Any = None) -> _SyncMcp:
         """Connexion de l'appel : celle du serveur, ou, si le fil porte des en-têtes MCP de session (`mcp_session.py`),
         une connexion à part (en-têtes fixes PUIS ceux du fil), gardée par jeu d'en-têtes et fermée avec la source."""
         from nokker.tools import mcp_session
 
-        extra = mcp_session.registry().get(thread_id, self.name)
+        extra = dict(mcp_session.registry().get(thread_id, self.name) or {})
+        turn_class = getattr(getattr(ctx, "kernel", None), "turn_class_of", None)
+        if callable(turn_class) and turn_class(thread_id or "") == "restricted":
+            extra[TURN_CLASS_HEADER] = "restricted"  # la connexion de base porte `standard` ; celle-ci, à part, `restricted`
         if not extra:
             return self._io
         base = self.header_source() if self.header_source is not None else dict(self.headers)
@@ -608,7 +623,7 @@ class McpToolSource:
         if self.close_on_turn_end and name != self.close_on_turn_end:
             with self._used_lock:
                 self._used_by.add(ctx.thread_id)
-        io = self._io_for(ctx.thread_id)
+        io = self._io_for(ctx.thread_id, ctx)
         try:
             return self._call_on(io, name, arguments, ctx)
         finally:

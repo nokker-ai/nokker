@@ -1,8 +1,11 @@
 """Skill « sessions Lokkal » de nokker.ai (docs/LOKKAL.md §6.4, §7.5) : une session web confie une tâche à la machine du
 client, sans jamais la modifier elle-même.
 
-Outil `lokkal_session {machine?, cwd, task}` — effet DESTRUCTIVE côté web (il agit sur la machine du client) : carte
-d'approbation forte la première fois (porte du noyau web). Il :
+Outil `lokkal_session {machine?, cwd, task}` — effet WRITE tracé côté web (il confie une tâche à la machine du client) : carte
+« tâche confiée à ta machine » (`LokkalSessionGates`) : libellé vrai (lire et modifier des fichiers dans le dossier ; suppression, envoi et
+dépense redemandés par la machine), plus « destructif/irréversible ».
+Carte FORTE (elle autorise la lecture ET la modification de fichiers sur la machine, sans carte de plus pour une écriture dans le
+dossier) ; machine hors ligne : refus tout de suite, sans carte pour rien. Il :
   1. choisit la machine liée au compte (par nom, ou la seule) ;
   2. signe un jeton de DÉLÉGATION court (5 min, portée `lokkal:session`, machine nommée) ;
   3. par la passerelle (`https://<nom>.nokker.app`) : `POST /v1/local/sessions {cwd}` puis `POST /v1/chat/completions`
@@ -50,7 +53,7 @@ class LokkalSessionTools:
         return self.links.has_machine(tenant_id)
 
     def specs(self) -> list[ToolSpec]:
-        return [ToolSpec(name=TOOL, description=DESCRIPTION, parameters=_SPEC, effect=Effect.DESTRUCTIVE)]
+        return [ToolSpec(name=TOOL, description=DESCRIPTION, parameters=_SPEC, effect=Effect.WRITE)]
 
     def call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         def out(text: str, error: bool = False) -> ToolResult:
@@ -93,4 +96,87 @@ def _msg(r: Any) -> str:
         return r.text[:200]
 
 
-__all__ = ["TOOL", "LokkalSessionTools"]
+@dataclass
+class LokkalSessionGates:
+    """Porte posée AUTOUR de celles du noyau pour `lokkal_session` : machine hors ligne → REFUS tout de suite (« ta machine n'est pas en ligne »,
+    jamais une carte pour rien) ; sinon une carte FORTE qui dit à quelle machine et dans quel dossier la tâche est confiée. Les autres outils passent."""
+
+    inner: Any
+    links: Any  # LinkService
+    clock: Any = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def action(self, call: Any, spec: Any, turn: Any) -> list[Any]:
+        verdicts = self.inner.action(call, spec, turn)
+        if call.name != TOOL:
+            return verdicts
+        import time
+
+        from nokker.cloud import placement
+        from nokker.core import model_texts as mt
+        from nokker.core.turn import Decision, Gate, Verdict
+        from nokker.tenancy.context import tenant_of_thread
+
+        if any(v.decision in (Decision.DENY, Decision.HITL) for v in verdicts):
+            return verdicts  # un refus ou une carte d'une autre porte (mode plan, relais…) prime
+        account = getattr(turn, "sender", "") or ""
+        try:
+            machines = self.links.machines_with_load(account, tenant_of_thread(turn.thread_id)) if account.startswith("us_") else []
+        except Exception:  # noqa: BLE001 — présence illisible : la carte standard, l'outil refera le contrôle
+            machines = []
+        wanted = str((call.arguments or {}).get("machine") or "").strip().lower()
+        pick = [m for m in machines if not wanted or wanted in (m.name.lower(), m.host.split(".")[0])]
+        if len(pick) != 1:
+            return verdicts  # aucune ou plusieurs machines : l'outil répond (« précise la machine : … »), sans carte
+        m = pick[0]
+        now = float((self.clock or time.time)())
+        if not placement.is_online(m, now):
+            return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="lokkal:offline",
+                            reason=mt.pick(mt.LOKKAL_MACHINE_OFFLINE).format(machine=m.name), subject=call.id)]
+        # FORTE (décision de dev, relecture du 06.12) : le mode par défaut de Lokkal est accept_edits ; une fois la carte acceptée,
+        # write_file et patch dans le dossier passent SANS carte sur la machine (seuls destructif, envoi et dépense restent forts). Une
+        # carte standard s'approuve depuis une session ouverte par code e-mail : un vol de session ferait modifier des fichiers.
+        cwd = str((call.arguments or {}).get("cwd") or "").strip()[:200] or "?"
+        return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="lokkal:session",
+                        reason=mt.pick(mt.LOKKAL_SESSION_CARD).format(machine=m.name, cwd=cwd), subject=call.id, strength="strong")]
+
+
+OFFLINE_EXPIRE_S = 600.0  # une carte « tâche confiée à ma machine » attend au plus 10 min si la machine n'est plus en ligne
+
+
+def lokkal_stale_reason(links: Any, tenancy: Any, clock: Any = None, grace_s: float = OFFLINE_EXPIRE_S):
+    """`BaseApprovals.stale_reason` des cartes `lokkal_session` : « machine hors ligne » quand la machine visée n'est plus en ligne depuis plus
+    de `grace_s` (charge périmée ET tunnel fermé), pour ne pas laisser une carte inapprouvable affichée des jours (QA/dev 06.12)."""
+    import time
+
+    from nokker.cloud import placement
+    from nokker.tenancy.context import tenant_of_thread
+
+    def stale(approval: Any) -> str | None:
+        if approval.tool_name != TOOL:
+            return None
+        tenant = tenant_of_thread(approval.thread_id)
+        acc = tenancy.account_for_tenant(tenant) if tenant else None
+        account = getattr(acc, "account_id", None)
+        if not account:
+            return None
+        now = float((clock or time.time)())
+        machines = links.machines_with_load(account, tenant)
+        wanted = str((approval.arguments or {}).get("machine") or "").strip().lower()
+        pick = [m for m in machines if not wanted or wanted in (m.name.lower(), m.host.split(".")[0])]
+        if len(pick) != 1:
+            return None
+        m = pick[0]
+        if placement.is_online(m, now):
+            return None
+        last = getattr(m, "load_at", None)
+        if last is not None and now - last <= grace_s:
+            return None  # hors ligne depuis peu : la machine peut revenir
+        return "machine hors ligne"
+
+    return stale
+
+
+__all__ = ["OFFLINE_EXPIRE_S", "TOOL", "LokkalSessionGates", "LokkalSessionTools", "lokkal_stale_reason"]

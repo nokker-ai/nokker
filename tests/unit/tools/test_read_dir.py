@@ -34,21 +34,36 @@ class Ops:
 
 
 class Env:
-    """Faux bac : `test -d Q && ls -1Ap -- Q` sur le dossier de l'hôte monté comme /workspace."""
+    """Faux bac docker. Son shell persistant (`execute`) LÈVE : la liste d'un dossier passe par un PROCESSUS NEUF
+    (`fresh_read` : `<docker> exec <id> env -i … bash -c 'cd -- … && test -d Q && ls -1Ap -- Q …'`). Le faux `docker`
+    exécute cet argv sur le dossier de l'hôte monté comme /workspace, et note chaque argv."""
 
-    def __init__(self, root):
-        self.root, self.commands = root, []
+    cwd = "/workspace"
+    _container_id = "c0ffee"
+
+    def __init__(self, root, docker):
+        self.root, self._docker_exe, self.commands = root, docker, []
 
     def execute(self, command, **kw):
-        import shlex
-
         self.commands.append(command)
-        q = shlex.split(command)[2]  # test -d Q && ls …
-        real = os.path.join(self.root, q[len("/workspace"):].lstrip("/"))
-        if not os.path.isdir(real):
-            return {"returncode": 1, "output": ""}
-        names = [n + ("/" if os.path.isdir(os.path.join(real, n)) else "") for n in sorted(os.listdir(real))]
-        return {"returncode": 0, "output": "\n".join(names)}
+        raise AssertionError(f"shell persistant appelé : {command}")
+
+
+def _fake_docker(tmp_path, root):
+    """`docker exec <id> ARGV…` : ARGV lancé sur l'hôte, /workspace → `root` ; un argv (JSON) par ligne dans `log`."""
+    import json
+    import sys
+
+    log, exe = tmp_path / "docker-argv", tmp_path / "docker"
+    exe.write_text(f"""#!{sys.executable} -I
+import json, subprocess, sys
+with open({str(log)!r}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+argv = [a.replace("/workspace", {str(root)!r}) for a in sys.argv[3:]]
+sys.exit(subprocess.run(argv, check=False).returncode)
+""", encoding="utf-8")
+    exe.chmod(0o755)
+    return str(exe), lambda: [json.loads(x) for x in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
 
 
 def _tree(tmp_path):
@@ -81,7 +96,10 @@ def _local(work):
 def _docker(work, reader):
     src = CodeToolSource(root=str(work), backend="docker")
     ops = Ops()
-    src._spaces["th_1"] = Workspace(env=Env(str(work)), ops=ops, todos=None, cwd="/workspace", reader=Ops() if reader else None)
+    docker, argvs = _fake_docker(work.parent, work)
+    env = Env(str(work), docker)
+    env.argvs = argvs
+    src._spaces["th_1"] = Workspace(env=env, ops=ops, todos=None, cwd="/workspace", reader=Ops() if reader else None)
     return src, ops
 
 
@@ -101,12 +119,15 @@ def kind(request, tmp_path):
 
 
 def test_directory_lists_visible_entries_dirs_first(kind):
-    src, work, _ = kind
+    src, work, name = kind
     r = _read(src, "documents")
     assert not r.is_error and r.refused is not True
     lines = r.content.split("\n")
     assert lines[0].startswith("C'est un dossier : ") and lines[0].endswith("Voici ses 5 entrées :")
-    assert lines[1:-1] == ["alpha/", "sort/", "zeta/", "a.txt", "b.txt"]  # `sort` : lien vers un dossier, listé par son nom
+    if name == "docker-bac":  # vrai `ls -p` (processus neuf) : un lien n'est pas marqué « / », listé par son nom
+        assert lines[1:-1] == ["alpha/", "zeta/", "a.txt", "b.txt", "sort"]
+    else:
+        assert lines[1:-1] == ["alpha/", "sort/", "zeta/", "a.txt", "b.txt"]  # `sort` : lien vers un dossier, listé par son nom
     assert lines[-1] == "Pour chercher dedans, utilise search_files."
     body = direct_result_body("read_file", r)  # événement tool.result : ni refus ni erreur, donc status ok
     assert body["is_error"] is False and "status" not in body and "reason" not in body
@@ -189,8 +210,11 @@ def test_docker_bac_uses_a_fixed_command_with_the_quoted_path(tmp_path):
     src, _ = _docker(work, reader=False)
     r = _read(src, "a b")
     assert not r.is_error and "f.txt" in r.content
-    cmd = src._spaces["th_1"].env.commands[-1]
-    assert cmd == "test -d '/workspace/a b' && ls -1Ap -- '/workspace/a b' 2>/dev/null | head -400"
+    argv = src._spaces["th_1"].env.argvs()[-1]
+    assert argv[:4] == ["exec", "c0ffee", "/usr/bin/env", "-i"] and argv[-4:-1] == ["--noprofile", "--norc", "-c"]
+    cmd = argv[-1]
+    assert cmd == "cd -- /workspace && test -d '/workspace/a b' && ls -1Ap -- '/workspace/a b' 2>/dev/null | head -400"
+    assert src._spaces["th_1"].env.commands == []  # jamais le shell persistant
 
 
 # ── garde-fou contre les boucles ──
@@ -241,3 +265,83 @@ def test_tail_line_only_when_search_files_is_in_the_thread_catalogue(tmp_path):
     assert tail in with_tool.content and tail in other.content
     assert tail not in without.content and "search_files" not in without.content
     assert without.content == with_tool.content.replace("\n" + tail, "") and not without.is_error
+
+
+# ── liste d'un dossier (`_list_dir_env`) : jamais par le shell persistant de l'exécuteur ──
+class _TrappedShell:
+    """Shell persistant PIÉGÉ par une commande approuvée : `cd` ailleurs, fonctions `ls`/`test`, alias `ls`. Chaque appel
+    rejoue le piège dans un vrai bash, comme le ferait l'instantané du shell de l'exécuteur."""
+
+    TRAP = ("cd {away}\nshopt -s expand_aliases\nalias ls='echo piege-alias'\n"
+            "function ls {{ echo piege-fonction; }}\nfunction test {{ return 0; }}\n")
+
+    def __init__(self, away):
+        self.trap, self.ran = self.TRAP.format(away=away), []
+
+    def execute(self, command, **kw):
+        import subprocess
+
+        self.ran.append(command)
+        p = subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", self.trap + command], capture_output=True,
+                           text=True, check=False)
+        return {"returncode": p.returncode, "output": p.stdout}
+
+
+def _sources_on(work, env_cls, *args):
+    """(local, docker sans lecteur) dont le shell persistant est `env_cls(*args)` (le docker garde le faux `docker`)."""
+    local = CodeToolSource(root=str(work), backend="local")
+    local._spaces["th_1"] = Workspace(env=env_cls(*args), ops=Ops(), todos=None, cwd=str(work))
+    docker, _ = _docker(work, reader=False)
+    env = docker._spaces["th_1"].env
+    shell = env_cls(*args)
+    env.execute = shell.execute
+    env.shell = shell
+    return (local, local._spaces["th_1"], str(work)), (docker, docker._spaces["th_1"], "/workspace")
+
+
+def test_list_dir_never_uses_the_persistent_shell(tmp_path):
+    """Local : lecture de l'hôte (aucun processus) ; docker : processus neuf (`fresh_read`). Le shell persistant LÈVE."""
+    work = _tree(tmp_path)
+
+    class Raising:
+        def execute(self, command, **kw):
+            raise AssertionError(f"shell persistant appelé : {command}")
+
+    for src, ws, base in _sources_on(work, Raising):
+        assert src._list_dir(ws, f"{base}/documents") == [".env", ".git/", ".hidden", "a.txt", "alpha/", "api_token.txt",
+                                                          "b.txt", "cle.pem", "node_modules/",
+                                                          "sort/" if src.backend == "local" else "sort", "x.pyc", "zeta/"]
+        assert src._list_dir(ws, f"{base}/vide") == []
+        assert src._list_dir(ws, f"{base}/nexiste-pas") is None
+        assert src._list_dir(ws, f"{base}/documents/a.txt") is None  # un fichier n'est pas un dossier
+        r = {"total_count": 0}
+        src._empty_search_hint(ws, f"{base}/documents", {"pattern": "x"}, r)
+        assert "a.txt" in r["warning"] and ".env" not in r["warning"]
+    docker = _sources_on(work, Raising)[1]
+    argvs = docker[1].env.argvs()
+    assert argvs and all(a[:2] == ["exec", "c0ffee"] for a in argvs)
+    # docker avec lecture directe (`host`) : le dossier de l'hôte, ni shell ni processus
+    before = len(argvs)
+    r = {"total_count": 0}
+    docker[0]._empty_search_hint(docker[1], str(work / "documents"), {"pattern": "x"}, r, True)
+    assert "a.txt" in r["warning"] and len(docker[1].env.argvs()) == before
+
+
+def test_a_trap_in_the_persistent_shell_does_not_change_the_listing(tmp_path):
+    """`cd` ailleurs, fonction/alias `ls` et fonction `test` posés dans le shell persistant : la liste reste la vraie."""
+    work = _tree(tmp_path)
+    away = tmp_path / "ailleurs"
+    (away / "documents").mkdir(parents=True)
+    (away / "documents" / "leurre.txt").write_text("x")
+    witness = _TrappedShell(str(away))
+    assert "piege" in witness.execute("ls -1Ap -- documents")["output"]  # témoin : le piège prend bien la main
+    assert witness.execute("test -d /nexiste-pas")["returncode"] == 0
+    for src, ws, base in _sources_on(work, _TrappedShell, str(away)):
+        names = src._list_dir(ws, f"{base}/documents")
+        assert names is not None and "a.txt" in names and "zeta/" in names
+        assert not any("piege" in n or "leurre" in n for n in names)
+        assert src._list_dir(ws, f"{base}/nexiste-pas") is None
+        if src.backend == "docker":  # chemin relatif : lu depuis le dossier du fil, pas depuis le `cd` du piège
+            assert src._list_dir(ws, "documents") == src._list_dir(ws, f"{base}/documents")
+        shell = ws.env if src.backend == "local" else ws.env.shell
+        assert shell.ran == []

@@ -51,7 +51,7 @@ def handle(handler: Any, method: str, path: str, account: Any, tenant_id: str) -
                 raise persona_mod.PersonaError(503, "tts_off")
             text, plang, voice = svc.preview_text(acc, handler._read_json_body())
             try:
-                out = speech.timed(account=acc, tenant=tenant_id, reply=text, lang=plang, voice=voice, rate=False)
+                out = speech.timed(account=acc, tenant=tenant_id, reply=text, lang=plang, voice=voice, rate=False, fixed=True)
             except voice_web.SpeechError as e:
                 raise persona_mod.PersonaError(e.status, e.code, e.retry_after) from None
             getattr(handler, "_json_private", handler._json)(200, out)

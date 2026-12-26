@@ -25,6 +25,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import secrets as _secrets
 import socket
 import ssl
@@ -54,6 +55,13 @@ BLOCKED = [ipaddress.ip_network(n) for n in (
     "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
     "192.168.0.0/16", "198.18.0.0/15", "224.0.0.0/4", "240.0.0.0/4",
     "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8", "64:ff9b::/96", "100::/64")]
+# Toujours refusés, même déclarés : bouclage, lien local (dont 169.254.169.254), multicast, réservés, non spécifiés.
+ALWAYS_BLOCKED = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fe80::/10", "ff00::/8")]
+# Liste des hôtes ssh déclarés, écrite par le noyau (`nokker/tools/ssh.py`), dossier monté en lecture seule.
+ALLOW_FILE = os.environ.get("NOKKER_EGRESS_SSH_HOSTS", "/etc/nokker/egress/ssh-hosts.json")
+SSH_PORT = 22
 MAX_HEAD = 64 * 1024
 MAX_CONTROL_BODY = 1024 * 1024
 ACCEPTED_ENCODINGS = ("gzip", "x-gzip", "deflate", "identity")
@@ -89,6 +97,88 @@ def is_blocked(ip: str) -> bool:
     return _SSRF is not None and _SSRF(a) is not None
 
 
+_allow_cache: dict[str, Any] = {"key": None, "hosts": frozenset()}
+
+
+def _own_networks() -> list[Any]:
+    """Réseaux directement reliés à ce container : jamais une destination, même déclarée."""
+    nets: list[Any] = []
+    try:
+        with open("/proc/net/route") as f:
+            for line in list(f)[1:]:
+                p = line.split()
+                if len(p) >= 8 and p[2] == "00000000" and p[1] != "00000000":   # sans passerelle : réseau relié
+                    dest = ipaddress.IPv4Address(int(p[1], 16).to_bytes(4, "little"))
+                    mask = ipaddress.IPv4Address(int(p[7], 16).to_bytes(4, "little"))
+                    nets.append(ipaddress.ip_network(f"{dest}/{mask}", strict=False))
+    except (OSError, ValueError):
+        pass
+    try:
+        with open("/proc/net/if_inet6") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 6 and p[5] != "lo":
+                    a = ipaddress.IPv6Address(int(p[0], 16).to_bytes(16, "big"))
+                    nets.append(ipaddress.ip_network(f"{a}/{int(p[2], 16)}", strict=False))
+    except (OSError, ValueError):
+        pass
+    return nets
+
+
+OWN_NETWORKS = _own_networks()
+
+
+def never_reachable(ip: str, own: list[Any] | None = None) -> bool:
+    a = ipaddress.ip_address(ip)
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    nets = ALWAYS_BLOCKED + (OWN_NETWORKS if own is None else own)
+    return any(a in n for n in nets if n.version == a.version)
+
+
+def declared_hosts(path: str | None = None) -> frozenset[tuple[str, int]]:
+    """{(adresse en minuscules, port)} de `ssh-hosts.json` (`{"hosts": [{"address", "port"}]}`), relu quand il change.
+    Absent, illisible ou mal formé : ensemble vide (échec fermé)."""
+    path = path or ALLOW_FILE
+    try:
+        st = os.stat(path)
+        key = (path, st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        _allow_cache.update(key=None, hosts=frozenset())
+        return frozenset()
+    if _allow_cache["key"] == key:
+        return _allow_cache["hosts"]
+    hosts: set[tuple[str, int]] = set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        for h in data.get("hosts") or []:
+            addr, port = str(h.get("address") or "").strip().lower(), h.get("port", SSH_PORT)
+            if addr and not addr.startswith("-") and isinstance(port, int) and 0 < port < 65536:
+                hosts.add((addr.strip("[]"), port))
+    except (OSError, ValueError, AttributeError, TypeError):
+        log.warning("liste des hôtes ssh illisible (%s) : aucun hôte déclaré", path)
+        hosts = set()
+    _allow_cache.update(key=key, hosts=frozenset(hosts))
+    return _allow_cache["hosts"]
+
+
+async def _resolve(h: str) -> list[str]:
+    try:
+        ipaddress.ip_address(h)
+        return [h]
+    except ValueError:
+        pass
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(h, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise Denied(502, f"nom introuvable : {h}") from None
+    ips = [i[4][0] for i in infos]
+    if not ips:
+        raise Denied(502, f"nom introuvable : {h}")
+    return ips
+
+
 @dataclass
 class ProxyConfig:
     ca: CertAuthority
@@ -103,6 +193,8 @@ class ProxyConfig:
     pins: dict[str, str] = field(default_factory=dict)
     upstream_ssl: ssl.SSLContext | None = None
     journal_size: int = 5000
+    # Hôtes ssh déclarés (outils `ssh_*`) ; None = `ALLOW_FILE`.
+    ssh_hosts_file: str | None = None
 
 
 class Sessions:
@@ -293,6 +385,22 @@ class EgressProxy:
             await s.wait_closed()
 
     # ── résolution ──
+    async def resolve_connect(self, host: str, port: int) -> str:
+        """Destination d'un CONNECT : un hôte ssh déclaré (adresse ET port) peut être privé (sauf `never_reachable`) ;
+        sinon port 22 refusé (403) et plages privées refusées (`resolve_safe`)."""
+        h = host.strip("[]").lower()
+        if (h, port) in declared_hosts(self.cfg.ssh_hosts_file):
+            if h in self.cfg.pins:
+                return self.cfg.pins[h]
+            ips = await _resolve(h)
+            bad = next((ip for ip in ips if never_reachable(ip)), None)
+            if bad:
+                raise Denied(403, f"destination jamais joignable, même déclarée : {h} → {bad}")
+            return ips[0]
+        if port == SSH_PORT:
+            raise Denied(403, f"ssh vers {h}:{port} refusé : hôte non déclaré dans hosts.yaml (adresse et port)")
+        return await self.resolve_safe(host)
+
     async def resolve_safe(self, host: str) -> str:
         h = host.strip("[]").lower()
         if h in self.cfg.pins:
@@ -340,7 +448,7 @@ class EgressProxy:
                 host, _, port = target.rpartition(":")
                 if not host or not port.isdigit():
                     raise Denied(400, "CONNECT host:port attendu")
-                ip = await self.resolve_safe(host)
+                ip = await self.resolve_connect(host, int(port))
                 if grant is None:
                     ur, uw = await asyncio.wait_for(asyncio.open_connection(ip, int(port)), self.cfg.connect_timeout)
                     writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")

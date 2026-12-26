@@ -1,13 +1,16 @@
-"""`memory_note` côté nokker.ai : le modèle propose de retenir ce que la personne vient de lui demander de retenir ; la
-note attend dans la quarantaine (`nokker/learning/pending.py`, drapeau `memory_pending`) et n'entre dans AUCUN contexte
-avant l'approbation de l'humain dans la vue d'apprentissage. Réglage `tenant_long_memory_settings.note_tool` (défaut
-false : ni outil ni texte de plus). Portée user seulement : jamais le foyer, jamais un projet.
+"""`memory_note` côté nokker.ai : « retiens ». Depuis le 06.12.2026 (décision produit : « garder les infos d'une session à
+l'autre »), la note de PORTÉE COMPTE (identité, rôle, préférence, règle, décision) s'écrit DIRECTEMENT dans la mémoire longue
+du compte, sans carte d'approbation : la personne la voit, la corrige et l'efface dans Apprentissage → Mémoire (`/v1/memory/long`), et le
+modèle lui dit en une phrase ce qui est gardé. La quarantaine (`memory_pending`) ne sert plus qu'aux notes partagées avec le
+FOYER (`nokker/household`, `LongMemory.commit_pending`). Réglage `tenant_long_memory_settings.note_tool` (défaut false : ni
+outil ni texte de plus).
 
 Garde-fous codés : la citation (`quote`) doit se trouver dans les mots de la personne de CE tour (origine « personne »,
-≥ 8 caractères, après normalisation) ; secrets caviardés ; sous-agent refusé ; mineur refusé (`allowed`). À
-l'approbation, la note s'écrit par `LongMemory.write` (provenance `assistant` : dérivée des mots de la personne, sans
-contenu de tiers). Les textes vus par le modèle sont ICI, et seulement ici (`ALL_MODEL_TEXTS`, empreinte gelée par la
-relecture des textes du modèle) ; le résultat d'attente et les deux erreurs de forme sont ceux de Lokkal, mot pour mot."""
+≥ 8 caractères, après normalisation) ; secrets caviardés ; sous-agent refusé ; mineur refusé (`allowed`). Un fait (`fact`)
+s'écrit comme VALEUR du profil (`LongMemory.write_value` : clé = titre, une seule valeur vivante, « passe de X à Y »
+remplace et archive) et est rappelé à CHAQUE session (`always_values_*`) ; les autres genres par `LongMemory.write`
+(provenance `assistant` : dérivée des mots de la personne). Les textes vus par le modèle sont ICI, et seulement ici
+(`ALL_MODEL_TEXTS`, empreinte gelée par la relecture des textes du modèle)."""
 from __future__ import annotations
 
 import logging
@@ -20,7 +23,6 @@ from nokker.context.project_memory import (
     MAX_TITLE,
     MIN_QUOTE,
     NOT_WRITTEN,
-    PENDING_RESULT,
     SCRUBBED,
     STORAGE_ERROR,
 )
@@ -38,8 +40,9 @@ ORIGIN = "memory_note"
 
 # Vus par le MODÈLE (relus et gelés avant le câblage).
 DESCRIPTION = ("Retient pour les prochaines conversations ce que l'utilisateur vient de te demander de retenir : une "
-               "règle, une préférence, un fait sur lui. Une idée par note, courte, sans secret. Elle n'entre en "
-               "mémoire qu'après sa relecture par l'utilisateur.")
+               "règle, une préférence, un fait sur lui. Une idée par note, courte, sans secret. La note est gardée tout "
+               "de suite dans sa mémoire ; il la voit, la corrige et l'efface dans Apprentissage → Mémoire.")
+WRITTEN = "noté dans ta mémoire de compte : {title} — tu le retrouves, le corriges ou l'effaces dans Apprentissage → Mémoire"
 KIND_DESCRIPTION = ("rule : règle durable ; preference : préférence ; feedback : correction ; fact : fait dit par "
                     "l'utilisateur")
 TITLE_DESCRIPTION = f"titre court (≤ {MAX_TITLE} car.)"
@@ -58,17 +61,17 @@ PARAMETERS = {"type": "object", "properties": {
     "required": ["kind", "title", "text", "quote"]}
 
 ALL_MODEL_TEXTS = (DESCRIPTION, KIND_DESCRIPTION, TITLE_DESCRIPTION, TEXT_DESCRIPTION, QUOTE_DESCRIPTION, ERR_KIND,
-                   ERR_SIZE, ERR_QUOTE, PENDING_RESULT, ALREADY, NOT_WRITTEN, STORAGE_ERROR, SCRUBBED)
+                   ERR_SIZE, ERR_QUOTE, WRITTEN, ALREADY, NOT_WRITTEN, STORAGE_ERROR, SCRUBBED)
 
 
 class LongNoteTool:
-    """`ToolSource` des testeurs : `memory_note` vers la quarantaine. Effet READ comme `agent_draft` : rien n'est écrit en
-    mémoire ici et rien n'entre dans un contexte ; la validation de la personne (vue d'apprentissage) EST la carte, une
-    seconde carte d'approbation dans le chat doublerait la première."""
+    """`ToolSource` des testeurs : `memory_note` écrit dans la mémoire du compte. Effet READ voulu (comme `agent_draft`) : aucune
+    carte d'approbation, la personne a demandé de retenir et voit/corrige/efface dans Apprentissage → Mémoire ; le résultat dit ce qui
+    est gardé et où."""
 
-    def __init__(self, service: LongMemory, pending: Any, *, scrub: Callable[[str], str] | None = None,
+    def __init__(self, service: LongMemory, *, scrub: Callable[[str], str] | None = None,
                  allowed: Callable[[str], bool] | None = None) -> None:
-        self.service, self.pending, self.scrub, self.allowed = service, pending, scrub, allowed
+        self.service, self.scrub, self.allowed = service, scrub, allowed
         self._specs = [ToolSpec(name=TOOL, description=DESCRIPTION, parameters=PARAMETERS, effect=Effect.READ,
                                 core=False, source=SOURCE)]
 
@@ -112,43 +115,33 @@ class LongNoteTool:
         if self.scrub is not None:
             title, text = self.scrub(title), self.scrub(text)
         scrubbed = f" — {mt.pick(mt.NOTE_SCRUBBED)}" if (title, text) != raw else ""
-        from nokker.learning.pending import PendingError
-
-        account = self.pending.account_of_thread(ctx.thread_id) if hasattr(self.pending, "account_of_thread") else None
+        acc = self.service.account_for_tenant(current_tenant()) if self.service.account_for_tenant else None
+        account = getattr(acc, "account_id", None)
+        if not account:
+            return ToolResult(call_id="", name=name, content=mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), is_error=True)
         try:
-            same = self.service.equivalent_note(account, text) if account else None
-        except Exception:  # noqa: BLE001 — sans la lecture, la note part en attente : la personne tranchera
+            same = self.service.equivalent_note(account, text)
+        except Exception:  # noqa: BLE001 — sans la lecture, on écrit : un doublon exact est ignoré par l'écriture
             logger.warning("memory_note : recherche d'une note équivalente en échec", exc_info=True)
             same = None
-        if same is not None:  # T6 : déjà active en mémoire, rien à faire relire
+        if same is not None:  # T6 : déjà active en mémoire, rien à écrire
             return res(mt.pick(mt.NOTE_ALREADY).format(name=same.name))
+        # D'où vient la note : le fil et le tour où la personne l'a dit (QA 06.12 : source_thread et source_turn restaient null).
+        src = {"source_thread": ctx.thread_id, "source_turn": int(ctx.turn_index)} if turn is not None else {}
         try:
-            held = self.pending.hold_note(thread_id=ctx.thread_id, turn_index=ctx.turn_index, kind=kind, scope="user",
-                                          title=title, text=text, derived_from="user", project="", links=[])
-        except PendingError as e:
+            if kind == "fact":
+                self.service.write_value(account, key=title, value=text, kind="fact", title=title, text=text,
+                                         origin=ORIGIN, provenance=ASSISTANT, **src)
+            else:
+                self.service.write(account, scope="user", kind=kind, title=title, text=text, audience="all",
+                                   origin=ORIGIN, provenance=ASSISTANT, **src)
+        except LongMemoryError as e:
             return res(e.message, True)
-        except Exception:  # noqa: BLE001 — quarantaine en panne : le modèle doit savoir que rien n'attend
-            logger.warning("memory_note : mise en attente en échec", exc_info=True)
+        except Exception:  # noqa: BLE001 — mémoire en panne : le modèle doit savoir que rien n'est gardé
+            logger.warning("memory_note : écriture en échec", exc_info=True)
             return res(mt.pick(mt.NOTE_STORAGE_ERROR), True)
-        return res(mt.pick(mt.NOTE_PENDING).format(id=held.id) + scrubbed)
-
-
-def commit_note_for(service: LongMemory, pending: Any) -> Callable[[Any], str | None]:
-    """`PendingMemory.commit_note` côté nokker.ai : la note approuvée s'écrit en mémoire longue de SON compte."""
-    from nokker.learning.pending import PendingError
-
-    def commit(note: Any) -> str | None:
-        account = pending.account_of_thread(note.thread_id)
-        if not account:
-            raise PendingError(403, "no_account", "pas de compte pour ce fil")
-        try:
-            out = service.write(account, scope="user", kind=note.kind, title=note.title, text=note.text,
-                                audience="all", origin=ORIGIN, provenance=ASSISTANT)
-        except LongMemoryError as e:  # la note reste en attente, la personne voit le motif
-            raise PendingError(e.status, e.code, e.message) from None
-        return str((out.get("note") or {}).get("name") or "") or None
-
-    return commit
+        logger.info("memory_note : note écrite (fil %s, genre %s)", ctx.thread_id, kind)
+        return res(WRITTEN.format(title=title) + scrubbed)
 
 
 def texts_sha256() -> str:
@@ -156,9 +149,9 @@ def texts_sha256() -> str:
     import hashlib
     import json
 
-    return hashlib.sha256(json.dumps([DESCRIPTION, PARAMETERS, ERR_KIND, ERR_SIZE, ERR_QUOTE, PENDING_RESULT, ALREADY, NOT_WRITTEN,
+    return hashlib.sha256(json.dumps([DESCRIPTION, PARAMETERS, ERR_KIND, ERR_SIZE, ERR_QUOTE, WRITTEN, ALREADY, NOT_WRITTEN,
                                       STORAGE_ERROR, SCRUBBED],
                                      ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-__all__ = ["ALL_MODEL_TEXTS", "LongNoteTool", "commit_note_for", "texts_sha256"]
+__all__ = ["ALL_MODEL_TEXTS", "LongNoteTool", "texts_sha256"]

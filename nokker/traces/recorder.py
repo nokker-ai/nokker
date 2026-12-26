@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from nokker.tools import git_safe
 from nokker.qa.secrets import HANDLE_RE
 from nokker.tenancy.context import INTERNAL_TENANT, current_tenant_or_none
 from nokker.traces.flags import enabled_flags
@@ -63,7 +64,8 @@ def kernel_sha() -> str:
     root = Path(__file__).resolve().parents[2]
     if (root / ".git").exists():
         try:
-            out = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True,
+            out = subprocess.run(git_safe.argv("rev-parse", "HEAD", cwd=str(root)), capture_output=True, text=True,
+                                 env=git_safe.protect(),
                                  timeout=5, check=False)
             return out.stdout.strip() if out.returncode == 0 else ""
         except (OSError, subprocess.SubprocessError):

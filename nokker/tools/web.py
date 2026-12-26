@@ -62,9 +62,18 @@ FIRECRAWL_API_URL = "https://api.firecrawl.dev"
 KEENABLE_API_URL = "https://api.keenable.ai"
 _KEENABLE_TITLE = "nokker"  # X-Keenable-Title : identifie l'appli appelante, jamais un utilisateur
 
-# Parallel (free tier) : corrélation anti-abus demandée par le vendeur, aléatoire par PROCESSUS,
-# jamais persistée ni journalisée — même soin que l'anneau amont (_common.py en-tête).
-_SESSION_ID = uuid.uuid4().hex
+def _session_id() -> str:
+    """Identifiant de corrélation pour Parallel (free tier) : NOUVEAU à chaque appel (22.12 : plus de `session_id` stable par
+    processus, qui reliait toutes les recherches d'une machine entre elles) ; jamais persisté ni journalisé."""
+    return uuid.uuid4().hex
+
+
+def _cookieless_client(transport: Any = None) -> httpx.Client:
+    """Client SANS pot à cookies : la politique refuse d'enregistrer comme de renvoyer un cookie (un moteur ne peut pas relier
+    deux requêtes d'une même machine par un cookie posé à la première)."""
+    import http.cookiejar as cookiejar
+
+    return httpx.Client(cookies=cookiejar.CookieJar(policy=cookiejar.DefaultCookiePolicy(allowed_domains=[])), transport=transport)
 
 _ALL_ENGINES = ("exa", "parallel", "firecrawl", "keenable")
 _TRACKING_PREFIX = "utm_"
@@ -110,6 +119,16 @@ def _has_ch_iban(text: str) -> bool:
         if _IBAN_CH_EXACT_RE.match(compact):
             return True
     return False
+
+
+def check_engines(value: Any) -> list[str]:
+    """`web_search_engines` de la config : liste de noms connus (vide = recherche désactivée) ; sinon `ValueError` au démarrage."""
+    if not isinstance(value, (list, tuple)) or not all(isinstance(e, str) for e in value):
+        raise ValueError("web_search_engines : liste de noms de moteurs attendue")
+    unknown = [e for e in value if e not in _ALL_ENGINES]
+    if unknown:
+        raise ValueError(f"web_search_engines : moteur inconnu {unknown[0]!r} (connus : {', '.join(_ALL_ENGINES)})")
+    return list(value)
 
 
 def pii_violation(text: str, blocked_terms: list[str] | None = None) -> str | None:
@@ -261,7 +280,7 @@ def _exa_search(client: httpx.Client, query: str, limit: int, timeout_s: float) 
 
 def _parallel_search(client: httpx.Client, query: str, limit: int, timeout_s: float) -> list[dict[str, Any]]:
     text = _mcp_call(client, PARALLEL_MCP_URL, "web_search",
-                     {"objective": query, "search_queries": [query], "session_id": _SESSION_ID}, timeout_s)
+                     {"objective": query, "search_queries": [query], "session_id": _session_id()}, timeout_s)
     try:
         results = json.loads(text).get("results") or []
     except (json.JSONDecodeError, AttributeError) as exc:
@@ -330,7 +349,7 @@ def _exa_extract(client: httpx.Client, url: str, timeout_s: float) -> dict[str, 
 
 def _parallel_extract(client: httpx.Client, url: str, timeout_s: float) -> dict[str, Any]:
     text = _mcp_call(client, PARALLEL_MCP_URL, "web_fetch",
-                     {"urls": [url], "objective": "contenu complet de la page", "session_id": _SESSION_ID}, timeout_s)
+                     {"urls": [url], "objective": "contenu complet de la page", "session_id": _session_id()}, timeout_s)
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -381,7 +400,10 @@ def _direct_extract(url: str, timeout_s: float) -> dict[str, Any]:
     from nokker.previews.fetch import guarded_get
     from nokker.previews.parse import extract_meta
 
-    fetched = guarded_get(url, max_bytes=_DIRECT_MAX_BYTES, timeout_s=timeout_s)
+    from nokker.tools.url_guard import redirect_check
+
+    # rc.9.47 : chaque `Location` est contrôlée (secret, identifiants, coffre du tour) AVANT le saut, jamais après.
+    fetched = guarded_get(url, max_bytes=_DIRECT_MAX_BYTES, timeout_s=timeout_s, url_check=redirect_check)
     if fetched.status_code >= 400:
         raise WebEngineError(f"HTTP {fetched.status_code}")
     ctype = fetched.content_type.lower()
@@ -396,6 +418,35 @@ def _direct_extract(url: str, timeout_s: float) -> dict[str, Any]:
     if len(text) < _DIRECT_MIN_CHARS:
         raise WebEngineError(f"texte trop court en lecture directe ({len(text)} car.)")
     return {"title": extract_meta(body, fetched.final_url).title, "content": text[:_DIRECT_MAX_CHARS]}
+
+
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "id_token", "refresh_token", "auth", "authorization", "key", "apikey", "api_key", "secret",
+    "password", "passwd", "pwd", "sig", "signature", "code", "session", "sessionid", "sid", "jwt", "bearer", "credential"})
+
+
+def _engine_refusal(url: str) -> str | None:
+    """Pourquoi cette URL ne doit PAS partir chez un moteur externe (identifiants, jeton ou secret dans l'URL), ou None. Appelée
+    seulement pour une URL PUBLIQUE qui a passé la garde SSRF de la lecture directe."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "URL illisible"
+    if parts.username or parts.password:
+        return "identifiants dans l'URL"
+    for key, _value in parse_qsl(parts.query, keep_blank_values=True):
+        if key.lower().replace("-", "_") in _SENSITIVE_QUERY_KEYS:
+            return "paramètre sensible dans l'URL"
+    from nokker.tools.url_guard import redirect_check
+
+    from nokker.qa.provenance import ProvenanceGuard
+
+    # Parties cachées (identifiants, port hors usage courant, fragment, %xx dans l'hôte, Unicode ou punycode) : MÊMES contrôles que la garde de
+    # provenance (`_hidden_parts`), sans contexte : ici on ne sait plus ce que la personne a dit, donc tout élément caché compte. Plus
+    # strict que la garde (une adresse dite par la personne avec un port ou un fragment ne se replie pas chez un tiers) ; échec fermé.
+    if ProvenanceGuard._hidden_parts(url, []) > 0:
+        return "partie cachée dans l'URL (identifiants, port, fragment ou caractères codés)"
+    return redirect_check(url)  # motif fort ou valeur du coffre, en clair ou encodé (rc.9.47) ; échec fermé
 
 
 _ENGINE_EXTRACTORS: dict[str, Callable[[httpx.Client, str, float], dict[str, Any]]] = {
@@ -578,10 +629,12 @@ class WebToolSource:
     Résilience : un moteur en erreur/429/lent n'empêche jamais la réponse — budget global pour la
     lenteur, disjoncteur par moteur (3 échecs → pause 60 s) pour les pannes. Cache LRU (10 min) par
     requête normalisée. Garde PII avant tout envoi (voir `pii_violation`). Aucun identifiant
-    utilisateur envoyé aux moteurs — `_SESSION_ID` est une corrélation anti-abus aléatoire par
-    processus pour Parallel, jamais un identifiant de l'utilisateur."""
+    utilisateur envoyé aux moteurs — `_session_id()` est une corrélation anti-abus aléatoire par
+    APPEL pour Parallel, jamais un identifiant de l'utilisateur ; client sans cookies."""
 
     engines: list[str] = field(default_factory=lambda: list(_ALL_ENGINES))
+    # Faux : AUCUN service externe (config `web_external_engines: false`) : `web_search` n'est pas offert et `web_fetch` ne se replie sur aucun moteur.
+    external: bool = True
     budget_s: float = 2.5
     blocked_terms: list[str] = field(default_factory=list)
     breaker: _CircuitBreaker = field(default_factory=_CircuitBreaker)
@@ -589,12 +642,18 @@ class WebToolSource:
     # Sites connectés (docs/CONNECTED-SITES.md §8.4) : `connected_site(url)` → libellé du site connecté de l'appelant
     # dont l'URL est une page, ou None. Un seul chemin par hôte : ces pages se lisent par `sites_read`, jamais en anonyme.
     connected_site: Callable[[str], str | None] | None = None
+    # Coffre de valeurs connues (`KnownSecrets`) pour le contrôle d'adresse sortante (`url_guard.py`) : `known()` ; absent,
+    # celui du noyau du tour (`ctx.kernel.invariants.known`).
+    known: Callable[[], Any] | None = None
     _client: httpx.Client = field(init=False, repr=False)
     _executor: ThreadPoolExecutor = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.engines = [e for e in self.engines if e in _ALL_ENGINES] or list(_ALL_ENGINES)
-        self._client = httpx.Client()
+        unknown = [e for e in self.engines if e not in _ALL_ENGINES]
+        if unknown:  # un nom inconnu est une erreur de config, jamais un repli silencieux sur les quatre moteurs
+            raise ValueError(f"web_search_engines : moteur inconnu {unknown[0]!r} (connus : {', '.join(_ALL_ENGINES)})")
+        self.engines = list(self.engines)  # liste VIDE = AUCUN moteur (recherche désactivée), jamais « les quatre »
+        self._client = _cookieless_client()
         self._executor = ThreadPoolExecutor(max_workers=max(4, len(_ALL_ENGINES)), thread_name_prefix="nokker-web")
 
     def close(self) -> None:
@@ -603,7 +662,7 @@ class WebToolSource:
 
     # --- ToolSource ---
     def specs(self) -> list[ToolSpec]:
-        return [
+        specs = [
             ToolSpec(name="web_search", description=(
                 "Recherche sur le web (moteurs publics, fusionnés). La requête reprend les noms propres et le "
                 "sujet de la demande EN ENTIER (« détroit d'Hormuz », jamais « détroit » seul) ; pour un pseudo de "
@@ -612,16 +671,17 @@ class WebToolSource:
             ToolSpec(name="web_fetch", description="Récupère le texte d'une ou plusieurs pages web.",
                      parameters=_FETCH_PARAMS, effect=Effect.READ, source="builtin"),
         ]
+        return specs if self.external else [sp for sp in specs if sp.name != "web_search"]
 
     def call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        if name == "web_search":
-            return self._call_search(arguments)
+        if name == "web_search" and self.external:
+            return self._call_search(arguments, ctx)
         if name == "web_fetch":
             return self._call_fetch(arguments, ctx)
         return ToolResult(call_id="", name=name, content=mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), is_error=True)
 
     # --- web_search ---
-    def _call_search(self, arguments: dict[str, Any]) -> ToolResult:
+    def _call_search(self, arguments: dict[str, Any], ctx: ToolContext | None = None) -> ToolResult:
         query = str(arguments.get("query", "")).strip()
         if not query:
             return ToolResult(call_id="", name="web_search", content=mt.pick(mt.WEB_EMPTY_QUERY), is_error=True)
@@ -629,6 +689,13 @@ class WebToolSource:
         if violation:
             return ToolResult(call_id="", name="web_search", is_error=True,
                               content=mt.pick(mt.WEB_PERSONAL).format(kind=violation))
+        # rc.9.47 : la requête part en TEXTE chez les moteurs tiers : même contrôle de secret que les adresses (valeur du
+        # coffre, motif fort, encodés), avant le cache et avant tout envoi.
+        from nokker.tools import url_guard
+
+        why = url_guard.text_secret_reason(query, url_guard.known_for(self.known, ctx))
+        if why is not None:
+            return ToolResult(call_id="", name="web_search", is_error=True, content=url_guard.refusal_text(why))
         try:
             limit = max(1, min(20, int(arguments.get("limit", 8) or 8)))
         except (TypeError, ValueError):
@@ -685,24 +752,15 @@ class WebToolSource:
 
     # --- web_fetch ---
     def _call_fetch(self, arguments: dict[str, Any], ctx: ToolContext | None = None) -> ToolResult:
-        raw = arguments.get("urls") or arguments.get("url") or []
-        if isinstance(raw, str):
-            # Vu en réel 19.10 : le modèle passe parfois la liste ENCODÉE en chaîne JSON (« ["https://a", …] ») —
-            # elle partait telle quelle comme UNE url vers les moteurs (3 échecs → bascule Deep).
-            text = raw.strip()
-            parsed = None
-            if text.startswith("["):
-                try:
-                    parsed = json.loads(text)
-                except ValueError:
-                    parsed = None
-            raw = parsed if isinstance(parsed, list) else re.split(r"[\s,]+", text)
-        urls = [str(u).strip() for u in raw if str(u).strip()]
-        if not urls:
-            # Vu en réel 19.10 (Qwen3.6-35B) : `{"query": "https://…"}` au lieu de `urls` → 2 échecs → bascule Deep.
-            # Toute URL http(s) présente dans les arguments, quel que soit le nom du champ, est prise.
-            found = re.findall(r"https?://[^\s\"'<>\],]+", json.dumps(arguments, ensure_ascii=False))
-            urls = list(dict.fromkeys(u.rstrip(".);") for u in found))
+        # L'argument EST l'adresse : la même fonction que la garde de provenance (nokker/core/addresses.py), aucune découpe, aucune lecture d'un autre champ.
+        from nokker.core.addresses import fetch_targets
+
+        from nokker.core.addresses import is_simple
+
+        wanted = fetch_targets("web_fetch", arguments)
+        urls = [u for u in wanted if is_simple(u)]  # blanc ou contrôle dans la chaîne : httpx l'altérerait, rien ne part
+        if wanted and not urls:  # toutes filtrées : on le dit (texte gelé, sans l'adresse), jamais un résultat vide
+            return ToolResult(call_id="", name="web_fetch", content=mt.pick(mt.WEB_FETCH_INVALID_WHITESPACE), is_error=True)
         if not urls:
             return ToolResult(call_id="", name="web_fetch", content=mt.pick(mt.WEB_NO_URLS),
                               is_error=True)
@@ -721,14 +779,35 @@ class WebToolSource:
                                   is_error=True, reason="site_connected")
             if refused:
                 urls = [u for u in urls if not self.connected_site(u)]
+        # rc.9.47 : contrôle d'adresse sortante (`url_guard.py`) AVANT tout envoi (lecture directe, téléphone, moteurs) : une
+        # adresse qui porte un secret (en clair ou encodé) ou des identifiants n'est ouverte par aucun chemin.
+        from nokker.tools import url_guard
+
+        known = url_guard.known_for(self.known, ctx)
+        refused_docs: dict[str, dict[str, Any]] = {}
+        for u in urls:
+            why = url_guard.url_secret_reason(u, known)
+            if why is not None:
+                refused_docs[u] = {"url": u, "title": "", "content": "", "error": url_guard.refusal_text(why)}
+        if refused_docs and len(refused_docs) == len(urls):
+            return ToolResult(call_id="", name="web_fetch", is_error=True,
+                              content="\n".join(dict.fromkeys(d["error"] for d in refused_docs.values())))
+        token = url_guard.set_known(known)
+        try:
+            return self._fetch_checked(arguments, ctx, urls, refused_docs)
+        finally:
+            url_guard.reset_known(token)
+
+    def _fetch_checked(self, arguments: dict[str, Any], ctx: ToolContext | None, urls: list[str],
+                       refused_docs: dict[str, dict[str, Any]]) -> ToolResult:
         # P11 (nokker/cloud/egress.py) : pendant un tour OUVERT PAR LA PERSONNE, un hôte de SA liste passe par son
         # téléphone (`egress` allumé), jamais par le cloud ; le modèle ne choisit rien (aucun champ du schéma).
         from nokker.cloud import egress as egress_mod
 
         phone = egress_mod.service()
-        docs_by_url: dict[str, dict[str, Any]] = {}
+        docs_by_url: dict[str, dict[str, Any]] = dict(refused_docs)
         if phone is not None:
-            for u in list(urls):
+            for u in [u for u in urls if u not in docs_by_url]:
                 try:
                     doc = phone.allowlist_doc(ctx, u)
                 except Exception:  # noqa: BLE001 — le téléphone en panne : document en erreur, pas de repli cloud
@@ -747,7 +826,7 @@ class WebToolSource:
         docs = [docs_by_url[u] for u in urls]
         if phone is not None:  # un refus du cloud (403, 451, CAPTCHA, blocage) : une OFFRE sur le message, rien d'autre
             for d in docs:
-                if d.get("error") and d.get("engine") != egress_mod.ENGINE:
+                if d.get("error") and d.get("engine") != egress_mod.ENGINE and d["url"] not in refused_docs:
                     try:
                         phone.offer(ctx, d["url"], str(d["error"]))
                     except Exception:  # noqa: BLE001 — sans offre, le refus reste tel quel
@@ -767,12 +846,25 @@ class WebToolSource:
                           is_error=not any_ok, data=payload)
 
     def _fetch_one(self, url: str) -> dict[str, Any]:
+        from nokker.previews.fetch import UrlRefused
+        from nokker.previews.ssrf import SsrfBlocked
+
         try:
             doc = _direct_extract(url, self.budget_s)
             return {"url": url, "title": doc.get("title") or "", "content": doc.get("content") or "", "engine": "direct"}
-        except Exception as exc:  # noqa: BLE001 — refus SSRF/PII, page JS, timeout : on tente les moteurs
+        except UrlRefused as exc:  # redirection vers une adresse qui porte un secret : refusée avant le saut, aucun repli
+            return {"url": url, "title": "", "content": "", "error": str(exc)}
+        except SsrfBlocked as exc:
+            # Refus de la garde (IP privée, Tailscale, loopback, nom interne, donnée personnelle, schéma…) : l'erreur est rendue
+            # TELLE QUELLE. L'URL (hôte, chemin, paramètres) ne part JAMAIS chez un moteur externe (22.12, audit qa).
+            return {"url": url, "title": "", "content": "", "error": f"direct : {exc}"}
+        except Exception as exc:  # noqa: BLE001 — page JS, timeout, type non textuel sur une URL PUBLIQUE qui a passé la garde
             last_error = f"direct : {exc}"
-        for engine in self.engines:
+        if not self.external:  # services externes éteints : page non lue, rien n'est envoyé ailleurs
+            return {"url": url, "title": "", "content": "", "error": f"{mt.pick(mt.WEB_PAGE_NOT_READ)} ({last_error})"}
+        if _engine_refusal(url) is not None:  # jeton, identifiants ou secret dans l'URL : pas d'envoi à un tiers
+            return {"url": url, "title": "", "content": "", "error": last_error}
+        for engine in self.engines if self.external else []:  # sans service externe : aucun repli, l'adresse ne part chez personne
             if self.breaker.is_open(engine):
                 continue
             fn = _ENGINE_EXTRACTORS[engine]

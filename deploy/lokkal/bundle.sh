@@ -30,8 +30,18 @@ if [ -f "$HERE/sites-chrome.digest" ]; then
   grep -Eqx 'sha256:[0-9a-f]{64}' "$HERE/sites-chrome.digest" || { echo "sites-chrome.digest mal formé" >&2; exit 1; }
   cp "$HERE/sites-chrome.digest" "$D/"
 fi
+# Images épinglées par EMPREINTE : images.lock (dépôt → index sha256) réécrit, DANS LE PAQUET seulement,
+# les `image:` du compose et les deux défauts de install.sh (bac à sable, bureau en session). Aucune étiquette mobile ne doit rester.
+# Release : NOKKER_REQUIRE_PINNED=1 refuse un paquet sans lock ; le lock vient de NOKKER_IMAGES_LOCK (sinon deploy/lokkal/images.lock).
+LOCK=${NOKKER_IMAGES_LOCK:-$HERE/images.lock}
+if [ -f "$LOCK" ]; then
+  python3 "$HERE/pin-images.py" pin "$LOCK" "$D/docker-compose.yml" "$D/install.sh" || exit 1
+  cp "$LOCK" "$D/images.lock"
+elif [ "${NOKKER_REQUIRE_PINNED:-0}" = 1 ]; then
+  echo "images.lock absent ($LOCK) : paquet de release refusé (NOKKER_REQUIRE_PINNED=1)" >&2; exit 1
+fi
 mkdir -p "$OUT"
 tar -C "$STAGE" --owner=0 --group=0 --sort=name --mtime='2026-01-01' -czf "$OUT/nokker-lokkal-$VER.tar.gz" nokker
-cp "$HERE/install.sh" "$HERE/install.ps1" "$OUT/"   # servis aussi seuls (nokker.ai/install.sh, install.ps1)
+cp "$D/install.sh" "$OUT/install.sh"; cp "$HERE/install.ps1" "$OUT/"   # servis aussi seuls (nokker.ai/install.sh, install.ps1) ; install.sh = celui DU PAQUET (épinglé si lock)
 (cd "$OUT" && for f in "nokker-lokkal-$VER.tar.gz" install.sh install.ps1; do sha256sum "$f" > "$f.sha256"; done)
 echo "$OUT/nokker-lokkal-$VER.tar.gz"

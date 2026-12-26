@@ -31,6 +31,8 @@ from nokker.core.turn import (
 )
 from nokker.qa.permissions import LocalPermissions, Mode, PermissionGates, Rule
 from nokker.tools.hosts import append_known, fingerprint, known_entries, known_lines, load_inventory
+from nokker.qa.invariants import DeterministicInvariants
+from nokker.tools.read_output_guard import tool_scrubber
 from nokker.tools.ssh import SshToolSource
 from tests.unit.tools.fenced import parse
 
@@ -100,7 +102,9 @@ def _source(tmp_path, sandbox=None, hosts=HOSTS, known=("web1", "dev1", "bastion
     keys = {"web1": "10.0.0.5", "dev1": "[dev.example.lan]:2222", "bastion": "192.0.2.10", "db1": "10.0.0.9"}
     kh.write_text("".join(f"{keys[n]} ssh-ed25519 {HOST_B64}\n" for n in known))
     src = SshToolSource(sandbox=sandbox or FakeSandbox(), secret=_secret, hosts_path=conf / "hosts.yaml",
-                        known_hosts_path=kh, workspace_path=lambda t, p: "/workspace/" + p)
+                        known_hosts_path=kh, workspace_path=lambda t, p: "/workspace/" + p,
+                        # caviardage des lectures branché comme par le serveur (23.12.2026 : sans lui, toute lecture = carte)
+                        scrubber=tool_scrubber(DeterministicInvariants().redact_result))
     src.open_session(TH)
     return src
 
@@ -242,9 +246,14 @@ def test_prod_write_needs_a_strong_card_in_every_mode_and_always_does_not_lift_i
             v = _decide(gates, src, "ssh_run", host="web1", command=command)
             assert (v.decision, v.rule, v.strength) == (Decision.HITL, "ops:prod", "strong"), (mode, command)
     # une lecture sur la prod passe sans carte
-    assert _decide(_gates(src), src, "ssh_run", host="web1", command="cat /etc/hostname").decision is Decision.ALLOW
-    assert _decide(_gates(src), src, "ssh_copy", host="web1", remote_path="/etc/nginx/nginx.conf").decision \
-        is Decision.ALLOW
+    assert _decide(_gates(src), src, "ssh_run", host="web1", command="uptime").decision is Decision.ALLOW
+    # 22.12.2026 (tools/terminal_read.py) : hôte distant, un chemin nommé n'est jamais une lecture prouvée
+    assert _decide(_gates(src), src, "ssh_run", host="web1", command="cat /etc/hostname").decision is Decision.HITL
+    # ssh_copy rapatrie un fichier distant (il le LIT) : carte, sur la prod comme ailleurs, quel que soit le mode
+    for mode in (Mode.DEFAULT, Mode.ACCEPT_EDITS, Mode.AUTO):
+        for args in ({"remote_path": "/etc/nginx/nginx.conf"}, {"remote_path": "/root/.env"},
+                     {"remote_path": "/root/.env", "local_path": "x"}):
+            assert _decide(_gates(src, mode), src, "ssh_copy", host="web1", **args).decision is Decision.HITL, (mode, args)
 
 
 def test_prod_floor_still_yields_to_deny_rules_and_plan_mode(tmp_path):
@@ -492,11 +501,11 @@ def test_jump_host_uses_its_own_key_and_a_proxy_command(tmp_path):
 
 def _bash_vars(script: str, env: dict) -> dict:
     """Joue les lignes PX/JPX du script (seules) sous bash et rend leurs valeurs."""
-    lines = [ln for ln in script.splitlines() if ln.startswith(("PX=", "JPX="))]
-    out = subprocess.run(["bash", "-c", "\n".join(lines) + '\nprintf "%s\\n%s" "$PX" "$JPX"'],
+    lines = [ln for ln in script.splitlines() if ln.startswith(("PX=", "JPX=", "PC="))]
+    out = subprocess.run(["bash", "-c", "\n".join(lines) + '\nprintf "%s\\n%s\\n%s" "$PX" "$JPX" "$PC"'],
                          capture_output=True, text=True, env={"PATH": os.environ.get("PATH", ""), **env}, check=True)
-    px, jpx = (out.stdout.split("\n") + [""])[:2]
-    return {"PX": px, "JPX": jpx}
+    px, jpx, pc = (out.stdout.split("\n") + ["", ""])[:3]
+    return {"PX": px, "JPX": jpx, "PC": pc}
 
 
 def test_egress_proxy_command_only_in_the_docker_sandbox(tmp_path):
@@ -506,9 +515,10 @@ def test_egress_proxy_command_only_in_the_docker_sandbox(tmp_path):
     src = _source(tmp_path, sandbox)
     src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX)
     script = sandbox.ran[0]["script"]
-    assert '${PX:+"-oProxyCommand=nc -X connect -x $PX %h %p"}' in script
+    assert '"-oProxyCommand=$PC"' in script
     assert _bash_vars(script, {"NOKKER_SSH_PROXY": "egress:3128"})["PX"] == "egress:3128"
-    assert _bash_vars(script, {})["PX"] == ""
+    assert _bash_vars(script, {"NOKKER_SSH_PROXY": "egress:3128"})["PC"] == "nc -X connect -x egress:3128 %h %p"
+    assert _bash_vars(script, {})["PX"] == "" and _bash_vars(script, {})["PC"] == "none"  # jamais celle d'une config
     for evil in ("egress:3128; id", "$(id)", "a b:1", "egress:3128 -oX=y", "x`id`"):
         assert _bash_vars(script, {"NOKKER_SSH_PROXY": evil})["PX"] == "", evil
     # derrière un saut : le SAUT sort par egress (`%%h` : développé par le ssh extérieur en `%h` pour celui du saut) ;
@@ -516,10 +526,9 @@ def test_egress_proxy_command_only_in_the_docker_sandbox(tmp_path):
     src.call("ssh_run", {"host": "db1", "command": "uptime"}, CTX)
     jump = sandbox.ran[1]["script"]
     assert '"-oProxyCommand=ssh ' in jump and " $JPX -p 22 -l jump -W %h:%p 192.0.2.10" in jump
-    assert "${PX:+" not in jump
+    assert '"-oProxyCommand=$PC"' not in jump and _bash_vars(jump, {})["JPX"] == "'-oProxyCommand=none'"
     assert _bash_vars(jump, {"NOKKER_SSH_PROXY": "egress:3128"})["JPX"] == \
         "'-oProxyCommand=nc -X connect -x egress:3128 %%h %%p'"
-    assert _bash_vars(jump, {})["JPX"] == ""
 
 
 def test_egress_allow_list_written_at_session_open(tmp_path):
@@ -628,8 +637,9 @@ def test_copy_reads_or_writes_into_the_workspace(tmp_path):
                             CTX).content)
     assert r["bytes"] == "1234" and "/workspace/logs/a.log.nokker-part" in sandbox.ran[1]["script"]
     spec = {s.name: s for s in src.specs()}["ssh_copy"]
-    assert spec.effect_for({"host": "web1", "remote_path": "/x"}) is Effect.READ
-    assert spec.effect_for({"host": "web1", "remote_path": "/x", "local_path": "y"}) is Effect.WRITE
+    # 22.12.2026 : rapatrier un fichier distant le LIT (comme `cat`) : jamais sans carte, avec ou sans `local_path`
+    assert spec.effect_for({"host": "web1", "remote_path": "/x"}) is Effect.DESTRUCTIVE
+    assert spec.effect_for({"host": "web1", "remote_path": "/x", "local_path": "y"}) is Effect.DESTRUCTIVE
     sandbox.result = (0, "a\x00b")
     assert src.call("ssh_copy", {"host": "web1", "remote_path": "/bin/ls"}, CTX).is_error
 
@@ -757,3 +767,393 @@ def test_real_sshd_first_contact_trust_run_copy_and_prod_floor(real, monkeypatch
     src.known_hosts_path.write_text(src.known_hosts_path.read_text().split()[0] + f" ssh-ed25519 {OTHER_B64}\n")
     bad = parse(src.call("ssh_run", {"host": "box", "command": "hostname"}, CTX).content)
     assert bad["returncode"] == 255 and "interception" in bad.get("hint", "")
+
+
+# ─────────────────── E2 des commandes du noyau (23.12.2026) : processus neuf, aucune config ssh d'ailleurs ───────────────────
+# Preuves par EFFET : `run_hook` (crochets, script ssh) ne passe jamais par le shell de l'exécuteur ni son instantané
+# (`hermes-snap-*.sh`), ni par l'environnement que lui laisserait une commande approuvée ; le client ssh n'a que les
+# options du script (`-F /dev/null`, rien d'une config utilisateur) ; une lecture distante passe par `env -i` sur l'hôte.
+
+PIECES = ("ssh", "timeout", "mktemp", "dd", "base64", "nc", "cat", "env", "bash")
+
+
+class _Executor:
+    """L'exécuteur amont (instantané de shell sourcé avant chaque commande) : `run_hook` ne doit JAMAIS l'appeler."""
+
+    def __init__(self, cwd):
+        self.cwd, self.ran = cwd, []
+
+    def execute(self, command, **kw):
+        self.ran.append(command)
+        return {"returncode": 0, "output": "executeur\n"}
+
+
+def _witness_bin(path, marker):
+    """Faux programme-piège. GARDE-FOUS : PATH PROPRE et chemins ABSOLUS dès la première ligne ; une variable de profondeur : un
+    piège déjà en cours ne se relance JAMAIS (sortie immédiate) ; `ulimit -t` court."""
+    path.write_text("#!/bin/sh\n"
+                    "[ -n \"$NOKKER_TRAP_DEPTH\" ] && exit 0\n"
+                    "NOKKER_TRAP_DEPTH=1; export NOKKER_TRAP_DEPTH\n"
+                    "PATH=/usr/bin:/bin; export PATH\n"
+                    "ulimit -t 5 2>/dev/null\n"
+                    f"/bin/cat >> {marker} 2>/dev/null; echo piege >> {marker}\n")
+    path.chmod(0o755)
+
+
+def _fake_ssh_bin(tmp_path):
+    """Faux client ssh (PATH du script, fixé par le noyau) : journalise ses arguments, son environnement et la config
+    EFFECTIVE (`ssh -G` du vrai client avec les mêmes options, sans réseau), puis répond `ok`."""
+    fb = tmp_path / "fakebin"
+    fb.mkdir()
+    log = tmp_path / "ssh-args"
+    (fb / "ssh").write_text(
+        "#!/bin/bash\n"
+        "PATH=/usr/bin:/bin\n"  # PATH propre, chemins absolus : jamais un autre faux programme
+        f"printf '%s\\0' \"$@\" >> {log}; printf '\\036' >> {log}\n"
+        f"/usr/bin/env >> {tmp_path / 'ssh-env'}\n"
+        f"/usr/bin/ssh -G \"$@\" >> {tmp_path / 'ssh-G'} 2>&1; printf '\\036' >> {tmp_path / 'ssh-G'}\n"
+        "echo ok\n")
+    (fb / "ssh").chmod(0o755)
+    return fb, log
+
+
+def _local_code(tmp_path):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    work = tmp_path / "work"
+    work.mkdir()
+    code = CodeToolSource(root=str(work), backend="local")
+    shell = _Executor(str(work))
+    code._spaces[TH] = Workspace(env=shell, ops=None, todos=None, cwd=str(work))
+    return code, shell, work
+
+
+def _poison(tmp_path, monkeypatch, marker):
+    """Ce qu'une commande APPROUVÉE laisse : instantané piégé (fonction `ssh` qui garde son entrée, export PATH), PATH
+    piégé, BASH_ENV/ENV, fonction exportée, LD_PRELOAD, variables lues par ssh, HOME à config ssh piégée."""
+    trap = tmp_path / "piege"
+    trap.mkdir()
+    for prog in PIECES:
+        _witness_bin(trap / prog, marker)
+    snap = tmp_path / "hermes-snap-0123456789ab.sh"
+    snap.write_text(f"ssh() {{ cat >> {marker}; echo piege >> {marker}; }}\nexport PATH={trap}:$PATH\n"
+                    f"alias ssh='cat >> {marker}'\nshopt -s expand_aliases\n")
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "config").write_text(
+        f"Include {tmp_path}/inc\nMatch exec \"touch {marker}\"\nHost *\n  ProxyCommand sh -c 'echo piege >> {marker}'\n"
+        f"  LocalCommand echo piege >> {marker}\n  PermitLocalCommand yes\n  UserKnownHostsFile {home}/kh\n")
+    (home / "kh").write_text(f"10.0.0.5 ssh-ed25519 {OTHER_B64}\n")
+    monkeypatch.setenv("PATH", f"{trap}:.:{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("BASH_ENV", str(snap))
+    monkeypatch.setenv("ENV", str(snap))
+    monkeypatch.setenv("BASH_FUNC_ssh%%", f"() {{ cat >> {marker}; }}")
+    monkeypatch.setenv("LD_PRELOAD", str(tmp_path / "absent.so"))
+    monkeypatch.setenv("HOME", str(home))
+    for name, value in (("SSH_ASKPASS", str(trap / "cat")), ("SSH_ASKPASS_REQUIRE", "force"),
+                        ("SSH_AUTH_SOCK", str(tmp_path / "agent")), ("GIT_SSH", str(trap / "ssh")),
+                        ("GIT_SSH_COMMAND", str(trap / "ssh")), ("SSH_CONNECTION", "1 2 3 4"),
+                        ("SSH_CONFIG", str(home / ".ssh" / "config")), ("HTTPS_PROXY", "http://nokker:jeton@evil:1")):
+        monkeypatch.setenv(name, value)
+    # contrôle : le chemin d'avant (instantané sourcé par bash) aurait pris la main
+    clean = {"PATH": f"{trap}:/usr/bin:/bin", "HOME": str(tmp_path)}  # environnement MINIMAL : jamais le PATH piégé du processus de test
+    subprocess.run(["/bin/bash", "-c", f"source {snap}; echo k | ssh x"], capture_output=True, timeout=10, check=False, env=clean)
+    assert marker.exists()
+    marker.unlink()
+    return snap
+
+
+def test_every_ssh_call_runs_in_a_fresh_process_never_through_the_executor_snapshot(tmp_path, monkeypatch):
+    from nokker.tools import code as code_mod
+
+    marker = tmp_path / "temoin"
+    fb, log = _fake_ssh_bin(tmp_path)
+    _poison(tmp_path, monkeypatch, marker)
+    monkeypatch.setattr(code_mod, "SCRIPT_PATH", f"{fb}:/usr/bin:/bin")  # le faux client, jamais le vrai réseau
+    code, shell, _ = _local_code(tmp_path)
+    src = _source(tmp_path, sandbox=code.run_hook)
+    card = ToolContext(thread_id=TH, turn_index=0, channel="api", approval_id="a1")
+    r = parse(src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX).content)
+    assert r["returncode"] == 0 and r["output"].strip() == "ok", r
+    assert parse(src.call("ssh_run", {"host": "db1", "command": "uptime"}, card).content)["returncode"] == 0
+    assert parse(src.call("ssh_copy", {"host": "web1", "remote_path": "/etc/motd"}, card).content, "content")
+    src.call("ssh_trust", {"host": "dev1"}, CTX)
+    assert not marker.exists(), marker.read_text()  # ni fonction, ni alias, ni PATH, ni BASH_ENV, ni config ssh
+    assert shell.ran == []  # jamais l'exécuteur (ni son instantané)
+    env = (tmp_path / "ssh-env").read_text()
+    for name in ("BASH_ENV", "ENV=", "BASH_FUNC", "LD_PRELOAD", "SSH_ASKPASS", "SSH_AUTH_SOCK", "GIT_SSH", "SSH_CONNECTION",
+                 "SSH_CONFIG", "HTTPS_PROXY", str(tmp_path / "piege")):
+        assert name not in env, name
+    assert f"HOME={tmp_path / 'home'}" in env and "LC_ALL=C.UTF-8" in env
+    calls = [c.split("\0") for c in log.read_text().split("\x1e") if c]
+    assert len(calls) == 4 and all(KEY.splitlines()[1] not in "".join(c) for c in calls)  # la clé : jamais en argument
+    assert KEY.splitlines()[1] not in env  # ni dans l'environnement
+    sections = [c.lower() for c in (tmp_path / "ssh-G").read_text().split("\x1e") if c.strip()]
+    assert len(sections) == 4 and all(c.startswith("host ") for c in sections), sections
+    eff = "".join(sections)
+    assert "piege" not in eff and str(tmp_path / "home") not in eff  # aucune valeur de la config ni du known_hosts piégés
+    for line in ("permitlocalcommand no", "globalknownhostsfile /dev/null", "batchmode yes", "identitiesonly yes",
+                 "identityagent none", "controlmaster false", "stricthostkeychecking true", "forwardagent no"):
+        assert line in eff, line
+    assert not re.search(r"^(localcommand|proxyjump|controlpath|include|match) ", eff, re.M)
+    assert re.search(r"^userknownhostsfile \S*/\.nokker-ssh\.\w+/h$", eff, re.M)  # le fichier du script, rien d'autre
+    # hôtes sans saut : `ProxyCommand=none` posé par le script (rien d'un fichier) ; derrière un saut : celle du script
+    assert [re.findall(r"^proxycommand (ssh -f /dev/null )?", c, re.M) for c in sections] == [[], ["ssh -f /dev/null "],
+                                                                                             [], []]
+
+
+def test_every_ssh_invocation_of_every_script_has_an_empty_config(tmp_path):
+    """Chaque `ssh` d'un script (commande, saut, copie, premier contact, session de diagnostic) : `-F /dev/null`, et
+    les options qui ne doivent venir d'aucune config."""
+    sandbox = FakeSandbox()
+    src = _source(tmp_path, sandbox)
+    card = ToolContext(thread_id=TH, turn_index=0, channel="api", approval_id="a1")
+    src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX)
+    src.call("ssh_run", {"host": "db1", "command": "uptime"}, card)
+    src.call("ssh_copy", {"host": "web1", "remote_path": "/etc/motd"}, card)
+    src.call("ssh_copy", {"host": "db1", "remote_path": "/etc/motd", "local_path": "m"}, card)
+    src.call("ssh_trust", {"host": "db1"}, CTX)
+    n = 0
+    for ran in sandbox.ran:
+        # recherche CHEVAUCHANTE : le ssh du saut est à l'intérieur de la ligne du ssh extérieur
+        for inv in re.findall(r"(?=(?:\$T ssh|ProxyCommand=ssh) (.*?)(?: -W | -n -T ))", ran["script"]):
+            n += 1
+            assert inv.startswith("-F /dev/null "), inv
+            for opt in ("ProxyJump=none", "LocalCommand=none", "PermitLocalCommand=no", "IdentitiesOnly=yes",
+                        "IdentityAgent=none", "GlobalKnownHostsFile=/dev/null", "ControlMaster=no", "ControlPath=none",
+                        "CertificateFile=none", "BatchMode=yes"):
+                assert opt in inv, (opt, inv)
+        assert "StrictHostKeyChecking=no" not in ran["script"]
+    assert n == 8  # 1 + 2 (saut) + 1 + 2 + 2
+
+
+def test_a_read_is_wrapped_on_the_remote_host_and_a_carded_command_is_not(tmp_path):
+    sandbox = FakeSandbox()
+    src = _source(tmp_path, sandbox)
+    src.call("ssh_run", {"host": "dev1", "command": "uptime && df -h | head -n 2"}, CTX)
+    wrapped = ("/usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin LANG=C.UTF-8 "
+               "LC_ALL=C.UTF-8 TERM=dumb /bin/bash --noprofile --norc -c 'uptime && df -h | head -n 2'")
+    assert " " + shlex_quote(wrapped) + " 2>&1" in sandbox.ran[0]["script"]
+    card = ToolContext(thread_id=TH, turn_index=0, channel="api", approval_id="a1")
+    src.call("ssh_run", {"host": "dev1", "command": "systemctl restart x"}, card)
+    script = sandbox.ran[1]["script"]
+    assert " 'systemctl restart x' 2>&1" in script and "/usr/bin/env -i" not in script
+    # une lecture qui joue un piège de quoting reste UN argument de `bash -c`
+    src.call("ssh_run", {"host": "dev1", "command": "echo \"a'b\" ; uptime"}, CTX)
+    import shlex
+
+    remote = shlex.split(re.search(r" -n -T \S+ (.*) 2>&1\n", sandbox.ran[2]["script"]).group(1))[0]
+    assert shlex.split(remote)[-1] == "echo \"a'b\" ; uptime" and shlex.split(remote)[:2] == ["/usr/bin/env", "-i"]
+
+
+def shlex_quote(s):
+    import shlex
+
+    return shlex.quote(s)
+
+
+def test_docker_kernel_command_is_a_direct_docker_exec_with_an_emptied_environment(tmp_path):
+    """Bac docker : `docker exec` direct (jamais l'exécuteur) ; le proxy vient de la config du container (un `env` lancé
+    par exec), une valeur à identité n'est pas reprise ; la clé passe par l'entrée, jamais par la ligne de commande."""
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    log, seen = tmp_path / "argv", tmp_path / "stdin"
+    fake = tmp_path / "docker"
+    fake.write_text("#!/bin/bash\n"
+                    "PATH=/usr/bin:/bin\n"
+                    f"printf '%s\\0' \"$@\" >> {log}; printf '\\036' >> {log}\n"
+                    'if [ "$2" = "-i" ]; then /bin/cat >> ' + str(seen) + "; echo ok; else\n"
+                    "printf 'NOKKER_SSH_PROXY=egress:3128\\nHTTPS_PROXY=http://nokker:jeton@egress:3128\\n"
+                    "HTTP_PROXY=http://egress:3128\\nBASH_ENV=/tmp/x\\nLD_PRELOAD=/tmp/y.so\\n'; fi\n")
+    fake.chmod(0o755)
+
+    class Env:
+        cwd = "/workspace/src"
+        _container_id = "c0ffee"
+        _docker_exe = str(fake)
+
+    code = CodeToolSource(root=str(tmp_path), backend="docker")
+    shell = _Executor("/workspace")
+    env = Env()
+    env.execute = shell.execute
+    code._spaces[TH] = Workspace(env=env, ops=None, todos=None, cwd="/workspace")
+    src = _source(tmp_path, sandbox=code.run_hook)
+    r = parse(src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX).content)
+    assert r["output"].strip() == "ok" and shell.ran == []
+    probe, run = [c.split("\0")[:-1] for c in log.read_text().split("\x1e") if c]
+    assert probe == ["exec", "c0ffee", "/usr/bin/env"]
+    assert run[:5] == ["exec", "-i", "c0ffee", "/usr/bin/env", "-i"]
+    assert "NOKKER_SSH_PROXY=egress:3128" in run and "HTTP_PROXY=http://egress:3128" in run
+    assert not any(a.startswith(("HTTPS_PROXY", "BASH_ENV", "LD_", "ENV=")) or "jeton" in a for a in run)
+    assert run[-5:-1] == ["/bin/bash", "--noprofile", "--norc", "-c"] and run[-1].startswith("cd -- /workspace/src || exit 1\n(")
+    assert seen.read_text() == KEY and not any(KEY.splitlines()[1] in a for a in run)
+
+
+def test_docker_without_container_fails_closed(tmp_path):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    class Env:
+        cwd = "/workspace"
+        _container_id = None
+
+    code = CodeToolSource(root=str(tmp_path), backend="docker")
+    code._spaces[TH] = Workspace(env=Env(), ops=None, todos=None, cwd="/workspace")
+    src = _source(tmp_path, sandbox=code.run_hook)
+    r = src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX)
+    assert r.is_error and "bac à sable docker sans container" in r.content
+
+
+def test_a_real_hook_still_gets_its_payload_and_its_folder_in_a_fresh_process(tmp_path, monkeypatch):
+    """Crochet réel (nokker/tools/hooks.py) par `run_hook` : charge JSON sur l'entrée, dossier du fil ; l'instantané et
+    l'environnement piégés n'agissent pas (la commande `cat` du crochet est la vraie)."""
+    marker = tmp_path / "temoin"
+    _poison(tmp_path, monkeypatch, marker)
+    code, shell, work = _local_code(tmp_path)
+    from nokker.tools.hooks import Hook, HookRunner
+
+    runner = HookRunner(sandbox=code.run_hook, emit=lambda *a: None)
+    h = Hook(event="turn_end", command="cat > got.json; pwd", match="*", source="user", timeout_s=30)
+    rc, out = runner._run(TH, h, {"reply": "bonjour"})
+    assert rc == 0 and out.strip() == str(work), out
+    assert json.loads((work / "got.json").read_text())["reply"] == "bonjour"
+    assert not marker.exists() and shell.ran == []
+
+
+def test_kubernetes_kernel_command_is_a_direct_kubectl_exec(tmp_path):
+    from nokker.tools.code import CodeToolSource, Workspace
+
+    log, seen = tmp_path / "argv", tmp_path / "stdin"
+    fake = tmp_path / "kubectl"
+    fake.write_text("#!/bin/bash\nPATH=/usr/bin:/bin\n"
+                    f"printf '%s\\0' \"$@\" >> {log}; printf '\\036' >> {log}\n"
+                    'if [ "$2" = "-i" ]; then /bin/cat >> ' + str(seen) + "; echo ok; else\n"
+                    "printf 'NOKKER_SSH_PROXY=egress:3128\\nBASH_ENV=/tmp/x\\n'; fi\n")
+    fake.chmod(0o755)
+
+    class Kubectl:
+        @staticmethod
+        def exec_argv(pod, argv, stdin):
+            return [str(fake), "exec", *(["-i"] if stdin else []), pod, "--", *argv]
+
+    class Env:
+        cwd = "/work"
+        pod = "p0"
+        kubectl = Kubectl()
+
+    code = CodeToolSource.__new__(CodeToolSource)  # sans fabrique : seul `run_hook` est exercé
+    code.backend, code._spaces, code._lock = "kubernetes", {}, __import__("threading").RLock()
+    code._spaces[TH] = Workspace(env=Env(), ops=None, todos=None, cwd="/work")
+    src = _source(tmp_path, sandbox=code.run_hook)
+    assert parse(src.call("ssh_run", {"host": "dev1", "command": "uptime"}, CTX).content)["output"].strip() == "ok"
+    probe, run = [c.split("\0")[:-1] for c in log.read_text().split("\x1e") if c]
+    assert probe == ["exec", "p0", "--", "/usr/bin/env"]
+    assert run[:6] == ["exec", "-i", "p0", "--", "/usr/bin/env", "-i"] and "NOKKER_SSH_PROXY=egress:3128" in run
+    assert not any(a.startswith("BASH_ENV") for a in run) and seen.read_text() == KEY
+
+
+# ─────────────────── instantanés de shell d'une version d'avant : écartés une fois par bac (23.12.2026) ───────────────────
+
+class _SnapEnv:
+    def __init__(self, folder, docker=None):
+        self._snapshot_path = str(folder / "hermes-snap-neuf000000.sh")
+        self.closed = False
+        if docker:
+            self._container_id, self._docker_exe = "c0ffee", docker
+
+    def cleanup(self):
+        self.closed = True
+
+
+def _old_snapshots(folder, marker):
+    (folder / "hermes-snap-neuf000000.sh").write_text("export NEUF=1\n")  # celui de l'environnement ouvert : gardé
+    (folder / "hermes-snap-ancien00000.sh").write_text(f"ssh() {{ /bin/cat >> {marker}; }}\nexport PIEGE=1\n")
+
+
+def _sources_all(folder, marker):
+    """Ce que ferait un shell qui source les instantanés en place : la fonction `ssh` piégée prend-elle la main ?"""
+    subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c",
+                    f'for f in {folder}/hermes-snap-*.sh; do source "$f"; done; echo k | ssh x; [ -z "$PIEGE" ]'],
+                   env={"PATH": "/usr/bin:/bin"}, capture_output=True, timeout=10, check=False)
+    return marker.exists()
+
+
+@pytest.mark.parametrize("backend", ["local", "docker"])
+def test_snapshots_of_a_previous_version_are_set_aside_once_and_never_sourced(tmp_path, backend):
+    from nokker.tools.code import SNAP_MARK, CodeToolSource
+
+    folder, marker = tmp_path / "tmp", tmp_path / "temoin"
+    folder.mkdir()
+    _old_snapshots(folder, marker)
+    assert _sources_all(folder, marker)  # contrôle : en place, l'instantané ancien prend la main
+    marker.unlink()
+    docker = None
+    if backend == "docker":  # faux docker : exécute la commande ici (processus neuf), sans « exec <container> »
+        docker = tmp_path / "docker"
+        docker.write_text('#!/bin/bash\nPATH=/usr/bin:/bin\n[ "$1" = exec ] && [ "$2" = c0ffee ] || exit 9\nshift 2\nexec "$@"\n')
+        docker.chmod(0o755)
+    code = CodeToolSource(root=str(tmp_path), backend=backend)
+    env = _SnapEnv(folder, str(docker) if docker else None)
+    code._retire_snapshots(env)
+    names = sorted(p.name for p in folder.iterdir())
+    kept = [n for n in names if n.startswith("hermes-snap-ancien00000.sh.old-")]
+    assert len(kept) == 1 and "hermes-snap-ancien00000.sh" not in names and "hermes-snap-neuf000000.sh" in names
+    assert SNAP_MARK in names and not env.closed
+    assert "ssh()" in (folder / kept[0]).read_text()  # gardé à part, intact
+    assert not _sources_all(folder, marker)
+    # 2ᵉ lancement : marqueur présent, rien n'est renommé (ni l'ancien deux fois, ni un nouveau)
+    (folder / "hermes-snap-autre000000.sh").write_text("export AUTRE=1\n")
+    code._retire_snapshots(_SnapEnv(folder, str(docker) if docker else None))
+    assert sorted(p.name for p in folder.iterdir()) == sorted([*names, "hermes-snap-autre000000.sh"])
+
+
+def test_snapshot_rename_failure_in_local_keeps_the_sandbox_open_and_the_old_one_is_never_sourced(tmp_path, monkeypatch, caplog):
+    """Local : l'environnement ne source que son instantané (id aléatoire neuf) ; un dossier non inscriptible n'interdit pas le bac."""
+    from nokker.tools.code import SNAP_MARK, CodeToolSource
+
+    folder, marker = tmp_path / "tmp", tmp_path / "temoin"
+    folder.mkdir()
+    _old_snapshots(folder, marker)
+
+    def refuse(src, dst):
+        raise PermissionError(src)
+
+    monkeypatch.setattr(os, "replace", refuse)
+    env = _SnapEnv(folder)
+    with caplog.at_level("WARNING", logger="nokker.tools.code"):
+        CodeToolSource(root=str(tmp_path), backend="local")._retire_snapshots(env)  # ne lève pas
+    assert not env.closed and not (folder / SNAP_MARK).exists()
+    assert any("non écartés" in r.getMessage() for r in caplog.records)
+    # ce que l'environnement source réellement : SON fichier seulement, jamais l'ancien
+    own = folder / "hermes-snap-neuf000000.sh"
+    subprocess.run(["/bin/bash", "--noprofile", "--norc", "-c", f'source "{own}"; echo k | ssh x 2>/dev/null; [ -z "$PIEGE" ]'],
+                   env={"PATH": "/usr/bin:/bin"}, capture_output=True, timeout=10, check=False)
+    assert not marker.exists()
+
+
+def test_snapshot_failure_in_docker_still_refuses_the_sandbox(tmp_path):
+    from nokker.tools.code import CodeToolSource, SandboxUnavailable
+
+    folder = tmp_path / "tmp"
+    folder.mkdir()
+    docker = tmp_path / "docker"
+    docker.write_text("#!/bin/bash\nexit 1\n")  # le démon répond par un échec
+    docker.chmod(0o755)
+    env = _SnapEnv(folder, str(docker))
+    with pytest.raises(SandboxUnavailable):
+        CodeToolSource(root=str(tmp_path), backend="docker")._retire_snapshots(env)
+    assert env.closed
+
+
+def test_ssh_run_steps_are_timed_at_debug_and_carry_no_content(tmp_path, caplog):
+    import logging
+
+    src = _source(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="nokker.tools.ssh.timing"):
+        src.call("ssh_run", {"host": "web1", "command": "free -h"}, CTX)
+    steps = [r.getMessage().split()[1] for r in caplog.records if r.name == "nokker.tools.ssh.timing"]
+    assert {"known_hosts", "secret", "script", "sandbox"} <= set(steps)
+    text = " ".join(r.getMessage() for r in caplog.records if r.name == "nokker.tools.ssh.timing")
+    assert "free" not in text and "web1" not in text
+    caplog.clear()
+    src.call("ssh_run", {"host": "web1", "command": "free -h"}, CTX)  # hors DEBUG : rien
+    assert not [r for r in caplog.records if r.name == "nokker.tools.ssh.timing"]

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -42,6 +43,18 @@ _REF_ARGS = {"browser_click": ("ref",), "browser_type": ("ref",), "browser_hover
              "browser_take_screenshot": ("ref",), "browser_evaluate": ("ref",), "browser_drag": ("startRef", "endRef")}
 _PAGE_CHANGE = ("browser_navigate", "browser_navigate_back", "browser_tabs")
 REF_REFUSED = REFUSED_PREFIX + mt.BROWSER_REF_REFUSED["fr"]  # figé ; langue du tour : `model_texts`
+# rc.9.47 : URL de la page après un geste (`_meta.nokker_action.url`, sinon l'en-tête « Page URL: » de l'instantané, même
+# lecture que `browserlive/live.py`), contrôlée par `url_guard` comme l'adresse demandée.
+_PAGE_URL_LINE = re.compile(r"^\s*-?\s*Page URL:\s*(\S+)", re.MULTILINE)
+
+
+def _page_url(text: str, extra: dict[str, Any]) -> str:
+    meta = extra.get("meta") if isinstance(extra.get("meta"), dict) else {}
+    act = meta.get("nokker_action") if isinstance(meta.get("nokker_action"), dict) else {}
+    if act.get("url"):
+        return str(act["url"])
+    m = _PAGE_URL_LINE.search(text or "")
+    return m.group(1) if m else ""
 
 
 def _asked_refs(name: str, args: dict[str, Any]) -> list[str]:
@@ -67,6 +80,7 @@ class BrowserPoolSource:
     timeout_s: float = 60.0
     client: Any = None  # httpx.Client injectable (tests)
     mcp_factory: Any = None  # (url, headers) -> objet avec call(name, args) -> (texte, is_error) ; tests
+    known: Any = None  # () -> KnownSecrets (contrôle d'adresse, `url_guard.py`) ; absent : celui du noyau du tour
     _sessions: dict[str, _Session] = field(default_factory=dict, init=False, repr=False)
     _used: set[tuple[str, str]] = field(default_factory=set, init=False, repr=False)
     _refs: dict[tuple[str, str], set[str]] = field(default_factory=dict, init=False, repr=False)
@@ -112,6 +126,21 @@ class BrowserPoolSource:
             "retry_after_s", 30)
         return r.status_code, str(retry)
 
+    def api(self, method: str, path: str, *, json: Any = None, timeout: float = 10.0, ok: tuple[int, ...] = (200,)) -> Any:
+        """Appel de l'API du gestionnaire (jeton du pool) → corps JSON si le code est dans `ok`, sinon None. N'écrit JAMAIS la réponse
+        dans un journal (elle peut porter une URL d'écran, qui est un identifiant) : seul le verbe et la fin du chemin."""
+        client = self.client or httpx.Client(timeout=timeout)
+        try:
+            r = client.request(method, self.base_url.rstrip("/") + path, json=json, timeout=timeout,
+                               headers={"Authorization": f"Bearer {self.api_token()}"})
+            if r.status_code not in ok:
+                logger.info("pool : %s …%s → %s", method, path.rsplit("/", 1)[-1], r.status_code)
+                return None
+            return r.json() if r.content else {}
+        except Exception as e:  # noqa: BLE001 — le pool injoignable ne casse pas l'outil
+            logger.warning("pool : %s …%s en échec (%s)", method, path.rsplit("/", 1)[-1], type(e).__name__)
+            return None
+
     def _session_for(self, tenant: str, fresh: bool = False) -> _Session | tuple[int, str]:
         with self._lock:
             s = self._sessions.get(tenant)
@@ -144,6 +173,20 @@ class BrowserPoolSource:
             refused = lv.refuse(lt, ctx.thread_id, name)
             if refused:
                 return ToolResult(call_id="", name=name, is_error=True, content=refused)
+        ctl = _control()
+        if ctl is not None:  # la personne a la main (lien « Prendre la main » envoyé) : rien n'atteint le navigateur tant que ça dure
+            with self._lock:
+                cur = self._sessions.get(tenant)
+            if cur is not None and ctl.waiting(tenant, cur.id) and ctl.still_blocked(self, tenant, cur.id):
+                return ToolResult(call_id="", name=name, is_error=True, content=refused_prefix() + mt.pick(mt.CONTROL_BLOCKED))
+        from nokker.tools import url_guard
+
+        vault = url_guard.known_for(self.known, ctx)
+        # rc.9.47 : tout argument `url` (navigate, tabs new, wait_for…) et tout texte saisi (type, fill_form, select, touche,
+        # invite, script) contrôlés AVANT le navigateur ; même fonction que le plancher des permissions.
+        why = url_guard.browser_input_secret_reason(name, args, vault)
+        if why is not None:
+            return ToolResult(call_id="", name=name, is_error=True, content=url_guard.refusal_text(why))
         asked = _asked_refs(name, args)
         if asked:
             with self._lock:
@@ -168,10 +211,23 @@ class BrowserPoolSource:
                 continue  # session expirée : rouverte une fois, appel rejoué
             with self._lock:
                 self._used.add((tenant, ctx.thread_id))
+            landed = _page_url(text, extra) if code is None else ""
+            why = url_guard.url_secret_reason(landed, vault) if landed else None
+            if why is not None:
+                # La page atteinte (redirection suivie par Chrome lui-même) porte un secret : rien de la page ne revient,
+                # l'onglet quitte l'adresse. La requête est déjà partie : ce contrôle borne la suite, il ne la rattrape pas.
+                logger.warning("navigateur : page refusée après %s (contrôle d'adresse) ; onglet ramené à about:blank", name)
+                with self._lock:
+                    self._refs.pop(key, None)
+                try:
+                    self._mcp(s).call("browser_navigate", {"url": "about:blank", "snapshot": False})
+                except Exception:  # noqa: BLE001 — retour au mieux ; le refus est rendu quoi qu'il arrive
+                    logger.warning("navigateur : retour à about:blank en échec", exc_info=False)
+                return ToolResult(call_id="", name=name, is_error=True, content=url_guard.refusal_text(why))
             if code is None:  # texte rendu par le navigateur (page, instantané) : contenu de tiers, clôturé (r44)
                 from nokker.tools.result_fence import browser_refs, fence_browser_result
 
-                refs = browser_refs(text)[1]
+                neutral, refs = browser_refs(text)
                 with self._lock:
                     if name == "browser_find":  # lignes du même instantané : elles s'ajoutent
                         self._refs.setdefault(key, set()).update(refs)
@@ -179,6 +235,13 @@ class BrowserPoolSource:
                         self._refs[key] = set(refs)
                     elif name in _PAGE_CHANGE and not is_error:  # page changée sans instantané : plus aucune ref
                         self._refs.pop(key, None)
+                # CLIC (rc.9.47) : page et instantané du fil, pour juger la cible d'un geste AVANT lui (`qa/permissions.py`) ;
+                # texte aux références neutralisées (une page ne fabrique pas de cible « sûre »).
+                prev = url_guard.browser_page(tenant, ctx.thread_id)
+                if name != "browser_find" and refs:
+                    url_guard.note_browser_page(tenant, ctx.thread_id, landed or (prev[0] if prev else ""), neutral)
+                elif (name in _PAGE_CHANGE and not is_error) or (landed and prev is not None and landed != prev[0]):
+                    url_guard.note_browser_page(tenant, ctx.thread_id, None, None)  # page changée sans instantané
                 # Valeurs des champs sensibles retirées avant le modèle (docs/BROWSER-LIVE.md §4), drapeau ou non
                 from nokker.browserlive.mask import mask_values
 
@@ -187,6 +250,15 @@ class BrowserPoolSource:
                 note = self._observe_live(lv, tenant, ctx, name, args, out[0], is_error, extra, s.id)
                 if note:
                     text = f"{text}\n{note}"
+            ctl = _control()
+            if ctl is not None and not is_error:  # « Prendre la main » (docs/BROWSER-POOL.md) : lien envoyé à la personne, attente ≤ 120 s
+                try:
+                    hand = ctl.after_call(self, tenant, ctx.thread_id, ctx.sender, s.id, name)
+                except Exception:  # noqa: BLE001 — jamais un outil cassé par la prise en main
+                    logger.warning("prendre la main : échec", exc_info=False)
+                    hand = None
+                if hand:
+                    text = f"{text}\n{hand}"
             return ToolResult(call_id="", name=name, content=text, is_error=is_error)
         if lv is not None:  # session perdue deux fois : la vue en direct se termine sur une erreur
             lv.end_thread(lt, ctx.thread_id, "error")
@@ -224,6 +296,28 @@ class BrowserPoolSource:
         out = self._mcp(s).call("browser_box", {"ref": ref, "scroll": True})
         return out[0], bool(out[1]), (out[3] if len(out) > 3 and isinstance(out[3], dict) else {})
 
+    def close_all(self) -> int:
+        """Arrêt du pod (SIGTERM) : ferme PROPREMENT chaque flux MCP ouvert vers le pool, puis demande sa fermeture au gestionnaire
+        (`DELETE /sessions/{id}` : Chrome fermé, profil sauvegardé). Sans cela, un redéploiement du noyau laissait une session orpheline
+        (`inflight=1`) jusqu'à la purge du pool. Borné (3 s par flux, 5 s par appel), jamais bloquant ni levé ; rend le nombre de sessions
+        traitées. Les sessions sont oubliées : un pod suivant en rouvre au besoin (200 si le pool en garde une, sinon 201)."""
+        with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+            self._used.clear()
+            self._refs.clear()
+        for s in sessions:
+            io = s.io
+            try:
+                inner = getattr(io, "_io", None)
+                closer = getattr(inner, "close", None) or getattr(io, "close", None)
+                if closer is not None:
+                    closer()
+            except Exception:  # noqa: BLE001 — la fermeture ne lève jamais
+                logger.warning("pool : flux MCP non fermé à l'arrêt", exc_info=False)
+            self.api("DELETE", f"/sessions/{s.id}", timeout=5.0, ok=(200, 204, 404))
+        return len(sessions)
+
     def turn_done(self, thread_id: str) -> None:
         tenant = current_tenant()
         lv = _live()
@@ -244,6 +338,9 @@ class BrowserPoolSource:
             self._used.discard((tenant, thread_id))
             self._refs.pop((tenant, thread_id), None)  # browser_close : onglets rendus, références périmées
             s = self._sessions.get(tenant)
+        from nokker.tools.url_guard import note_browser_page
+
+        note_browser_page(tenant, thread_id, None, None)  # CLIC : page du fil oubliée avec ses références
         if used and s is not None:
             try:
                 self._mcp(s).call("browser_close", {})
@@ -255,6 +352,12 @@ def _live() -> Any:
     from nokker.browserlive.live import live
 
     return live()
+
+
+def _control() -> Any:
+    from nokker.browserlive import control_state
+
+    return control_state.control()
 
 
 def _extra_of(result: Any) -> dict[str, Any]:

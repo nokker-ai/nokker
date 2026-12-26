@@ -132,3 +132,27 @@ def test_fail_closed_without_team_domain():
     v = AccessVerifier(team_domain="", audience=AUD, fetch=verifier().fetch)
     with pytest.raises(AccessDenied):
         v.verify(jwt(claims()))
+
+
+def test_usage_summary_route_gives_numbers_only(monkeypatch):
+    from nokker.tenancy.usage_stats import UsageStats
+
+    stats = UsageStats()
+    today = datetime.now(UTC).date()
+    for who in ("us_aaa", "us_bbb"):
+        stats.record(today, "refused:hard_turns_per_day", who)
+    stats.record(today, "warned80:day", "us_aaa")
+    store = MemoryAdminStore()
+    store.seed_operators({"bruno@example.ch": "ops", "lire@example.ch": "lecteur"}, "system:config")
+    httpd = serve_admin(store, verifier(), "127.0.0.1", 0, None, overview=MemoryOverview(ACCOUNTS, USAGE, {}, stats=stats),
+                        candidatures=False, candidatures_console="admin.nokker.ai", limits={"mode": "soft"}, flags=[])
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    try:
+        status, body = get(base, "/admin/v1/usage/summary", email="bruno@example.ch")
+        out = json.loads(body)
+        assert status == 200 and out["days"][today.isoformat()] == {"refused:hard_turns_per_day": 2, "warned80:day": 1}
+        assert "us_aaa" not in body.decode() and "@" not in body.decode()
+        assert get(base, "/admin/v1/usage/summary")[0] == 401
+        assert get(base, "/admin/v1/usage/summary", email="lire@example.ch")[0] == 403
+    finally:
+        httpd.shutdown()

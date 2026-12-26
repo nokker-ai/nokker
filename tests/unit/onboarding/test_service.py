@@ -162,3 +162,52 @@ def test_stale_terms_record_no_consent(env):
     with pytest.raises(OnboardingError):
         env.accept(terms_sha256="0" * 64, training_consent=True)
     assert not env.consents.rows
+
+
+# ───────── langue du compte à sa création : invitation > requête de l'application web > conditions acceptées ─────────
+
+def _no_invitation_lang(env):
+    env.front.tokens[env.token]["lang"] = None
+    return env
+
+
+def test_account_language_follows_the_web_app_request_when_the_invitation_has_none(env):
+    from nokker.approvals.rule_labels import set_request_lang
+
+    _no_invitation_lang(env)
+    set_request_lang("de-CH,de;q=0.9", "/v1/onboarding/accept", None, "web")
+    try:
+        out = env.accept()
+    finally:
+        set_request_lang(None)
+    assert env.tenancy.account_by_email("camille@example.org").lang == "de" and out["lang"] == "de"
+
+
+def test_a_terminal_client_locale_never_sets_the_account_language(env):
+    from nokker.approvals.rule_labels import set_request_lang
+
+    _no_invitation_lang(env)
+    set_request_lang("en-US,en;q=0.9", "/v1/onboarding/accept", None, "cli")  # Accept-Language du CLI = LANG du système
+    try:
+        out = env.accept()
+    finally:
+        set_request_lang(None)
+    assert env.tenancy.account_by_email("camille@example.org").lang is None and out["lang"] == "fr"  # conditions FR : non posée = fr
+
+
+def test_invitation_language_wins_over_the_request(env):
+    from nokker.approvals.rule_labels import set_request_lang
+
+    env.front.tokens[env.token]["lang"] = "it"
+    set_request_lang("de", "/v1/onboarding/accept", None, "web")
+    try:
+        env.accept()
+    finally:
+        set_request_lang(None)
+    assert env.tenancy.account_by_email("camille@example.org").lang == "it"
+
+
+def test_without_any_signal_the_terms_language_is_kept_as_before(env):
+    _no_invitation_lang(env)
+    env.accept(terms_sha256=EN.sha256)
+    assert env.tenancy.account_by_email("camille@example.org").lang == "en"

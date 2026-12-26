@@ -15,6 +15,8 @@ import os
 import posixpath
 import re
 import subprocess
+
+from nokker.tools import git_safe
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -34,14 +36,16 @@ class SourceError(RuntimeError):
 
 
 def git_env() -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1",
-                "GIT_CONFIG_NOSYSTEM": "1", "LC_ALL": "C"})
+    """Protections de `git_safe` (aucun transport, aucune récupération implicite, ssh neutralisé). La config
+    globale n'est PAS coupée ici (l'action de CI y pose l'authentification du clone) ; la config système l'est."""
+    env = git_safe.protect(os.environ)
+    del env["GIT_CONFIG_GLOBAL"]
+    env["LC_ALL"] = "C"
     return env
 
 
 def run_git(repo: str | Path, *args: str, check: bool = True, timeout: float = 60.0) -> bytes:
-    cmd = ["git", "-C", str(repo), *GIT_SAFE, *args]
+    cmd = [git_safe.GIT, "-C", str(repo), *GIT_SAFE, *git_safe.CONF, *args]
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=git_env(), stdin=subprocess.DEVNULL,
                               check=False)

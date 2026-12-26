@@ -102,6 +102,8 @@ services:
       NOKKER_ALLOWED_HOSTS: 127.0.0.1:8742,${NOKKER_ALLOWED_HOSTS:-127.0.0.1:${NOKKER_PORT:-7420},localhost:${NOKKER_PORT:-7420},127.0.0.1:${NOKKER_API_PORT:-8742},localhost:${NOKKER_API_PORT:-8742}}
       NOKKER_SANDBOX_IMAGE: ${NOKKER_SANDBOX_IMAGE:-ghcr.io/nokker-ai/sandbox:${NOKKER_VERSION}}
       # Sites connectés (drapeau local.sites + profil `sites`) : navigateurs et écrans de passation (§3.1, §4.3)
+      NOKKER_WEB_READ: ${NOKKER_WEB_READ:-1}   # 0 : AUCUNE lecture web (choix de la personne, jamais rouvert par une mise à jour) ; voir install.sh decide_web_read
+      NOKKER_WEB_EXTERNAL: ${NOKKER_WEB_EXTERNAL:-0}   # ignoré en 9.48.2 (recherche par services extérieurs retirée)
       NOKKER_SITES: ${NOKKER_SITES:-0}   # install.sh --sites : allume local.sites sans réécrire config.yaml
       NOKKER_SITES_BROWSER_URL: http://sites-chrome:8119
       NOKKER_DESKTOP: ${NOKKER_DESKTOP:-0}   # install.sh --desktop : allume local.desktop (enabled_env), profil `desktop`

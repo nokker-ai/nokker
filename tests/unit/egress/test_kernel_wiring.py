@@ -87,10 +87,13 @@ def test_drapeau_eteint_docker_env_d_origine(tmp_path, fake_upstream, monkeypatc
     mod._BASE_SECURITY_ARGS = []
     monkeypatch.setitem(sys.modules, "tools.environments.docker", mod)
     CodeToolSource(root=str(tmp_path), backend="docker").workspace("t1")
-    assert seen["env"] == {"HOME": "/tmp"}
+    from nokker.tools.code import GIT_SANDBOX_ENV
+
+    # plus les protections git du bac (aucun transport hors https, aucune récupération paresseuse)
+    assert seen["env"] == {"HOME": "/tmp", **GIT_SANDBOX_ENV}
     seen.clear()
     CodeToolSource(root=str(tmp_path), backend="docker", sandbox_env={"HTTPS_PROXY": "http://n:t@e:3128"}).workspace("t2")
-    assert seen["env"] == {"HOME": "/tmp", "HTTPS_PROXY": "http://n:t@e:3128"}
+    assert seen["env"] == {"HOME": "/tmp", "HTTPS_PROXY": "http://n:t@e:3128", **GIT_SANDBOX_ENV}
 
 
 def test_lokkal_drapeau_eteint(tmp_path):

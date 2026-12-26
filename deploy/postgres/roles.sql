@@ -62,6 +62,38 @@ ALTER DEFAULT PRIVILEGES FOR ROLE nokker_owner IN SCHEMA public
 ALTER DEFAULT PRIVILEGES FOR ROLE nokker_owner IN SCHEMA public
     GRANT USAGE ON SEQUENCES TO nokker_app;
 
+-- Compteur d'usage (108) : APRÈS le GRANT global ci-dessus (rejoué à l'étape 4, il rendrait UPDATE à nokker_app sur `usage_distinct`
+-- et tous les droits sur `usage_salt`, que la migration 108 retire). Le noyau écrit l'agrégat (INSERT, purge DELETE) et le lit ; le sel :
+-- lecture seule, jamais modifié.
+DO $$
+BEGIN
+    IF to_regclass('usage_distinct') IS NOT NULL THEN
+        REVOKE ALL ON usage_distinct FROM nokker_app;
+        GRANT SELECT, INSERT, DELETE ON usage_distinct TO nokker_app;
+    END IF;
+    IF to_regclass('usage_salt') IS NOT NULL THEN
+        REVOKE ALL ON usage_salt FROM nokker_app;
+        GRANT SELECT ON usage_salt TO nokker_app;
+    END IF;
+END
+$$;
+
+-- Compteur d'usage (108) : APRÈS le GRANT global ci-dessus (rejoué à l'étape 4, il rendrait UPDATE à nokker_app sur `usage_distinct`
+-- et tous les droits sur `usage_salt`, que la migration 108 retire). Le noyau écrit l'agrégat (INSERT, purge DELETE) et le lit ; le sel :
+-- lecture seule, jamais modifié.
+DO $$
+BEGIN
+    IF to_regclass('usage_distinct') IS NOT NULL THEN
+        REVOKE ALL ON usage_distinct FROM nokker_app;
+        GRANT SELECT, INSERT, DELETE ON usage_distinct TO nokker_app;
+    END IF;
+    IF to_regclass('usage_salt') IS NOT NULL THEN
+        REVOKE ALL ON usage_salt FROM nokker_app;
+        GRANT SELECT ON usage_salt TO nokker_app;
+    END IF;
+END
+$$;
+
 -- Agent de paiement (063) : APRÈS le GRANT global ci-dessus, qui vient de donner ses tables à nokker_app. Le noyau n'y
 -- a aucun droit ; l'agent, ses tables et 4 colonnes de `devices` (clés publiques des passkeys), rien d'autre.
 DO $$

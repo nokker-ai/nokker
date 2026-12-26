@@ -91,6 +91,18 @@ class SecretResolver:
                                "missing")
         return got
 
+    def has(self, name: str) -> bool:
+        """Le nom existe-t-il au coffre ? Sans lire la valeur (`list()` ne rend que des noms) ; même portée
+        `secrets_scope` que `value`. `SecretsError` si le coffre est indisponible."""
+        check_name(name)
+        allowed = _ALLOWED.get()
+        if allowed is not None and name not in allowed:
+            raise SecretsError(f"référence secret:{name} : nom non déclaré par cet agent (secrets de la carte)",
+                               "not_allowed")
+        if self.provider is None:
+            raise SecretsError(f"référence secret:{name} : pas de coffre sur cette instance")
+        return any(info.name == name for info in self.provider.list())
+
     def resolve(self, obj: Any) -> Any:
         """Copie de `obj` où chaque `secret:NOM` est remplacé par sa valeur (dict, liste, tuple, chaîne)."""
         if isinstance(obj, Mapping):

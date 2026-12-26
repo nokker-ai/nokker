@@ -365,6 +365,83 @@ def test_memory_calls_are_budgeted_per_turn():
     assert turn.reply == "voilà"
 
 
+def _mem_batch(n, start=0):
+    return Message("assistant", tool_calls=[ToolCall(id=f"m{start + i}", name="memory_search", arguments={"query": str(start + i)})
+                                            for i in range(n)])
+
+
+def _mem_kernel(script, per_turn=None):
+    k, tools, *_ = kernel(script)
+    k.tools.specs["memory_search"] = ToolSpec("memory_search", "mémoire", {}, Effect.READ)
+    if per_turn is not None:
+        k.memory_calls_per_turn = per_turn
+    return k, tools
+
+
+def test_a_batch_of_four_under_a_budget_of_three_serves_three_and_refuses_only_the_excess():
+    """Bug vu en base (Q10 du banc) : un lot de 4 ou de 6 donnait 0 note, chaque appel comptant les AUTRES appels du lot."""
+    from nokker.core import model_texts as mt
+
+    k, tools = _mem_kernel([_mem_batch(4), Message("assistant", "voilà")])
+    turn = k.run_turn(TurnInput("t1", "qui es-tu ?"))
+    assert tools.called.count("memory_search") == 3
+    results = [m for m in turn.messages if m.role == "tool"]
+    refused = [m for m in results if m.content == mt.pick(mt.MEMORY_BUDGET).format(n=3)]
+    assert len(results) == 4 and [m.tool_call_id for m in refused] == ["m3"]  # le refus ne porte que sur l'excédent, dans l'ordre
+    assert turn.memory_served == 3 and turn.reply == "voilà"
+
+
+def test_a_batch_of_six_is_served_up_to_the_budget_not_to_zero():
+    k, tools = _mem_kernel([_mem_batch(6), Message("assistant", "ok")])
+    k.run_turn(TurnInput("t1", "q"))
+    assert tools.called.count("memory_search") == 3
+
+
+def test_the_budget_counts_across_several_tool_rounds_of_the_same_turn():
+    k, tools = _mem_kernel([_mem_batch(2, 0), _mem_batch(2, 2), _mem_batch(1, 4), Message("assistant", "fin")])
+    turn = k.run_turn(TurnInput("t1", "q"))
+    assert tools.called.count("memory_search") == 3 and turn.memory_served == 3  # 2 + 1 servis, puis refus
+
+
+def test_the_budget_is_per_turn_not_per_thread():
+    k, tools = _mem_kernel([_mem_batch(3), Message("assistant", "a"), _mem_batch(3, 3), Message("assistant", "b")])
+    k.run_turn(TurnInput("t1", "un"))
+    k.run_turn(TurnInput("t1", "deux"))
+    assert tools.called.count("memory_search") == 6
+
+
+def test_the_budget_follows_the_kernel_setting():
+    k, tools = _mem_kernel([_mem_batch(6), Message("assistant", "ok")], per_turn=6)
+    k.run_turn(TurnInput("t1", "q"))
+    assert tools.called.count("memory_search") == 6
+    k2, tools2 = _mem_kernel([_mem_batch(6), Message("assistant", "ok")], per_turn=1)
+    k2.run_turn(TurnInput("t1", "q"))
+    assert tools2.called.count("memory_search") == 1
+
+
+def test_memory_budget_text_is_unchanged_frozen_by_hpc():
+    import hashlib
+    import json
+
+    from nokker.core import model_texts as mt
+
+    raw = json.dumps(dict(mt.MEMORY_BUDGET), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    assert hashlib.sha256(raw).hexdigest() == "80784ae0150b8848e1264fff25fb0e57a48a81272550fc34ba89d0664959b61f"
+
+
+def test_memory_calls_per_turn_is_read_from_the_config_and_validated():
+    import pytest
+
+    from nokker.config import NokkerConfig
+
+    assert NokkerConfig().memory_calls_per_turn == 3
+    for ok in (1, 6, 20):
+        NokkerConfig(memory_calls_per_turn=ok).check_memory_calls()
+    for bad in (0, 21, -1, True, "6", 2.5):
+        with pytest.raises(ValueError):
+            NokkerConfig(memory_calls_per_turn=bad).check_memory_calls()
+
+
 # ───────────────────────────────────────────────────────────────────────────────────────────────
 # P1-S1 (diag latence, 17.10.2026) : un palier (Router) qui échoue malgré les réessais internes du
 # provider (amont Ship sans repli, voir providers/sokkan.py) ne doit JAMAIS laisser le tour sans

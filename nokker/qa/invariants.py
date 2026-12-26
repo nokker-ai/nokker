@@ -22,7 +22,7 @@ from nokker.core import model_texts as mt
 from nokker.core.ports import ToolSpec, call_effect
 from nokker.core.turn import RELAY_CHANNEL, Decision, Effect, Gate, InputCheck, ToolCall, ToolResult, Turn, Verdict
 from nokker.payments.cardmask import mask_card_text, mask_tool_text
-from nokker.qa.secrets import KnownSecrets, _type_name, redact, redact_messages
+from nokker.qa.secrets import KnownSecrets, _handle_salt, _type_name, redact, redact_messages
 from nokker.qa.untrusted import APPROVAL_TAG, DATE_TAG, neutralize_approval, neutralize_date, neutralize_env
 from nokker.tenancy.context import INTERNAL_TENANT, current_tenant_or_none
 
@@ -312,6 +312,14 @@ def _flatten_recipient(v: Any) -> list[Any] | None:
     return None
 
 
+HOUSEHOLD_INVITE, HOUSEHOLD_SOURCE = "household_invite", "builtin:household"  # nokker/household/tools.py
+
+
+def _invitee(arguments: dict[str, Any]) -> str:
+    """Adresse invitée pour le libellé de la carte (une ligne, 120 caractères au plus ; « ? » si absente)."""
+    return " ".join(str((arguments or {}).get("email") or "?").split())[:120]
+
+
 def _extract_recipients(arguments: dict[str, Any]) -> list[str]:
     """TOUTES les adresses visées (to, cc, bcc, reply_to…), une par élément, extraites avec `getaddresses` (virgules,
     points-virgules, noms affichés, chevrons). Ce qui ne se lit pas (champ vide, forme inconnue, adresse illisible)
@@ -443,9 +451,24 @@ class DeterministicInvariants:
             if v is not None:
                 return v
 
+        from nokker.approvals.target import LOCAL_COMMAND_MAX, MAX_LEN, command_too_long
+
+        if command_too_long(call.name, call.arguments):  # jamais coupée en silence, jamais proposée : refus d'office
+            return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="command:too_long",
+                           reason=mt.pick(mt.COMMAND_TOO_LONG).format(limit=LOCAL_COMMAND_MAX, visible=MAX_LEN), subject=subject)
+
         if effect is Effect.SEND_BULK:
             return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="effect:send_bulk",
                            reason=mt.pick(mt.INV_SEND_BULK), subject=subject)
+
+        if call.name == HOUSEHOLD_INVITE and str(getattr(spec, "source", "")) == HOUSEHOLD_SOURCE:
+            # Inviter ouvre l'accès au foyer (mémoire, quota commun), pas seulement un mail : TOUJOURS une carte, quelle que soit
+            # l'allowlist, forte quand le tour vient du web ; jamais approuvable d'un toc (`knock/policy.py`).
+            relayed = turn.channel == RELAY_CHANNEL
+            return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1,
+                           rule="household:invite:relayed" if relayed else "household:invite",
+                           reason=mt.pick(mt.INV_HOUSEHOLD_INVITE).format(email=_invitee(call.arguments)), subject=subject,
+                           strength="strong" if relayed else "standard")
 
         if effect in (Effect.DESTRUCTIVE, Effect.SEND_EXTERNAL, Effect.SPEND) and turn.channel == RELAY_CHANNEL:
             # Tour venu du web (relais, X10) : un GO textuel ne lève jamais la carte forte, même d'un expéditeur
@@ -530,7 +553,15 @@ class DeterministicInvariants:
         result = self._mask_avs(result)  # numéro AVS/AHV (`redact/avs.py`) : poignée `[secret:avs-…]`, comme un IBAN
         red = redact(result.content, self.known, weak=False, tool_keywords=True)
         if not red.names:
+            if result.data is not None:  # le texte est propre mais le bloc data part aux clients (`tool.result`) : même caviardage
+                clean = self._redact_data(result.data)
+                if clean != result.data:
+                    return dataclasses.replace(result, data=clean)
             return result
+        if result.name in ("read_file", "search_files"):  # journal : outil et nombre, jamais de valeur
+            from nokker.tools.read_deny import note_masked
+
+            note_masked(result.name, len(red.names))
         handles = list(dict.fromkeys([*result.secret_handles, *red.names]))
         return ToolResult(call_id=result.call_id, name=result.name, content=red.text, is_error=result.is_error,
                           reservoir_id=result.reservoir_id, secret_handles=handles, app=result.app,
@@ -612,7 +643,7 @@ class DeterministicInvariants:
                           reservoir_id=result.reservoir_id, secret_handles=handles)
 
     def scrub_output(self, text: str) -> str:
-        return mask_card_text(redact(text, self.known).text)
+        return mask_card_text(redact(text, self.known, prose=True).text)
 
     def redact_context(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Filet du fil (`core/loop.py::_wire_messages`, juste avant chaque appel modèle) : coffre + motifs forts sur
@@ -627,10 +658,11 @@ class DeterministicInvariants:
         known = self.known if items else None
 
         def scrub(text: str) -> str:
-            got = cache.get(text)
+            key = (_handle_salt(), text)  # la poignée est salée par locataire : un autre locataire ne relit pas la poignée de celui-ci
+            got = cache.get(key)
             if got is None:
                 got = mask_card_text(redact(text, known, weak=False, wire=True, tool_keywords=True).text)  # le fil : rien de ce que refuse le Router ; aucune carte
-                cache[text] = got
+                cache[key] = got
             return got
 
         return redact_messages(messages, scrub=scrub)

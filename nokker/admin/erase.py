@@ -49,14 +49,16 @@ UNSCOPED_OK = {"operators", "admin_audit", "beta_applications", "used_nonces", "
                "channel_events", "channel_windows",
                # vouchers d'essai (067) : campagnes, et usages sous empreintes HMAC salées (aucun locataire en clair) ;
                # gardés à l'effacement : « un essai par personne » doit survivre au compte
-               "vouchers", "voucher_uses"}
+               "vouchers", "voucher_uses",
+               # sel du compteur d'usage (108) : GLOBAL, une seule ligne (id = 1), aucun compte ni locataire ; le noyau le lit, rien d'autre
+               "usage_salt"}
 # Tables sans colonne de rattachement, effacées par une clé dérivée du compte (traitées à part, comme `used_nonces`).
 # Coupon bêta par compte (088, nokker/billing/beta_coupon.py) : la ligne est clée par l'invitation front1 dont le compte
 # est né (`accounts.invitation_id`) ou par `account:<us_…>` (posée après coup) ; les deux partent avec le compte, quel
 # que soit l'état. Une attribution CONSOMMÉE part aussi : son seul rôle (usage unique) meurt avec le compte, et ce qui
 # doit survivre est ailleurs (la remise est sur l'abonnement chez Stripe, l'idempotence dans `billing_events`) ; la
 # garder, même expurgée, laisserait l'id de session Checkout, qui mène au client Stripe de la personne.
-_BY_KEY = {"beta_coupon_grants"}
+_BY_KEY = {"beta_coupon_grants", "usage_distinct"}  # usage_distinct (108) : `who` = HMAC du compte, effacé par cette clé (cf. _erase_usage)
 _LAST = ("accounts", "tenants")  # supprimées après tout le reste, dans cet ordre
 # Équipe (X17, migration 023) : un compte membre d'un projet d'un AUTRE locataire y a des lignes au locataire du projet.
 # Elles partent avec lui : la transaction pose aussi `app.account_id` / `app.account_email`, que les politiques d'équipe
@@ -125,6 +127,8 @@ class Report:
     applied: bool = False
     # Noms des clés BYOK du locataire au coffre du noyau (`byok.<tn_…>.<nom>`, nokker/byok/erase.py) : jamais les valeurs.
     vault_names: list[str] = field(default_factory=list)
+    # Ce qui n'a PAS pu être effacé ici, avec sa raison (rapport ET ligne d'audit) : l'effacement n'est jamais bloqué par un compteur.
+    notes: list[str] = field(default_factory=list)
 
     def journal_line(self) -> str:
         return json.dumps({"tenant_id": self.tenant_id,
@@ -138,6 +142,7 @@ class Report:
         lines.append(f"  (tables sans ligne du compte : {', '.join(t for t, n in self.deleted.items() if not n) or '—'})")
         if self.unscoped:
             lines.append(f"  NON CONCERNÉES, à regarder : {', '.join(self.unscoped)}")
+        lines += [f"  {n}" for n in self.notes]
         if self.vault_names:
             lines.append(f"  clés BYOK du coffre ({'supprimées' if self.applied else 'à supprimer'}, noms seulement) : "
                          f"{', '.join(self.vault_names)}")
@@ -398,6 +403,43 @@ def _tenant_threads(conn: psycopg.Connection, cols: dict[str, set[str]], tenant:
     return threads
 
 
+def _general_tombstone(dsn: str, acc: str, tenant: str) -> None:
+    """Pierre tombale GÉNÉRALE du compte (migration 107, nokker/memory/tombstones.py), validée AVANT l'effacement, dans
+    sa propre transaction : le noyau qui tourne (autre processus) la relit (`nokker/core/erasures.py`) et ses écrivains
+    différés n'écrivent plus rien pour ce compte. La transaction d'effacement l'emporte ensuite avec le locataire."""
+    import time
+
+    with psycopg.connect(dsn, autocommit=True) as c:
+        if c.execute("SELECT to_regclass('nokker_memory_tombstones')").fetchone()[0] is None:
+            return
+        c.execute("SELECT set_config('app.tenant_id', %s, false)", (tenant,))
+        now = time.time_ns()
+        c.execute("INSERT INTO nokker_memory_tombstones (tenant_id, account_id, general, erased_at, generation) "
+                  "VALUES (%s, %s, true, %s, %s)", (tenant, acc, now / 1e9, now))
+
+
+USAGE_NOT_ERASED = "usage_distinct : non effacé (sel absent) : purge automatique à J+2"
+
+
+def _usage_who(conn: psycopg.Connection, acc: str) -> str | None:
+    """Empreinte `who` du compte dans `usage_distinct` (108) : même HMAC que le noyau (`NOKKER_USAGE_SALT` s'il est posé, sinon le sel
+    de la table `usage_salt`). None si le sel est introuvable ou illisible : l'effacement d'un compte est une obligation légale, il ne
+    doit JAMAIS être bloqué par le compteur (ses lignes partent seules à J+2)."""
+    import os
+
+    from nokker.tenancy import usage_stats as us
+
+    raw = os.environ.get(us.SALT_ENV, "")
+    if raw:
+        return us.digest_with(raw.encode(), acc)
+    try:
+        with conn.transaction():  # point de reprise : une lecture en échec n'abandonne pas la transaction d'effacement
+            row = conn.execute("SELECT salt FROM usage_salt WHERE id = 1").fetchone()
+    except Exception:  # noqa: BLE001
+        return None
+    return None if row is None else us.digest_with(bytes(row[0]), acc)
+
+
 def _erase_db(dsn: str, *, email: str | None, account_id: str | None, apply: bool, confirm: str | None,
               session_memory: dict[str, Any] | None = None, beta_stripe: Any = None,
               before_commit: Callable[[Report], None] | None = None) -> Report:
@@ -421,6 +463,8 @@ def _erase_db(dsn: str, *, email: str | None, account_id: str | None, apply: boo
                                 (tenant, sorted(ACTIVE_STATUSES))).fetchone()[0]
             if live:  # sinon Stripe continue de facturer un compte effacé ici
                 raise EraseError(f"{acc} a un abonnement actif : le résilier d'abord (Billing.cancel_for)")
+        if apply:
+            _general_tombstone(dsn, acc, tenant)
         report = Report(account_id=acc, tenant_id=tenant, email=mail, devices=_devices(conn, acc))
 
         conn.execute("SELECT set_config('app.tenant_id', %s, true)", (tenant,))  # RLS : ce locataire, cette transaction
@@ -445,6 +489,12 @@ def _erase_db(dsn: str, *, email: str | None, account_id: str | None, apply: boo
                 plan[t] = ('"user" = %s', (acc,))
             elif t not in UNSCOPED_OK and t not in _BY_KEY:
                 report.unscoped.append(t)
+        if "usage_distinct" in cols:  # compteur d'usage (108) : ses lignes (même empreinte que le noyau) partent avec le compte
+            who = _usage_who(conn, acc)
+            if who is None:
+                report.notes.append(USAGE_NOT_ERASED)  # jamais bloquant : tout le reste s'efface normalement
+            else:
+                report.deleted["usage_distinct"] = conn.execute("DELETE FROM usage_distinct WHERE who = %s", (who,)).rowcount
         if "used_nonces" in cols:  # défis de connexion des appareils du compte
             n = conn.execute("DELETE FROM used_nonces WHERE scope_id = ANY(%s)",
                              ([f"login:{d['id']}" for d in report.devices],)).rowcount
@@ -486,7 +536,8 @@ def _erase_db(dsn: str, *, email: str | None, account_id: str | None, apply: boo
             if "admin_audit" in cols:  # même transaction : pas d'effacement sans sa ligne d'audit (ni l'inverse)
                 conn.execute("INSERT INTO admin_audit (actor, action, object, after, reason) VALUES (%s,%s,%s,%s,%s)",
                              ("system:erase", "account.erase", f"account:{acc}",
-                              json.dumps({"tenant_id": tenant, "deleted": report.deleted}), "nokker erase --apply"))
+                              json.dumps({"tenant_id": tenant, "deleted": report.deleted, **({"notes": report.notes} if report.notes else {})}),
+                              "nokker erase --apply"))
             conn.commit()
             report.applied = True
         else:

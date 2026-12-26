@@ -68,11 +68,37 @@ class KernelVoice:
     sortie ambiante. Le son de la suite de la session (micro de la pièce → transcription) passe par home-bridge
     (`audio.session.open`, docs/KNOCK.md §8), hors de ce module."""
 
-    def __init__(self, kernel: Any, ambient: AmbientOutput):
+    def __init__(self, kernel: Any, ambient: AmbientOutput, two_stage: Any = None):
         self.kernel = kernel
         self.ambient = ambient
+        self.two_stage = two_stage  # `voice.two_stage` (nokker/voice/two_stage.py) ; None (défaut) = chemin d'origine
+
+    def _two_stage(self, room: Room, kind: str) -> str | None:
+        """Voix en deux temps : accusé du catalogue AVANT le modèle, puis le parleur reformule le tour normal."""
+        from nokker.core.turn import TurnInput
+
+        text = session_block(kind, room.label)  # message du tour du penseur seulement
+
+        def think() -> str | None:
+            with tenant_scope(tenant_of_thread(room.thread_id)):
+                turn = self.kernel.run_turn(TurnInput(thread_id=room.thread_id, user_text=text, channel="voice",
+                                                      sender=room.sender))
+            return (getattr(turn, "reply", "") or "").strip() or None
+
+        def say(part: Any) -> None:
+            # Accusé et attente : phrases du catalogue (non personnelles) ; le fond reste `private`, comme avant.
+            self.ambient.say(SpokenLine(room=room.id, text=part.text, private=part.kind == "reply",
+                                        recipient=room.sender if part.kind == "reply" else None))
+
+        # Pas de parole de la personne à l'ouverture : le parleur ne voit que le bloc résultat (hypothèse documentée).
+        return self.two_stage.run(room.thread_id, "", None, think, say)
 
     def __call__(self, room: Room, kind: str) -> str | None:
+        if self.two_stage is not None:
+            return self._two_stage(room, kind)
+        return self._original(room, kind)
+
+    def _original(self, room: Room, kind: str) -> str | None:
         from nokker.core.turn import TurnInput
 
         with tenant_scope(tenant_of_thread(room.thread_id)):

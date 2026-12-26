@@ -22,7 +22,7 @@ ARG FILE_MANAGER=thunar
 ARG OFFICE=
 ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 PYTHONDONTWRITEBYTECODE=1
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      xvfb dbus dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 metacity \
+      xvfb xprintidle dbus dbus-x11 at-spi2-core libatk-adaptor gir1.2-atspi-2.0 metacity \
       gnome-text-editor ${FILE_MANAGER} ${OFFICE} fonts-dejavu-core \
       python3 python3-cryptography python3-httpx python3-gi libglib2.0-bin ca-certificates \
  && rm -rf /var/lib/apt/lists/*

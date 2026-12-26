@@ -304,18 +304,18 @@ def test_a_failing_effect_does_not_break_the_link_nor_log_the_key(api, caplog):
 # ── modèle des paliers une fois lié (05.11 : le setup figeait le 397B sur Ship ET Deep) ──
 
 
-def test_link_without_chosen_model_keeps_the_config_tiers_ship_27b_and_deep_397b(api, monkeypatch):
-    """Lien du compte, aucun modèle choisi : Nina sur Ship (27B de la config livrée), Deep (397B) en escalade, chacun
+def test_link_without_chosen_model_keeps_the_config_tiers_ship_27b_and_deep_nano(api, monkeypatch):
+    """Lien du compte, aucun modèle choisi : Nina sur Ship (27B de la config livrée), Deep (Mistral 5 Nano, le 397B est retiré) en escalade, chacun
     sur le point d'accès et la clé du lien ; le setup affiche le modèle de Ship, et reste utilisable."""
     api.setup.vault.put("router", KEY)
     api.setup.state.update({"default": "router", "inference_base": INFERENCE})
     cfg, kernel = _real_kernel(monkeypatch)
-    assert (cfg.tiers["ship"].model, cfg.tiers["deep"].model) == ("qwen/qwen3.8-27b", "qwen/qwen3.5-397b-a17b")
+    assert (cfg.tiers["ship"].model, cfg.tiers["deep"].model) == ("qwen/qwen3.8-27b", "mistral/mistral5-nano-95b-a7b")
     chosen = api.setup.provider_for_default()
     assert chosen == (INFERENCE, KEY, "")
     default_model_applier(cfg, kernel, _endpoint_fn(api))(*chosen)
     assert kernel.providers[Tier.SHIP].model == "qwen/qwen3.8-27b"
-    assert kernel.providers[Tier.DEEP].model == "qwen/qwen3.5-397b-a17b"
+    assert kernel.providers[Tier.DEEP].model == "mistral/mistral5-nano-95b-a7b"
     _assert_all_on_the_link(kernel, cfg)
     assert api.setup.usable()
     api.setup.router_default = cfg.tiers["ship"].model
@@ -329,3 +329,261 @@ def test_explicit_router_model_still_serves_both_tiers(api, monkeypatch):
     default_model_applier(cfg, kernel, _endpoint_fn(api))(*api.setup.provider_for_default())
     assert kernel.providers[Tier.SHIP].model == kernel.providers[Tier.DEEP].model == "qwen/autre"
     assert api.setup.view()["models"]["router"]["model"] == "qwen/autre"
+
+
+def test_after_unlink_on_the_account_side_the_local_link_status_learns_it_and_the_tunnel_stops(api, fake_tunnels):
+    """Recette E (06.12) : après « Délier » côté compte, le Lokkal local affichait encore link/status « approved ». Le contrôle du jeton de machine
+    (GET /v1/gateway/machine → 401/403/404) ou la fermeture 4003 du relais le retire : « unlinked », coffre vidé, tunnel arrêté."""
+    api.tunnel_args = (RELAY, "http://127.0.0.1:8742", None)
+    _approve(api)
+    first = api.tunnel
+    api.link.CHECK_EVERY_S = 0.0
+    assert api.handle("GET", "/v1/local/link/status", f"Bearer {api.token}", {})[1]["state"] == "approved"  # nokker.ai répond 200 : lien gardé
+    state = {"code": 200, "body": {}}
+
+    def revoked(req):
+        if req.url.path == "/v1/gateway/machine":
+            return httpx.Response(state["code"], json=state["body"]) if isinstance(state["body"], dict) else \
+                httpx.Response(state["code"], text=state["body"], headers={"content-type": "text/html"})
+        return _cloud(req)
+
+    status = lambda: api.handle("GET", "/v1/local/link/status", f"Bearer {api.token}", {})[1]  # noqa: E731
+    api.link.client = httpx.Client(transport=httpx.MockTransport(revoked))
+    state["code"] = 503
+    assert status()["state"] == "approved"  # panne de nokker.ai : RIEN n'est conclu
+    for code, body in ((401, {}), (403, "<html>Cloudflare</html>"), (404, "<html>404 default backend</html>"),
+                       (401, {"error": {"message": "jeton de machine requis"}}), (401, {"error": {"code": "autre"}})):
+        state["code"], state["body"] = code, body  # ni HTML d'ingress, ni JSON sans code reconnu : jamais une révocation
+        for _ in range(3):
+            assert status()["state"] == "approved", (code, body)
+    state["code"], state["body"] = 401, {"error": {"code": "machine_unknown"}}  # « Délier » : le noyau le dit explicitement
+    assert status()["state"] == "approved"  # 1ʳᵉ réponse : annoncée, lien gardé
+    state["code"], state["body"] = 200, {}
+    assert status()["state"] == "approved" and api.link._revoke_seen is None  # une réponse saine annule l'annonce
+    state["code"], state["body"] = 401, {"error": {"code": "machine_revoked"}}
+    assert status()["state"] == "approved"
+    out = status()  # 2ᵉ réponse explicite, au contrôle suivant : confirmée
+    assert out["state"] == "unlinked" and out["revoked"] is True
+    assert "router" not in api.setup.vault.names() and api.setup.vault.get("machine_token") is None
+    kept = [n for n in api.setup.vault.names() if ".revoked-" in n]
+    assert sorted(n.split(".revoked-")[0] for n in kept) == ["link_state", "machine_token", "router"]  # l'ancien lien est gardé à part
+    assert status()["state"] == "unlinked"
+    api.machine_revoked()  # le relais l'a dit aussi (4003) : idempotent, le tunnel s'arrête
+    assert api.tunnel is None and first._stop.is_set()
+
+
+def kept_names(api) -> list[str]:
+    return [n for n in api.setup.vault.names() if ".revoked-" in n]
+
+
+def test_a_confirmed_revocation_keeps_the_old_link_and_one_command_restores_it_and_reconnects(api, fake_tunnels):
+    """L'ancien lien n'est pas détruit : clé, jeton ET compte / relais / machine / clés publiques sont gardés ; `POST /v1/local/link/restore`
+    les remet et relance le tunnel avec le même jeton."""
+    api.tunnel_args = (RELAY, "http://127.0.0.1:8742", None)
+    _approve(api)
+    before = {k: api.setup.state.get(k) for k in ("account", "relay_host", "machine_id", "inference_base", "jwks")}
+    token, router = api.setup.vault.get("machine_token"), api.setup.vault.get("router")
+    assert before["account"] and token and router
+    api.link.CHECK_EVERY_S = 0.0
+
+    def gone(req):
+        if req.url.path == "/v1/gateway/machine":
+            return httpx.Response(401, json={"error": {"code": "machine_revoked"}})
+        return _cloud(req)
+
+    api.link.client = httpx.Client(transport=httpx.MockTransport(gone))
+    status = lambda: api.handle("GET", "/v1/local/link/status", f"Bearer {api.token}", {})[1]  # noqa: E731
+    assert status()["state"] == "approved"
+    assert status()["state"] == "unlinked" and api.setup.state.get("account") is None
+    api.machine_revoked()  # le tunnel, lui, a vu le même refus explicite deux fois et s'est arrêté
+    assert len(kept_names(api)) == 3  # idempotent : pas de seconde copie vide
+    auth = f"Bearer {api.token}"
+    api.link.client = httpx.Client(transport=httpx.MockTransport(_cloud))  # nokker.ai accepte de nouveau la machine
+    assert api.handle("POST", "/v1/local/link/restore", auth, {})[1]["restored"] is True
+    assert kept_names(api) == []  # le jeton est actif : plus aucune copie au coffre
+    assert api.handle("POST", "/v1/local/link/restore", auth, {})[1]["restored"] is False  # déjà actif : rien de plus
+    assert api.setup.vault.get("machine_token") == token and api.setup.vault.get("router") == router
+    assert {k: api.setup.state.get(k) for k in before} == before
+    assert api.tunnel is not None and api.tunnel.machine_token == token and api.tunnel.running  # reconnecté
+    assert len(fake_tunnels) == 2
+
+
+def test_restore_is_refused_while_nokker_ai_still_refuses_the_machine(api, fake_tunnels):
+    api.tunnel_args = (RELAY, "http://127.0.0.1:8742", None)
+    _approve(api)
+    api.link.CHECK_EVERY_S = 0.0
+
+    def gone(req):
+        if req.url.path == "/v1/gateway/machine":
+            return httpx.Response(401, json={"error": {"code": "machine_revoked"}})
+        return _cloud(req)
+
+    api.link.client = httpx.Client(transport=httpx.MockTransport(gone))
+    status = lambda: api.handle("GET", "/v1/local/link/status", f"Bearer {api.token}", {})[1]  # noqa: E731
+    status()
+    assert status()["state"] == "unlinked"
+    out = api.handle("POST", "/v1/local/link/restore", f"Bearer {api.token}", {})[1]
+    assert out["restored"] is False and "révoquée" in out["reason"]
+    assert api.setup.vault.get("router") is None and len(kept_names(api)) == 3  # rien remis, rien perdu
+
+
+def test_restore_without_any_kept_link_says_so(api):
+    out = api.handle("POST", "/v1/local/link/restore", f"Bearer {api.token}", {})[1]
+    assert out["restored"] is False and out["state"] == "unlinked"
+
+
+def test_a_revoked_close_code_from_the_relay_runs_the_revocation_callback_once_and_stops_retrying(monkeypatch):
+    websockets = pytest.importorskip("websockets")
+    called = []
+    tunnel = Tunnel(url="wss://x.invalid/v1/tunnel", machine_token="t", local_base="http://127.0.0.1:1", on_revoked=lambda: called.append(1))
+    monkeypatch.setattr("nokker.local.tunnel.REVOKE_CONFIRM_S", 0.0)
+    monkeypatch.setattr("nokker.local.tunnel.random.uniform", lambda a, b: 0.0)
+    monkeypatch.setattr("nokker.local.tunnel.asyncio.sleep", _no_sleep)
+
+    class Closed(Exception):
+        rcvd = type("R", (), {"code": 4003, "reason": "machine ou nom plus valable"})()
+
+    async def run():
+        async def boom(*a, **k):
+            raise Closed()
+
+        class Conn:
+            async def __aenter__(self):
+                raise Closed()
+
+            async def __aexit__(self, *a):
+                return False
+
+        orig = websockets.connect
+        websockets.connect = lambda *a, **k: Conn()
+        try:
+            await asyncio.wait_for(tunnel._run(), 5)
+        finally:
+            websockets.connect = orig
+
+    asyncio.run(run())
+    assert called == [1] and tunnel._stop.is_set() and tunnel.state == "down"
+
+
+def test_factory_defaults_no_longer_point_at_the_retired_397b():
+    """Le 397B est retiré (21.12) : ni le palier Deep d'usine, ni le modèle du routeur de delegate ne le visent ;
+    `prices.yaml` le garde (historique de facturation)."""
+    from nokker.config import NokkerConfig
+    from nokker.tools.delegate import ROUTER_MODEL
+
+    assert NokkerConfig().tiers["deep"].model == "mistral/mistral5-nano-95b-a7b"
+    assert ROUTER_MODEL == "mistral/mistral5-nano-95b-a7b"
+
+
+def test_no_factory_config_mentions_the_retired_397b():
+    """Aucune config livrée (Lokkal, bêta, Helm) ni défaut du code ne vise ni ne cite le 397B retiré ; `prices.yaml` le garde
+    exprès (historique de facturation). Le Nano est le défaut d'usine : rien ne part chez Azure Global sur un Lokkal neuf."""
+    from pathlib import Path
+
+    root = Path(__file__).parents[2]
+    shipped = [root / "deploy/lokkal/core-config.yaml", root / "deploy/beta/core-config.yaml", root / "deploy/helm/nokker/values.yaml",
+               root / "nokker/config.py", root / "nokker/tools/delegate.py"]
+    assert [p.name for p in shipped if "397b" in p.read_text(encoding="utf-8").lower()] == []
+    import yaml
+
+    lokkal = yaml.safe_load((root / "deploy/lokkal/core-config.yaml").read_text(encoding="utf-8"))
+    assert lokkal["tiers"]["deep"]["model"] == lokkal["judge"]["model"] == "mistral/mistral5-nano-95b-a7b"
+
+
+def test_tier_sampling_survives_the_account_link(api, monkeypatch):
+    """Panne silencieuse (22.12) : `tiers.<nom>.sampling` était perdu quand les paliers passaient par le lien du compte
+    (Lokkal) : le corps envoyé n'avait plus ni `min_p` ni la température du palier."""
+    api.setup.vault.put("router", KEY)
+    api.setup.state.update({"default": "router", "inference_base": INFERENCE})
+    cfg, kernel = _real_kernel(monkeypatch)
+    want = {"ship": {"temperature": 0.3, "min_p": 0.005}, "deep": {"temperature": 0.6}, "small": {"min_p": 0.01}}
+    for name, sampling in want.items():
+        cfg.tiers[name].sampling = dict(sampling)
+    default_model_applier(cfg, kernel, _endpoint_fn(api))(*api.setup.provider_for_default())
+    for tier, name in ((Tier.SHIP, "ship"), (Tier.DEEP, "deep"), (Tier.SMALL, "small")):
+        assert kernel.providers[tier].sampling_body == want[name], name
+
+
+def test_tier_sampling_reaches_the_request_body_on_the_link_path(api, monkeypatch):
+    import httpx
+
+    api.setup.vault.put("router", KEY)
+    api.setup.state.update({"default": "router", "inference_base": INFERENCE})
+    cfg, kernel = _real_kernel(monkeypatch)
+    cfg.tiers["ship"].sampling = {"temperature": 0.3, "min_p": 0.005}
+    default_model_applier(cfg, kernel, _endpoint_fn(api))(*api.setup.provider_for_default())
+    seen = {}
+
+    def handler(req):
+        import json as _json
+
+        seen["body"] = _json.loads(req.content)
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                         "usage": {}})
+
+    p = kernel.providers[Tier.SHIP]
+    p._client = httpx.Client(transport=httpx.MockTransport(handler))
+    p.complete([{"role": "user", "content": "x"}], [], reasoning=False, session_key="t")
+    assert seen["body"]["temperature"] == 0.3 and seen["body"]["min_p"] == 0.005
+
+
+_REAL_SLEEP = asyncio.sleep
+
+
+async def _no_sleep(_s):  # les attentes du tunnel ne durent pas (le vrai sleep, capturé avant le remplacement)
+    await _REAL_SLEEP(0)
+
+
+def _run_tunnel_refusals(monkeypatch, refusals, confirm_s):
+    """Rejoue `Tunnel._run` face à une suite de refus de connexion (401/403 avec corps) ; rend (révocations, essais)."""
+    websockets = pytest.importorskip("websockets")
+    called, tries = [], []
+    tunnel = Tunnel(url="wss://x.invalid/v1/tunnel", machine_token="t", local_base="http://127.0.0.1:1", on_revoked=lambda: called.append(1))
+    monkeypatch.setattr("nokker.local.tunnel.REVOKE_CONFIRM_S", confirm_s)
+    monkeypatch.setattr("nokker.local.tunnel.random.uniform", lambda a, b: 0.0)
+    monkeypatch.setattr("nokker.local.tunnel.asyncio.sleep", _no_sleep)
+
+    class Refused(Exception):
+        def __init__(self, status, body):
+            self.response = type("Resp", (), {"status_code": status, "body": body})()
+
+    class Conn:
+        async def __aenter__(self):
+            status, body = refusals[len(tries)]
+            tries.append(status)
+            if len(tries) == len(refusals):
+                tunnel._stop.set()  # dernier essai : le tunnel s'arrête après ce refus
+            raise Refused(status, body)
+
+        async def __aexit__(self, *a):
+            return False
+
+    async def run():
+        orig = websockets.connect
+        websockets.connect = lambda *a, **k: Conn()
+        try:
+            await asyncio.wait_for(tunnel._run(), 5)
+        finally:
+            websockets.connect = orig
+
+    asyncio.run(run())
+    return called, tries
+
+
+def test_the_tunnel_never_drops_the_link_on_an_isolated_or_unexplained_refusal(monkeypatch):
+    revoked = b'{"error":{"code":"machine_revoked","message":"jeton de machine refus\\xc3\\xa9"}}'
+    html = b"<html><title>Attention Required! | Cloudflare</title></html>"
+    for refusals in ([(401, b"")] * 4, [(403, html)] * 4, [(404, html)] * 4, [(401, b'{"error":{"message":"x"}}')] * 4,
+                     [(401, revoked)],                      # un SEUL signal explicite, même isolé : lien gardé
+                     [(401, revoked), (401, html), (401, revoked)]):  # annulé par un refus sans code entre les deux
+        called, tries = _run_tunnel_refusals(monkeypatch, refusals, 0.0)
+        assert called == [] and len(tries) == len(refusals), refusals
+
+
+def test_the_tunnel_drops_the_link_only_after_two_explicit_revocations_spaced_in_time(monkeypatch):
+    revoked = b'{"error":{"code":"machine_unknown"}}'
+    called, tries = _run_tunnel_refusals(monkeypatch, [(401, revoked), (401, revoked)], 0.0)
+    assert called == [1] and len(tries) == 2
+    # deux signaux explicites trop rapprochés (moins de REVOKE_CONFIRM_S) : toujours rien
+    called, tries = _run_tunnel_refusals(monkeypatch, [(401, revoked), (401, revoked), (403, revoked)], 3600.0)
+    assert called == [] and len(tries) == 3

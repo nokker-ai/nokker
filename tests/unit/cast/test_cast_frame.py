@@ -6,6 +6,7 @@ import urllib.parse
 
 import pytest
 
+from nokker.cast.sanitize import inert_html
 from nokker.cast.service import FRAME_CSP, FRAME_URL_TTL_S
 from tests.unit.cast.test_cast import _show, approve_screen, call, cast_id_of, ctx, world  # noqa: F401 — service complet (faux écrans, serveur LAN)
 from tests.unit.test_public_pages import _http, lokkal  # noqa: F401 — vrai serveur Lokkal
@@ -22,7 +23,7 @@ def test_frame_url_owner_only_signed_short_lived_and_same_html(world):  # noqa: 
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(got["url"]).query))
     assert got["url"].startswith(f"/v1/cast/{cid}/frame?") and int(q["exp"]) - w.svc.clock() <= FRAME_URL_TTL_S
     html = w.svc.frame_html(cid, exp=q["exp"], sig=q["sig"])
-    assert html == w.svc.bubble_state(cid)["html"]  # exactement le srcdoc d'avant
+    assert html == inert_html(w.svc.bubble_state(cid)["html"])  # le srcdoc d'avant, rendu inerte (rc.9.47)
     for exp, sig in ((q["exp"], "0" * 32), (str(int(q["exp"]) + 60), q["sig"]), ("", ""), ("x", q["sig"])):
         with pytest.raises(LookupError):
             w.svc.frame_html(cid, exp=exp, sig=sig)  # signature fausse, échéance allongée, vide
@@ -55,9 +56,10 @@ def test_frame_route_headers_rights_and_content(lokkal, world):  # noqa: F811
     st, _, raw = _http(port, "POST", f"/v1/cast/{cid}/frame-url", api.token)
     url = json.loads(raw)["url"]
     st, headers, body = _http(port, "GET", url)  # comme une <iframe src> : aucun en-tête d'authentification
-    assert st == 200 and body.decode() == w.svc.bubble_state(cid)["html"]
+    assert st == 200 and body.decode() == inert_html(w.svc.bubble_state(cid)["html"])
     assert headers["Content-Security-Policy"] == FRAME_CSP and "allow-same-origin" not in FRAME_CSP
-    assert FRAME_CSP.startswith("sandbox allow-scripts;") and "default-src 'none'" in FRAME_CSP
+    assert FRAME_CSP == "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; prefetch-src 'none'; sandbox"
+    assert "allow-scripts" not in FRAME_CSP and "https:" not in FRAME_CSP
     assert headers["X-Content-Type-Options"] == "nosniff" and headers["Cache-Control"] == "no-store"
     assert headers["Content-Type"].startswith("text/html")
     assert _http(port, "GET", url.replace("sig=", "sig=0"))[0] == 404
@@ -107,7 +109,7 @@ def test_frame_url_through_the_relay_for_the_linked_owner_only(lokkal, world, tm
     url = json.loads(raw)["url"]
     st, headers, body = relayed("GET", url)  # le relais laisse passer le GET sans jeton : la signature suffit
     assert st == 200 and headers["Content-Security-Policy"] == FRAME_CSP
-    assert body.decode() == w.svc.bubble_state(cid)["html"]
+    assert body.decode() == inert_html(w.svc.bubble_state(cid)["html"])
     assert relayed("POST", f"/v1/cast/{cid}/frame-url", signer.access_token("us_autre", "tn_autre"))[0] == 401
     assert relayed("POST", f"/v1/cast/{cid}/frame-url", Signer.generate().access_token("us_pierre", "tn_pierre"))[0] == 401
     deleg = signer.delegation_token("us_pierre", "tn_pierre", machine="mc_1", web_session="w")

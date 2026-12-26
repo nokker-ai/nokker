@@ -21,7 +21,8 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,8 +46,9 @@ from nokker.ledger.turn_cost import root_thread, row_from_call, turn_cost
 from nokker.tenancy.context import (
     INTERNAL_TENANT, current_tenant_or_none, scoped_thread_id, tenant_of_thread, tenant_scope,
 )
-from nokker.threads.base import BaseThreads, new_thread_id
-from nokker.threads.types import Thread, ThreadError, ThreadForbidden, ThreadNotFound, thread_to_json
+from nokker.threads.base import BaseThreads, new_thread_id, provisional_title
+from nokker.threads.types import (FIRST_STEPS_KIND, Thread, ThreadError, ThreadForbidden, ThreadNotFound, ThreadPinned,
+                                  TierUnavailable, thread_to_json)
 
 logger = logging.getLogger("nokker.bubbles.hub")
 
@@ -54,8 +56,10 @@ NOTIFY_TTL_S = 600.0
 # Bulles que seul le noyau pose (un client reçoit 400 s'il essaie) : notifications, épisodes, pages, relais, plan (X18).
 # `pack_agents` (pack retiré, ses agents créés : désarmer / supprimer / garder) : ses actions touchent des agents.
 KERNEL_KINDS = frozenset({"notify", "episode", "artifact", "handoff", "plan_split", "brief", "pack_agents", "home",
-                          "home_watch", "cast", "pointer", "approval", "screen", "browser"})
+                          "home_watch", "cast", "pointer", "approval", "screen", "browser", "task"})
 SESSION_CHANNEL = "session"
+# Titre provisoire d'un fil de session de code, posé à l'ouverture (nokker/code_sessions/service.py) ; remplacé par le PREMIER message.
+SESSION_TITLE_PLACEHOLDER = "session de code"
 ARGS_PREVIEW_CHARS = 200
 STARTED_MESSAGE_BYTES = 16 * 1024  # `turn.started.user_message` : borne en octets UTF-8 (au-delà : `truncated: true`)
 TOOL_ARG_CHARS = 2000  # une valeur d'argument dans tool.call (§7.4.2), caviardée puis bornée
@@ -120,6 +124,61 @@ def _turn_id(turn: Turn) -> str:
     return f"{turn.thread_id}:{turn.index}"
 
 
+# Identifiant que nokker.ai donne à une machine liée (`nokker/cloud/link.py`) ; seul ce format entre dans l'état d'une bulle.
+_MACHINE_ID = re.compile(r"^mc_[0-9a-f]{16}$")
+
+
+def _keep_machine(state: dict[str, Any] | None) -> dict[str, Any]:
+    """`machine_id` d'une bulle `approval` : conservé quand un état est RECONSTRUIT (révocation, relecteur automatique)."""
+    mid = (state or {}).get("machine_id")
+    return {"machine_id": mid} if isinstance(mid, str) and _MACHINE_ID.match(mid) else {}
+
+
+def _known_rule_label(rule: str | None) -> str | None:
+    """Libellé de `rule` s'il en existe un (`rule_label` rend la règle elle-même en repli : alors rien)."""
+    from nokker.approvals.rule_labels import rule_label
+
+    if not rule:
+        return None
+    label = rule_label(rule)
+    return label if label and label != rule else None
+
+
+class _BusStream:
+    """Morceaux d'un tour sur `/v1/events` : `turn.chunk {thread_id, turn_id, seq, call_index, text}` (ou `{reset: true}` : le texte
+    des morceaux de cet appel n'est pas la réponse), et `turn.thinking {thread_id, turn_id, call_index, state}` (`start` au premier morceau de
+    réflexion de l'amont, `end` au premier morceau visible ou à la fin de l'appel) : JAMAIS un texte, ni la réflexion. `seq` croît de 1 par
+    événement `turn.chunk` du tour (rejeu sans doublon). `turn.delta` reste la réponse qui fait foi. Même audience que `turn.delta`."""
+
+    def __init__(self, hub: BubbleHub, turn: Turn) -> None:
+        self._hub, self._tid, self._thread = hub, _turn_id(turn), turn.thread_id
+        self._seq = 0
+        self.call_index = 0  # rang de l'appel modèle en cours (posé par le noyau)
+        self._lock = threading.Lock()
+
+    def _emit(self, kind: str, data: dict[str, Any]) -> None:
+        self._hub._emit(kind, {"thread_id": self._thread, "turn_id": self._tid, **data}, self._hub.thread_audience(self._thread))
+
+    def thinking(self, state: str, call_index: int) -> None:
+        """`start` / `end`, jamais de texte : le noyau (`_CallStream`) décide quand."""
+        if state in ("start", "end"):
+            self._emit("turn.thinking", {"call_index": int(call_index), "state": state})
+
+    def delta(self, text: str) -> None:
+        if not text:
+            return
+        with self._lock:
+            self._seq += 1
+            seq, call = self._seq, self.call_index
+        self._emit("turn.chunk", {"seq": seq, "call_index": call, "text": self._hub._scrub(text)})
+
+    def reset(self) -> None:
+        with self._lock:
+            self._seq += 1
+            seq, call = self._seq, self.call_index
+        self._emit("turn.chunk", {"seq": seq, "call_index": call, "reset": True})
+
+
 @dataclass
 class BubbleHub:
     threads: BaseThreads
@@ -152,6 +211,8 @@ class BubbleHub:
     # Événements d'échec d'un palier interne (`<module>.failed`, `home.judge_failed`) : au plus un par minute, par module et
     # par raison ; les répétitions supprimées sont comptées dans le suivant (`repeats`). Horloge injectable.
     failure_limiter: FailureLimiter = field(default_factory=FailureLimiter)
+    # Titre automatique du fil après son premier tour (`nokker/threads/autotitle.py::AutoTitler`, posé par `build_kernel`) ; None = jamais.
+    autotitle: Any = None
     notify_ttl_s: float = NOTIFY_TTL_S
     clock: Callable[[], float] = time.time
     _locks: TurnLocks = field(default_factory=TurnLocks)  # sans noyau branché seulement (sinon ceux du noyau)
@@ -159,8 +220,17 @@ class BubbleHub:
     # Une seule bulle `search` par tour (canari 18.10 : 3 web_search d'un même tour = 3 bulles violettes) :
     # les recherches suivantes du tour fusionnent leurs résultats dans la première.
     _turn_search: dict[str, str] = field(default_factory=dict)
+    _turn_bus: dict[str, _BusStream] = field(default_factory=dict)  # puits `turn.chunk` du tour en cours (un par tour)
     # Bulles `artifact` touchées pendant le tour : `working` pendant le tour, `done` à `turn_done` (§10.2).
     _turn_artifacts: dict[str, set[str]] = field(default_factory=dict)
+    # Début de chaque tour en cours (horloge du hub) et nombre de requêtes qui ATTENDENT la réponse d'un fil
+    # (`/v1/chat/completions`, synchrone ou flux SSE) : `turn.done.duration_s` et `turn.done.waited`.
+    _turn_t0: dict[str, float] = field(default_factory=dict)
+    _waiting: dict[str, int] = field(default_factory=dict)
+    # Palier par fil (docs/THREAD-TIER.md), posés par `serve` : `tier_available(fil) -> ['ship', 'deep']` (servis ET autorisés pour
+    # l'appelant) et `tier_view(fil) -> {tier_available, tier_effective, model_name}` ajoutés à `thread_json`.
+    tier_available: Callable[[Thread], list[str]] | None = None
+    tier_view: Callable[[Thread], dict[str, Any]] | None = None
     pages: Any = None  # nokker.pages.store.PageStore du noyau local (None ailleurs)
     # Relais web → Lokkal (X21, docs/LOKKAL.md §7.16) : nokker.cloud.handoff.HandoffService de nokker.ai (None ailleurs)
     handoffs: Any = None
@@ -240,7 +310,31 @@ class BubbleHub:
         return len(self.bubbles.list_thread(thread_id))
 
     def thread_json(self, t: Thread) -> dict[str, Any]:
-        return thread_to_json(t, self._bubble_count(t.id))
+        out = thread_to_json(t, self._bubble_count(t.id))
+        if self.tier_view is not None and out.get("kind") != "subagent":  # palier par fil (docs/THREAD-TIER.md)
+            try:
+                out.update(self.tier_view(t))
+            except Exception:  # noqa: BLE001 — l'affichage du palier ne casse jamais la lecture d'un fil
+                logger.warning("palier du fil illisible", exc_info=True)
+        return out
+
+    def set_thread_tier(self, thread_id: str, user: str | None, choice: str | None) -> Thread:
+        """Palier choisi pour le fil (None = Auto) : PROPRIÉTAIRE seulement, pas pour un fil sans propriétaire, de sous-agent
+        ni de passage d'agent. Un palier non servi ou non autorisé pour l'appelant : `TierUnavailable` (409). Émet `thread.tier`."""
+        from nokker.route import thread_tier
+
+        t = self.require_member(thread_id, user)
+        if t.owner is None or user != t.owner:
+            raise ThreadForbidden("seul le propriétaire choisit le palier du fil")
+        if not thread_tier.eligible_thread(thread_id, t.origin):
+            raise ThreadError("pas de choix de palier pour ce fil (sous-agent ou passage d'agent)")
+        have = self.tier_available(t) if self.tier_available is not None else list(thread_tier.FORCEABLE)
+        if choice is not None and choice not in have:
+            raise TierUnavailable(f"palier {choice} non disponible", have)
+        t = self.threads.set_tier(thread_id, choice)
+        self._emit("thread.tier", {"thread_id": thread_id, "tier_choice": thread_tier.choice_label(choice),
+                                   "tier_available": have}, t.audience())
+        return t
 
     def _emit_thread(self, t: Thread) -> None:
         self._emit("thread.updated", {"thread": self.thread_json(t)}, t.audience())
@@ -316,17 +410,31 @@ class BubbleHub:
     def list_threads(self, user: str | None) -> list[Thread]:
         return [t for t in self.threads.list_for(user) if _tenant_ok(t.id)]
 
-    def create_thread(self, title: str, user: str | None) -> Thread:
+    def create_thread(self, title: str, user: str | None, origin: dict | None = None) -> Thread:
         if not user:
             raise ThreadError("identité requise")
         tid = current_tenant_or_none()
-        t = self.threads.create(title, user, thread_id=scoped_thread_id(tid, new_thread_id()) if tid else None)
+        t = self.threads.create(title, user, thread_id=scoped_thread_id(tid, new_thread_id()) if tid else None,
+                                origin=origin, lang=self.account_lang_of(user))
         self._emit_thread(t)
         return t
 
+    def account_lang_of(self, user: str | None) -> str | None:
+        """Langue du COMPTE de `user` (fr/en/de/it) quand elle est connue, sinon None : sert au titre provisoire d'un fil sans nom."""
+        fn = getattr(self.kernel, "account_lang", None) if self.kernel is not None else None
+        if fn is None or not user:
+            return None
+        try:
+            return fn(user) or None
+        except Exception:  # noqa: BLE001 — langue illisible : titre par défaut
+            logger.debug("langue du compte illisible", exc_info=True)
+            return None
+
     def patch_thread(self, thread_id: str, user: str | None, *, title: str | None = None,
-                     members: list[str] | None = None) -> Thread:
+                     members: list[str] | None = None, pinned: bool | None = None) -> Thread:
         t = self.require_member(thread_id, user)
+        if pinned is not None and user != t.owner:
+            raise ThreadForbidden("seul le propriétaire épingle la session")
         if members is not None:
             if user != t.owner:
                 raise ThreadForbidden("seul le propriétaire change les membres")
@@ -334,7 +442,7 @@ class BubbleHub:
             if unknown:
                 raise ThreadError(f"membre(s) inconnu(s) : {', '.join(unknown)}")
         old_audience = t.audience()
-        t = self.threads.update(thread_id, title=title, members=members)
+        t = self.threads.update(thread_id, title=title, members=members, pinned=pinned)
         self._emit("thread.updated", {"thread": self.thread_json(t)}, old_audience | t.audience())
         return t
 
@@ -344,6 +452,8 @@ class BubbleHub:
         t = self.require_member(thread_id, user)
         if user != t.owner:
             raise ThreadForbidden("seul le propriétaire supprime la session")
+        if (t.origin or {}).get("kind") == FIRST_STEPS_KIND:
+            raise ThreadPinned("pinned")
         audience = t.audience()
         for b in self.bubbles.list_thread(thread_id):
             self._close(b.id)
@@ -364,12 +474,17 @@ class BubbleHub:
         locataire : 404."""
         if not _tenant_ok(thread_id):
             raise ThreadNotFound(thread_id)
-        t, created = self.threads.ensure(thread_id, sender, first_text)
+        t, created = self.threads.ensure(thread_id, sender, first_text, self.account_lang_of(sender))
         if created:
             self._emit_thread(t)
             return t
         if sender is not None and t.owner is not None and not t.is_member(sender):
             raise ThreadForbidden(thread_id)
+        # Fil de session de code encore titré par le libellé provisoire : le premier vrai message le remplace (une seule fois ;
+        # un titre choisi par la personne, ou déjà tiré d'un message, n'est jamais touché).
+        if t.title.startswith(SESSION_TITLE_PLACEHOLDER) and not (first_text or "").strip().lower().startswith(SESSION_TITLE_PLACEHOLDER):
+            t = self.threads.update(thread_id, title=provisional_title(first_text), touch=False, title_auto=True)
+            self._emit_thread(t)
         return t
 
     def messages(self, thread_id: str, *, before: int | None = None, limit: int = 50) -> list[dict[str, Any]]:
@@ -477,7 +592,8 @@ class BubbleHub:
             return
         own = self._card_bubble(approval) if self.approval_bubbles else None  # la bulle de la carte, si elle existe
         if own is not None:
-            self.update_from_kernel(own.id, status="done", state=self._approval_state(approval))
+            self.update_from_kernel(own.id, status="done",
+                                    state={**_keep_machine(own.state), **self._approval_state(approval)})
             return
         self.create_kernel_bubble(turn.thread_id, kind="approval", title=str(approval.tool_name)[:200],
                                   status="done", state=self._approval_state(approval))
@@ -512,6 +628,18 @@ class BubbleHub:
                 return
             self.create_kernel_bubble(approval.thread_id, kind="approval", title=str(approval.tool_name)[:200],
                                       status=self._card_bubble_status(approval.status), state=state)
+
+    def approval_forwarded(self, approval: Any, machine_id: str) -> None:
+        """La carte est déposée chez nokker.ai par CETTE machine liée (`note_forwarded`) : l'identifiant de la machine entre
+        dans l'état de sa bulle `approval`, pour que le web de nokker.ai lise et décide la carte par la route des machines
+        (docs/RELAYED-CARDS-FRONT.md). Pas de bulle (drapeau éteint, fil inconnu) : rien. Aucun texte vu par le modèle."""
+        if not self.approval_bubbles or not _MACHINE_ID.match(str(machine_id or "")):
+            return
+        with tenant_scope(tenant_of_thread(approval.thread_id)):
+            own = self._card_bubble(approval)
+            if own is None or (own.state or {}).get("machine_id") == machine_id:
+                return
+            self.update_from_kernel(own.id, state={**(own.state or {}), "machine_id": machine_id})
 
     def approval_card_changed(self, approval: Any) -> None:
         """Décision, exécution, échec, expiration : `bubble.updated` de la bulle de la carte (statut, moyen de la
@@ -562,8 +690,8 @@ class BubbleHub:
         for b in self.bubbles.list_thread(approval.thread_id):
             if b.kind == "approval" and (b.state or {}).get("approval_id") == approval.id:
                 prev = (b.state or {}).get("rollback_applied")
-                self.update_from_kernel(b.id, state=self._approval_state(
-                    approval, rollback_applied if rollback_applied is not None else prev))
+                self.update_from_kernel(b.id, state={**_keep_machine(b.state), **self._approval_state(
+                    approval, rollback_applied if rollback_applied is not None else prev)})
                 n += 1
         return n
 
@@ -906,7 +1034,7 @@ class BubbleHub:
         from nokker.desktop.steps import ACTIONS
 
         if self.threads.get(step.thread_id) is None:
-            self.threads.ensure(step.thread_id, step.sender, "")
+            self.threads.ensure(step.thread_id, step.sender, "", self.account_lang_of(step.sender))
         title = str(state.pop("title", "") or "")
         b = self.bubbles.create(thread_id=step.thread_id, kind="pointer", title=title, state=state, status="idle",
                                 actions=[dict(a) for a in ACTIONS], created_by="nina")
@@ -918,6 +1046,22 @@ class BubbleHub:
         if close:
             self._close(bubble_id)
 
+    def task_flow_opened(self, flow: Any) -> str:
+        """Flux d'étapes d'une tâche (Bureau, Atelier) : UNE bulle `task` par tâche, créée par le noyau, sans bouton
+        (Arrête et Guide sont des routes du fil, pas des actions de bulle)."""
+        if self.threads.get(flow.thread_id) is None:
+            self.threads.ensure(flow.thread_id, flow.sender, "", self.account_lang_of(flow.sender))
+        b = self.bubbles.create(thread_id=flow.thread_id, kind="task", title=flow.title, state=flow.state(),
+                                status="working", actions=[], created_by="nina")
+        self._emit_bubble("bubble.created", b)
+        return b.id
+
+    def task_flow_update(self, bubble_id: str, state: dict[str, Any], close: bool) -> None:
+        status = "working" if state.get("status") in ("running", "waiting") else "done"
+        self.update_from_kernel(bubble_id, state=state, status=status)
+        if close:
+            self._close(bubble_id)
+
     def _pointer_shown(self, turn: Turn) -> str | None:
         """Repère posé par `point_at` dans ce tour → LA bulle `pointer` du fil (créée, ou mise à jour à chaque étape)."""
         st = self.show_me.take(turn.thread_id)
@@ -926,7 +1070,7 @@ class BubbleHub:
         from nokker.showme import texts as SM
 
         if self.threads.get(turn.thread_id) is None:
-            self.threads.ensure(turn.thread_id, turn.sender, turn.input.text)
+            self.threads.ensure(turn.thread_id, turn.sender, turn.input.text, self.account_lang_of(turn.sender))
         title = str(st.pop("title", "") or SM.TITLE)
         same = next((b for b in self.bubbles.list_thread(turn.thread_id)
                      if b.kind == "pointer" and b.closed_at is None), None)
@@ -1069,10 +1213,28 @@ class BubbleHub:
     def context_for(self, thread_id: str) -> list[str]:
         return self.threads.drain_context(thread_id)
 
+    @contextmanager
+    def waiting(self, thread_id: str) -> Iterator[None]:
+        """Une requête attend la réponse du fil `thread_id` (corps d'un `/v1/chat/completions`, flux compris) : le tour
+        qui finit pendant ce temps porte `turn.done.waited = true`. Limite : un flux `/v1/events` n'est pas compté (il est
+        par membre, pas par fil : il ne dit pas qu'on attend CE tour)."""
+        with self._live_guard:
+            self._waiting[thread_id] = self._waiting.get(thread_id, 0) + 1
+        try:
+            yield
+        finally:
+            with self._live_guard:
+                n = self._waiting.get(thread_id, 0) - 1
+                if n > 0:
+                    self._waiting[thread_id] = n
+                else:
+                    self._waiting.pop(thread_id, None)
+
     def turn_started(self, turn: Turn) -> None:
+        self._turn_t0[_turn_id(turn)] = self.clock()
         t = self.threads.get(turn.thread_id)
         if t is None:
-            t, _ = self.threads.ensure(turn.thread_id, turn.sender, turn.input.text)
+            t, _ = self.threads.ensure(turn.thread_id, turn.sender, turn.input.text, self.account_lang_of(turn.sender))
         audience = t.audience()
         data: dict[str, Any] = {"thread_id": turn.thread_id, "turn_id": _turn_id(turn)}
         data.update(self._started_message(turn))
@@ -1096,7 +1258,7 @@ class BubbleHub:
         return {"user_message": raw[:STARTED_MESSAGE_BYTES].decode("utf-8", errors="ignore"), "truncated": True}
 
     def attachment_skipped(self, turn: Turn, count: int, reason: str) -> None:
-        """Images jointes non lues par le modèle (X7, docs/LOKKAL.md §7.6) : `reason` = "no_vision"."""
+        """Images jointes non lues par le modèle (X7, docs/LOKKAL.md §7.6) : `reason` = `no_vision`, `too_small` ou `unreadable`, UN événement par raison."""
         self._emit("attachment.skipped", {"thread_id": turn.thread_id, "turn_id": _turn_id(turn), "count": count,
                                           "reason": reason}, self.thread_audience(turn.thread_id))
 
@@ -1161,6 +1323,19 @@ class BubbleHub:
             "tier": str(data.get("tier", ""))[:40], "model_expected": str(data.get("model_expected", ""))[:200],
             "model_served": str(data.get("model_served", ""))[:200], "call_id": str(data.get("call_id", ""))[:40],
             **({"upstream": str(data["upstream"])[:200]} if data.get("upstream") else {})})
+
+    def turn_class(self, turn: Turn, data: dict[str, Any]) -> None:
+        """Classe de données d'un appel vers un palier RESTREINT (docs/DATA-CLASS.md) : `turn.class` `{tier, class, labels, refused}`.
+        `labels` = codes fermés (`note`, `marker`, `source`…), JAMAIS un extrait, un marqueur ou un nom de note. Information seulement."""
+        self._turn_event("turn.class", turn, {
+            "tier": str(data.get("tier", ""))[:40], "class": "standard" if data.get("class") == "standard" else "confidential",
+            "labels": [str(c)[:20] for c in (data.get("labels") or [])][:12], "refused": bool(data.get("refused"))})
+
+    def recall_filtered(self, turn: Turn, data: dict[str, Any]) -> None:
+        """Notes confidentielles du rappel retirées du contexte d'un palier restreint (docs/DATA-CLASS.md) : `turn.recall_filtered`
+        `{count, notice}`. Un nombre et la phrase d'avis, jamais un extrait ni un nom de note. Information seulement."""
+        self._turn_event("turn.recall_filtered", turn, {"count": int(data.get("count") or 0),
+                                                         "notice": str(data.get("notice", ""))[:200]})
 
     def route_fallback(self, turn: Turn, data: dict[str, Any]) -> None:
         """Palier demandé indisponible, le noyau a répondu avec un autre (docs/CLIENT-API.md) : `route.fallback`
@@ -1268,6 +1443,9 @@ class BubbleHub:
             data["reason"] = result.reason
         if getattr(result, "refused", False):  # refus d'une porte : l'hôte lit `status`, pas `ok` (le modèle garde son résultat)
             data["status"] = "refused"
+            label = _known_rule_label(getattr(result, "reason", None))
+            if label:  # libellé gelé de la règle (langue de la requête) : absent si la règle n'en a pas, jamais une chaîne vide
+                data["reason_label"] = label
         if getattr(result, "decision_reason", None):  # carte refusée PENDANT le tour, avec le motif de la personne (`reason` = declined)
             data["decision_reason"] = self._scrub(result.decision_reason)
         self._emit("tool.result", data, self.thread_audience(turn.thread_id))
@@ -1334,7 +1512,7 @@ class BubbleHub:
         if produced is None:
             return None
         if self.threads.get(turn.thread_id) is None:
-            self.threads.ensure(turn.thread_id, turn.sender, turn.input.text)
+            self.threads.ensure(turn.thread_id, turn.sender, turn.input.text, self.account_lang_of(turn.sender))
         if produced.kind == "artifact":  # une bulle par page et par fil (docs/BUBBLES.md §10.2)
             page_id = produced.state.get("page_id")
             same = next((b for b in self.bubbles.list_thread(turn.thread_id)
@@ -1416,11 +1594,18 @@ class BubbleHub:
                 return True
         return False
 
+    def turn_stream(self, turn: Turn) -> _BusStream:
+        """Puits du bus pour UN tour (`turn.chunk`, `turn.thinking`, docs/CLIENT-API.md) : appelé par le noyau, drapeau
+        `Kernel.bus_chunks`. Il ne reçoit que des morceaux DÉJÀ caviardés par `ScrubbedDeltas`."""
+        with self._live_guard:  # UN puits par tour : `seq` croît sur tous ses appels modèle, pas par appel
+            return self._turn_bus.setdefault(_turn_id(turn), _BusStream(self, turn))
+
     def turn_done(self, turn: Turn) -> None:
         audience = self.thread_audience(turn.thread_id)
         tid = _turn_id(turn)
         self._turn_search.pop(tid, None)
-        with self._live_guard:  # appels jamais exécutés (annulés, abandonnés) : leurs bulles se recalent aussi
+        with self._live_guard:
+            self._turn_bus.pop(tid, None)  # appels jamais exécutés (annulés, abandonnés) : leurs bulles se recalent aussi
             left = [cid for (th, cid) in self._live_writes if th == turn.thread_id]
         for cid in left:
             self._clear_live(turn.thread_id, cid)
@@ -1454,6 +1639,12 @@ class BubbleHub:
             data["fallback"] = {"from": str(turn.fallback.get("from", "")), "to": str(turn.fallback.get("to", ""))}
         if turn.notice:  # ligne d'état pour la personne, affichée à part par le client ; jamais dans `reply` ni l'historique
             data["notice"] = turn.notice
+        t0 = self._turn_t0.pop(tid, None)
+        if t0 is not None:  # durée mesurée du tour (additif ; absente si le début n'a pas été vu)
+            data["duration_s"] = round(max(0.0, self.clock() - t0), 1)
+        with self._live_guard:
+            data["waited"] = self._waiting.get(turn.thread_id, 0) > 0  # un client attendait la réponse (additif)
+        data["origin_kind"] = self._origin_kind(turn)  # d'où vient le tour : sans contenu, pour les notifications de fin
         if turn.error == "cancelled":
             data["cancelled"] = True
         if self._refused(turn):
@@ -1463,6 +1654,26 @@ class BubbleHub:
         self._emit("turn.done", data, audience)
         if self.threads.get(turn.thread_id) is not None:
             self._emit_thread(self.threads.update(turn.thread_id, working=False, last_snippet=turn.reply or ""))
+        if self.autotitle is not None:  # titre automatique du fil : fil de fond borné, le tour ne l'attend jamais
+            try:
+                self.autotitle.after_turn(turn)
+            except Exception:  # noqa: BLE001 — un titre manqué ne casse jamais la fin du tour
+                logger.exception("titre automatique non lancé")
+
+    def _origin_kind(self, turn: Turn) -> str:
+        """D'où vient le tour, en un mot de la liste fermée `docs/NOTIFY-RULES.md` (`turn.done.origin_kind`) : le fil d'un
+        passage d'agent (`agent`) ; sinon le canal du tour, et pour le canal `api` la surface déclarée par le client
+        (`web`, `pwa`, `cli`, `acp`, `vscode`) ; `api` quand le client n'a rien déclaré (terminal, script, sonde, banc :
+        indistinguables d'une requête directe). Un canal interne (automate, objectif, forge…) garde son nom."""
+        t = self.threads.get(turn.thread_id)
+        if t is not None and (t.origin or {}).get("kind") == "agent":
+            return "agent"
+        channel = str(getattr(turn, "channel", "") or "") or "api"
+        if channel == "api":
+            from nokker.core.self_context import normalize_surface
+
+            return normalize_surface(getattr(turn, "surface", None)) or "api"
+        return channel[:32]
 
     def _price_catalog(self) -> Any:
         if self.prices is None:

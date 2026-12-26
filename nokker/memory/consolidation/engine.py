@@ -31,6 +31,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from nokker.core import erasures
 from nokker.memory import provenance as P
 from nokker.memory.consolidation import model as M
 from nokker.memory.consolidation.stores import StoreError
@@ -157,6 +158,7 @@ class Consolidator:
     notify: Callable[[str, str, str], Any] | None = None  # (compte, titre, texte) → statut de livraison
     ledger: Any = None  # LedgerBackend du noyau : chaque appel modèle compté, motif « consolidation nocturne »
     clock: Callable[[], float] = time.time
+    tombstones: Any = None  # pierre tombale (nokker/memory/tombstones.py) : ce que la personne a effacé ne revient pas
     _ledger_n: int = field(default=0, init=False, repr=False)
 
     # ── acteur ──
@@ -202,6 +204,7 @@ class Consolidator:
         """Une consolidation du compte. Rend le rapport (`report()`), `{status: busy}` si une autre tourne pour ce
         locataire, ou `{status: already}` si la nuit planifiée a déjà été faite."""
         actor = self.actor(account_id)
+        held = erasures.current()  # un effacement du compte pendant le passage : plus rien n'est appliqué
         now = float(self.clock())
         tz_name = tz or self.settings.default_tz
         night = night or _local_day(now, tz_name)
@@ -229,7 +232,7 @@ class Consolidator:
                     if dry_run:
                         applied.append(op)
                         continue
-                    if self._apply(actor, run["id"], op):
+                    if self._apply(actor, run["id"], op, held):
                         applied.append(op)
                 counts = {k: sum(1 for o in applied if o["kind"] == k) for k in OP_KINDS}
                 run.update(counts=counts, skipped=skipped, status="done", finished_at=float(self.clock()))
@@ -431,10 +434,13 @@ class Consolidator:
         out: list[_Planned] = []
         model: str | None = None
         existing = {norm(n["body"]) for n in notes}
+        erased = self._erased_at(actor)  # un épisode ouvert avant un effacement général n'est jamais résumé
         for thread_id, episodes in self.signals.old_episodes(actor.account_id, cutoff):
             if len(out) >= self.settings.max_episode_threads:
                 break
-            eps = [e for e in episodes if e.id not in summarized][: self.settings.max_episodes_per_summary]
+            eps = [e for e in episodes if e.id not in summarized
+                   and (not erased or float(getattr(e, "opened_at", 0.0) or 0.0) > erased)
+                   ][: self.settings.max_episodes_per_summary]
             if len(eps) < self.settings.min_episodes:
                 continue
             obj, m = self._ask(actor, M.EPISODES_SYSTEM, M.render_episodes(eps))
@@ -475,6 +481,7 @@ class Consolidator:
                  notes: list[dict[str, Any]]) -> tuple[list[_Planned], str | None]:
         if self.complete is None:
             return [], None
+        since = max(since, self._erased_at(actor))  # aucune situation d'avant un effacement général
         sits = [s for s in self.signals.situations(actor.account_id, since) if s["key"] not in used]
         sits = sits[-self.settings.max_situations:]
         if not sits:
@@ -518,9 +525,34 @@ class Consolidator:
                 "household_id": p.household_id, "reason": p.reason, "evidence": p.evidence,
                 "changes": [dict(c) for c in p.changes], "authors": authors, "at": now, "undone_at": None}
 
-    def _apply(self, actor: Actor, run_id: str, op: dict[str, Any]) -> bool:
+    def _erased_at(self, actor: Actor) -> float:
+        """Date (secondes) du dernier effacement GÉNÉRAL du compte (suppression, `nokker erase`), lu sur la clé du
+        locataire (effacements généraux seulement), pierre tombale comprise ; 0 : aucun. L'effacement d'UNE note ne
+        bloque que son nom et son contenu (`_buried`)."""
+        return erasures.last(actor.tenant_id) / 1e9
+
+    def _buried(self, actor: Actor, op: dict[str, Any], held: int | None) -> bool:
+        """Pierre tombale : un effacement posé depuis le début du passage, ou une note écrite (créée ou réécrite) dont
+        le nom ou le contenu a été effacé par la personne. Illisible : enterré. Journal sans contenu."""
+        if held is not None and erasures.erased_since(held, actor.account_id):
+            return True
+        if self.tombstones is None:
+            return False
+        try:
+            return any(self.tombstones.is_tombstoned(actor.account_id, actor.tenant_id, c["after"].get("title"),
+                                                     c["after"].get("body"))
+                       for c in op["changes"] if c["action"] in ("create", "update") and isinstance(c.get("after"), dict))
+        except Exception:  # noqa: BLE001
+            log.warning("consolidation : pierre tombale illisible", exc_info=True)
+            return True
+
+    def _apply(self, actor: Actor, run_id: str, op: dict[str, Any], held: int | None = None) -> bool:
         """Une opération, dans une transaction : chaque note touchée doit être encore telle que planifiée (sinon
-        l'opération est abandonnée, rien n'est écrit) ; puis les changements, puis la ligne du journal."""
+        l'opération est abandonnée, rien n'est écrit) ; puis les changements, puis la ligne du journal. Rien de ce que
+        la personne a effacé n'est recréé (`_buried`)."""
+        if self._buried(actor, op, held):
+            log.info("consolidation : opération %s abandonnée (pierre tombale)", op["kind"])
+            return False
         now = float(self.clock())
         try:
             with self.store.transaction(actor) as tx:

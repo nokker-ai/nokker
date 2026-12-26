@@ -367,3 +367,14 @@ def test_device_from_email_code_signs_in_but_never_decides():
                                                      signature=sign_decision(priv, ch.canonical(), "approve"),
                                                      device_id=device.id))
     assert backend.get(approval.id).status == "pending"
+
+
+def test_a_false_positive_card_is_closed_as_expired_with_its_reason_and_a_decided_one_is_never_touched():
+    """QA 06.12 : cartes `todo` posées à tort. `expire_false_positive` : `expired` + événement portant la raison ; jamais une décision."""
+    backend = InMemoryApprovals()
+    a = backend.request(make_turn(), make_call(), make_verdict("standard"), None)
+    out = backend.expire_false_positive(a.id, "faux positif : lecture du plan (todo)")
+    assert out is not None and out.status == "expired" and backend.pending() == []
+    events = backend._load_events(a.id)
+    assert events[-1][0] == "expired" and events[-1][1]["false_positive"] is True and "todo" in events[-1][1]["reason"]
+    assert backend.expire_false_positive(a.id, "encore") is None  # déjà échue : rien

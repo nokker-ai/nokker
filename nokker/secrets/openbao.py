@@ -207,6 +207,7 @@ class OpenBaoSecrets:
     mount: str = "nokker"
     prefix: str = ""
     kind: str = field(default="openbao", init=False)
+    read_budget_s: float = 10.0
 
     def __repr__(self) -> str:
         return f"OpenBaoSecrets({self.session.address!r}, mount={self.mount!r}, scope={self.scope!r})"
@@ -254,7 +255,14 @@ class OpenBaoSecrets:
 
     def values(self) -> list[tuple[str, str]]:
         """(nom, valeur) de la portée : pour le caviardage seulement (nokker/secrets/vault.py)."""
-        return [(n, v) for n in self._names() if (v := self.get(n)) is not None]
+        out: list[tuple[str, str]] = []
+        t_end = time.monotonic() + self.read_budget_s  # borne de la relecture entière : au-delà, le tour s'arrête (le cache ne se sert pas périmé)
+        for n in self._names():
+            if time.monotonic() > t_end:
+                raise SecretsError("OpenBao : relecture trop lente", "unavailable")
+            if (v := self.get(n)) is not None:
+                out.append((n, v))
+        return out
 
 
 def session_from_config(cfg: dict[str, Any]) -> OpenBaoSession:

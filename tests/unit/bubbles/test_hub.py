@@ -71,6 +71,24 @@ def test_unknown_session_id_creates_thread_with_provisional_title(hub, rec):
     hub.ensure_thread_for_turn("session-gw-42", None, "serveur ouvert")  # dev : pas de contrôle
 
 
+def test_a_code_session_thread_is_titled_by_its_first_message_never_by_the_placeholder(hub, rec):
+    """QA 06.12 : des fils apparaissaient dans la barre latérale et Ctrl K avec le titre « session de code ». Ce titre provisoire est posé
+    à l'OUVERTURE de la session (code_sessions/service.py) ; il cédait la place à rien. Il est remplacé par le premier message
+    (comme tout fil), une seule fois ; un titre choisi par la personne n'est jamais écrasé."""
+    from nokker.bubbles.hub import SESSION_TITLE_PLACEHOLDER
+
+    t = hub.ensure_thread_for_turn("cs_abc", "alice", SESSION_TITLE_PLACEHOLDER + " — https://github.com/x/y")
+    assert t.title.startswith("session de code")  # titre provisoire, tant qu'aucun message n'est arrivé
+    t = hub.ensure_thread_for_turn("cs_abc", "alice", "Écris poeme.md puis lance wc -l")
+    assert t.title == "Écris poeme.md puis lance wc -l"
+    assert hub.ensure_thread_for_turn("cs_abc", "alice", "Un autre message").title == "Écris poeme.md puis lance wc -l"  # une seule fois
+    hub.threads.update("cs_abc", title="Mon projet")
+    assert hub.ensure_thread_for_turn("cs_abc", "alice", "encore un message").title == "Mon projet"  # titre choisi : jamais écrasé
+    # un message qui est lui-même le libellé provisoire ne renomme rien (pas de fil titré « session de code » par un tour)
+    t2 = hub.ensure_thread_for_turn("cs_def", "alice", SESSION_TITLE_PLACEHOLDER)
+    assert hub.ensure_thread_for_turn("cs_def", "alice", SESSION_TITLE_PLACEHOLDER).title == t2.title
+
+
 # ─────────────── bulles : droits, version ───────────────
 
 def test_create_patch_version_and_409(hub, rec):
@@ -417,13 +435,34 @@ def test_bubble_show_creates_clickable_preview_card(hub):
                     "description": "124 Followers, 78 Following, 12 Posts", "image": "/v1/previews/img/abc"}
 
     src = BubbleToolSource(hub=hub, previews=Previews())
-    res = src.call("bubble_show", {"url": "voir https://www.instagram.com/jdupont/"}, ToolContext(t.id, 0, "api", "alice"))
+    res = src.call("bubble_show", {"url": "https://www.instagram.com/jdupont/"}, ToolContext(t.id, 0, "api", "alice"))  # UNE adresse nue (règle de MASTER, a1adf999)
     assert not res.is_error
     b = hub.bubbles.require(__import__("json").loads(res.content)["bubble_id"])
     assert b.kind == "media" and b.status == "done" and b.state["mime"] == "text/html"
     assert b.state["url"] == "https://www.instagram.com/jdupont/"
     assert b.state["preview"]["description"].startswith("124 Followers")
     assert b.title.startswith("Jeanne Dupont")
+
+
+def test_bubble_show_takes_one_bare_address_and_extracts_nothing_from_a_sentence(hub):
+    """Règle de MASTER (a1adf999) : l'argument est UNE adresse, le serveur n'en extrait rien d'une phrase. « voir https://… » : erreur, aucune bulle, aucun aperçu demandé."""
+    from nokker.bubbles.tools import BubbleToolSource
+    from nokker.core.ports import ToolContext
+
+    t = hub.create_thread("Infra", "alice")
+    asked: list[str] = []
+
+    class Previews:
+        def preview(self, url):
+            asked.append(url)
+            return {"url": url, "title": "x", "description": "y", "image": ""}
+
+    before = [b.id for b in hub.bubbles.list_thread(t.id, include_closed=True)]
+    res = BubbleToolSource(hub=hub, previews=Previews()).call(
+        "bubble_show", {"url": "voir https://www.instagram.com/jdupont/"}, ToolContext(t.id, 0, "api", "alice"))
+    assert res.is_error and "https://" in res.content
+    assert asked == []
+    assert [b.id for b in hub.bubbles.list_thread(t.id, include_closed=True)] == before  # aucune bulle
 
 
 def test_bubble_show_without_preview_marks_failed(hub):
@@ -449,3 +488,14 @@ def test_bubble_update_tool_merges_state_instead_of_replacing(hub):
                                    ToolContext(t.id, 0, "api", "alice"))
     st = hub.bubbles.get(bu.id).state
     assert st["url"] == "https://www.instagram.com/jdupont/" and st["poster"] == "/v1/p" and st["display"] == "note"
+
+
+def test_a_subagent_thread_is_marked_with_its_kind_and_parent_in_the_thread_json():
+    """Front 06.12 : le fil d'un sous-agent (/sa-…) apparaissait comme une session de plus dans la barre latérale. `GET /v1/threads` le
+    marque : `kind: "subagent"` et `parent` (le fil de la session). Un fil ordinaire n'a ni l'un ni l'autre (JSON d'avant inchangé)."""
+    from nokker.threads.types import Thread, thread_to_json
+
+    plain = thread_to_json(Thread(id="tn_a:th_1", title="x", owner="us_a"))
+    assert "parent" not in plain and "kind" not in plain
+    child = thread_to_json(Thread(id="tn_a:cs_1d95/sa-d2f49bc2", title="x", owner="us_a"))
+    assert child["kind"] == "subagent" and child["parent"] == "tn_a:cs_1d95"

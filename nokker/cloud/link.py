@@ -41,6 +41,69 @@ def slug(name: str) -> str:
     return s or "machine"
 
 
+# ─────────────────────────────── noms de passerelle ───────────────────────────────
+# Même forme que le relais (`deploy/gateway/relay.py::NAME_RE`) : 3 à 30 caractères, `[a-z0-9-]`, pas de `--` (réservé aux pages),
+# pas de tiret au début ni à la fin. Les noms réservés (docs/GATEWAY.md §4) sont APPLIQUÉS ici, une seule liste.
+GATEWAY_NAME_RE = re.compile(r"^(?!-)(?!.*--)[a-z0-9-]{3,30}(?<!-)$")
+RESERVED_NAMES = frozenset({
+    "login", "support", "admin", "relay", "api", "www", "mail", "nokker", "app", "status", "help", "secure", "account",
+    # marques et noms qui prêteraient à confusion (hameçonnage) : la liste s'allonge, elle ne se raccourcit pas
+    "google", "microsoft", "apple", "github", "gitlab", "stripe", "paypal", "amazon", "cloudflare", "openai", "anthropic"})
+RENAMES_PER_DAY = 5
+
+
+class GatewayNameError(Exception):
+    """`code` : name_invalid (400), name_reserved (400), name_taken (409), rate (429). Le message ne dit jamais à qui est un nom pris."""
+
+    STATUS = {"name_invalid": 400, "name_reserved": 400, "name_taken": 409, "rate": 429}
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+    @property
+    def status(self) -> int:
+        return self.STATUS.get(self.code, 400)
+
+
+def check_gateway_name(name: str) -> str:
+    """Nom normalisé (minuscules, bords nettoyés) si valide ; lève `GatewayNameError`. Aucune translittération silencieuse : un nom
+    hors forme est refusé, jamais corrigé en douce."""
+    n = str(name or "").strip().lower()
+    if not GATEWAY_NAME_RE.match(n):
+        raise GatewayNameError("name_invalid", "3 à 30 caractères : lettres minuscules, chiffres et tirets (pas au début, ni à la fin, "
+                                               "pas deux tirets de suite)")
+    if n in RESERVED_NAMES or n.startswith("nokker"):
+        raise GatewayNameError("name_reserved", "ce nom est réservé")
+    return n
+
+
+_HEX12 = re.compile(r"^[0-9a-f]{12}$")
+
+
+def default_gateway_name(first_name: str, taken: Any, *, machine_name: str = "") -> str:
+    """Nom par défaut LISIBLE : prénom du compte + 4 caractères (« alex-7f2a »), jamais réservé ni déjà pris ; sans prénom, le nom
+    déclaré par la machine s'il est lisible, sinon « machine-xxxx » (un nom d'hôte de conteneur est un hex de 12 caractères)."""
+    import secrets as _secrets
+
+    base = slug(first_name)[:20] if (first_name or "").strip() else ""
+    if not base:
+        declared = slug(machine_name)
+        if declared != "machine" and not _HEX12.match(declared):
+            if declared not in RESERVED_NAMES and not declared.startswith("nokker"):
+                for n in range(1, 50):  # nom déclaré lisible : « atelier », puis « atelier-2 », « atelier-3 » (comportement d'avant)
+                    cand = declared if n == 1 else f"{declared[:26]}-{n}"
+                    if GATEWAY_NAME_RE.match(cand) and not taken(cand):
+                        return cand
+            base = declared[:20]
+        else:
+            base = "machine"
+    while True:
+        label = f"{base.strip('-') or 'machine'}-{_secrets.token_hex(2)}"
+        if GATEWAY_NAME_RE.match(label) and label not in RESERVED_NAMES and not label.startswith("nokker") and not taken(label):
+            return label
+
+
 # ─────────────────────────────── jetons ES256 ───────────────────────────────
 
 
@@ -294,6 +357,13 @@ class Machine:
     # Nature (migration 077) : `lokkal` (machine Lokkal, tunnel, inférence) ou `phone` (nœud téléphone, P7,
     # docs/LOKKAL-PHONE.md §3 : son jeton ne vaut QUE sur /v1/gateway/phone/*, avec la preuve de sa clé).
     kind: str = "lokkal"
+    # Journal des renommages (migration 099) : [{at, old, new, ip}], les plus récents en dernier ; sert à la limite journalière et
+    # à `name_is_default` (aucun renommage = le nom est celui donné au lien, pas un choix du compte).
+    renames: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def name_is_default(self) -> bool:
+        return not self.renames
 
 
 @dataclass
@@ -337,7 +407,16 @@ class MemoryLinkStore:
 
     def host_taken(self, host: str) -> bool:
         with self.lock:
-            return any(m.host == host for m in self.machines.values())
+            return any(m.host == host for m in self.machines.values())  # un nom RÉVOQUÉ reste réservé : jamais réattribué (les anciens liens partagés ne doivent pas mener chez quelqu'un d'autre)
+
+    def rename(self, machine_id: str, name: str, host: str, entry: dict[str, Any]) -> bool:
+        """Pose le nouveau nom et son hôte (et l'entrée du journal) si l'hôte est libre ; faux si pris (course : un seul gagne)."""
+        with self.lock:
+            if any(m.host == host and m.id != machine_id for m in self.machines.values()):
+                return False
+            m = self.machines[machine_id]
+            m.name, m.host, m.renames = name, host, [*m.renames, entry][-20:]
+            return True
 
     def add_machine(self, m: Machine) -> None:
         with self.lock:
@@ -473,7 +552,7 @@ class LinkService:
             return None
         return req
 
-    def approve(self, user_code: str, account: str, tenant: str, decision: str = "approve") -> dict[str, Any]:
+    def approve(self, user_code: str, account: str, tenant: str, decision: str = "approve", *, first_name: str = "") -> dict[str, Any]:
         with self._lock:
             req = self._lookup(user_code)
             if req is None:
@@ -482,11 +561,12 @@ class LinkService:
                 req.state = "denied"
                 self.store.save_request(req)
                 return {"state": "denied"}
-            base = slug(req.machine_name)
-            host, n = f"{base}.{self.gateway_domain}", 2
-            while self.store.host_taken(host):  # un nom à la fois (lokkal_machines sous RLS, 058 : lu par sa clé)
-                host, n = f"{base}-{n}.{self.gateway_domain}", n + 1
-            m = Machine(id=f"mc_{uuid.uuid4().hex[:16]}", account=account, tenant=tenant, name=req.machine_name,
+            # Nom LISIBLE (prénom du compte + 4 caractères), jamais un hex de conteneur ni un mot réservé ; `Machine.name` est le label
+            # de l'hôte (le relais indexe ses tunnels par ce nom).
+            label = default_gateway_name(first_name, lambda n: self.store.host_taken(f"{n}.{self.gateway_domain}"),
+                                         machine_name=req.machine_name)
+            host = f"{label}.{self.gateway_domain}"
+            m = Machine(id=f"mc_{uuid.uuid4().hex[:16]}", account=account, tenant=tenant, name=label,
                         host=host, token_sha256="", created_at=self.clock())
             self.store.add_machine(m)
             req.state, req.machine_id = "approved", m.id
@@ -610,6 +690,26 @@ class LinkService:
             out.append(m)
         return out
 
+    def rename_machine(self, account: str, machine_id: str, name: str, *, ip: str | None = None) -> dict[str, Any] | None:
+        """Renomme la machine `lokkal` du compte (docs/GATEWAY.md §4.1). None : machine inconnue, d'un autre compte ou téléphone (404).
+        Lève `GatewayNameError` (name_invalid, name_reserved, name_taken, rate). L'ancien nom cesse de répondre (hôte libéré), le
+        nouveau répond au prochain tunnel ; le relais ferme le tunnel qui ne correspond plus (revalidation toutes les 60 s)."""
+        m = self.machine_of(account, machine_id)
+        if m is None or m.kind != "lokkal":
+            return None
+        new = check_gateway_name(name)
+        now = self.clock()
+        recent = sum(1 for x in self.machines_of(account) for e in x.renames if e.get("at", 0) > now - 86400)
+        if recent >= RENAMES_PER_DAY:
+            raise GatewayNameError("rate", f"{RENAMES_PER_DAY} renommages par jour au plus")
+        host = f"{new}.{self.gateway_domain}"
+        previous = m.host
+        entry = {"at": now, "old": m.name, "new": new, "ip": ip or ""}
+        if host != previous and not self.store.rename(m.id, new, host, entry):
+            raise GatewayNameError("name_taken", "ce nom est déjà pris")  # sans dire à qui
+        self._changed(m.tenant)
+        return {"machine_id": m.id, "name": new, "host": host, "url": f"https://{host}", "previous_host": previous}
+
     def revoke_machine(self, account: str, machine_id: str) -> bool:
         m = self.machine_of(account, machine_id, phones=True)  # « mes machines » : un téléphone se retire aussi
         if m is None:
@@ -619,5 +719,5 @@ class LinkService:
         return True
 
 
-__all__ = ["AUDIENCE", "ISSUER", "LinkService", "Machine", "MemoryLinkStore", "Signer", "SigningKeyError", "TokenError",
+__all__ = ["AUDIENCE", "ISSUER", "GATEWAY_NAME_RE", "GatewayNameError", "RESERVED_NAMES", "check_gateway_name", "default_gateway_name", "LinkService", "Machine", "MemoryLinkStore", "Signer", "SigningKeyError", "TokenError",
            "slug", "verify_attestation", "verify_token", "challenge_sha256", "ATTEST_TYP", "ATTEST_TTL_S"]

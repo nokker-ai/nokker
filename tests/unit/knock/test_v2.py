@@ -103,3 +103,15 @@ def test_no_audio_kept_beyond_window():
     assert d._samples.size == frame_params(SR)[1] and d._mel.shape[1] == 32
     d.reset()
     assert not d._samples.any() and not d._mel.any()
+
+
+def test_no_send_external_variant_is_ever_knock_approvable():
+    """Les variantes d'envoi (même domaine, relayé…) restent « clé d'appareil », même si une config les autorisait."""
+    from types import SimpleNamespace
+
+    from nokker.knock.policy import knock_refusal
+
+    for rule in ("effect:send_external", "effect:send_external:same_domain", "effect:send_external:same_domain:relayed",
+                 "effect:send_external:relayed"):
+        card = SimpleNamespace(rule=rule, strength="standard")
+        assert "clé d'appareil" in (knock_refusal(card, frozenset({rule})) or ""), rule

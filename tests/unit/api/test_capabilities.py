@@ -19,10 +19,10 @@ from nokker.tenancy.store import MemoryTenancy
 from tests.unit.api.test_server import _Server, make_kernel
 from tests.unit.guide.test_guide_routes import call
 
-FLAGS = {"accord", "account", "agents", "approvals", "billing", "browser_live", "browser_narration", "cloud_byok", "code", "connectors_multi", "connectors_oauth", "consolidation", "family_calendar", "family_projects", "folder", "glance",
-         "guide", "house", "household", "household_paper", "learning", "local", "local_cost", "long_memory", "operate",
+FLAGS = {"accord", "account", "agents", "approvals", "billing", "browser_control", "browser_live", "browser_narration", "cloud_byok", "code", "connectors_multi", "connectors_oauth", "consolidation", "device_removal_cuts_sessions", "family_calendar", "family_projects", "files", "first_steps", "folder", "glance",
+         "guide", "house", "household", "household_minors", "household_paper", "learning", "local", "local_cost", "long_memory", "notify_settings", "operate",
          "packs", "pay", "pay_agent", "plan", "presence", "share", "show_me", "speech", "sso", "steer", "team",
-         "threads", "turn_cost", "who_does_what"}
+         "thread_pin", "thread_tier", "threads", "turn_cost", "who_does_what"}
 
 
 class FakeHousehold:
@@ -44,12 +44,15 @@ def rig(monkeypatch):
     import importlib
 
     for name in ("nokker.guide.http", "nokker.household.famcal.http", "nokker.household.paper.http",
-                 "nokker.learning.http", "nokker.memory.long_http", "nokker.memory.consolidation.http",
+                 "nokker.files.http", "nokker.first_steps.http", "nokker.learning.http", "nokker.memory.long_http", "nokker.memory.consolidation.http",
                  "nokker.presence.http", "nokker.sso.http", "nokker.team.http", "nokker.webpacks.http"):
         monkeypatch.setattr(importlib.import_module(name), "enabled", lambda: False)
     for name in ("nokker.billing.http", "nokker.payments.http", "nokker.voice.web", "nokker.incidents.http",
                  "nokker.plan.http", "nokker.code_sessions.http", "nokker.ambient.http"):
         monkeypatch.setattr(importlib.import_module(name), "service", lambda: None)
+    from nokker.browserlive import control_state
+
+    control_state.configure(None)  # « Prendre la main » : posé par d'autres tests (global de module)
     caps.configure(None)
     household_http.configure(None)
     house_http.configure(None)
@@ -84,9 +87,10 @@ def test_default_shape_everything_off(rig):
     f = body["features"]
     assert all(isinstance(v, bool) for v in f.values())
     assert f["account"] is True  # compte de nokker.ai
-    assert not any(v for k, v in f.items() if k != "account")
+    assert f["notify_settings"] is True  # réglage de compte `/v1/me/notifications` (docs/NOTIFY-RULES.md) : toujours monté au cloud
+    assert not any(v for k, v in f.items() if k not in ("account", "notify_settings"))
     st, internal = call(srv, "GET", "/v1/capabilities", key="key-i")
-    assert st == 200 and internal["features"]["account"] is False
+    assert st == 200 and internal["features"]["account"] is False and internal["features"]["notify_settings"] is False
 
 
 def test_flags_follow_config_and_caller(rig):
@@ -97,6 +101,12 @@ def test_flags_follow_config_and_caller(rig):
     hh = FakeHousehold({alice.account_id: alice.tenant_id})
     household_http.configure(hh)
     house_http.configure(object())
+    assert not call(srv, "GET", "/v1/capabilities", key="key-a")[1]["features"]["household_minors"]  # éteint par défaut (bêta)
+    cfg.household_minors = True  # profils enfants allumés : la sonde des promesses le lit ici (P-HOME-1)
+    caps.configure(cfg)
+    assert call(srv, "GET", "/v1/capabilities", key="key-a")[1]["features"]["household_minors"]
+    cfg.household_minors = False
+    caps.configure(cfg)
     a = call(srv, "GET", "/v1/capabilities", key="key-a")[1]["features"]
     b = call(srv, "GET", "/v1/capabilities", key="key-b")[1]["features"]
     i = call(srv, "GET", "/v1/capabilities", key="key-i")[1]["features"]
@@ -234,5 +244,63 @@ def test_accord_and_folder_follow_the_local_config_and_only_on_lokkal(rig, local
         f = caps.for_caller("local-owner", local=local, local_owner=local, ledger=False, hub=False, approvals=False,
                             agents=False, shares=False)["features"]
         assert f["accord"] is False and f["folder"] is local
+    finally:
+        caps.configure(None)
+
+
+def _caps(local_block, local=True, monkeypatch=None):
+    class Cfg:
+        pass
+    cfg = Cfg()
+    cfg.local = local_block
+    caps.configure(cfg)
+    try:
+        return caps.for_caller("local", local=local, local_owner=local, ledger=False, hub=False, approvals=False, agents=False,
+                               shares=False)
+    finally:
+        caps.configure(None)
+
+
+def test_atelier_and_desktop_are_announced_only_when_on_and_the_response_is_otherwise_identical():
+    off = _caps({})
+    assert "atelier" not in off["features"] and "desktop" not in off["features"]
+    assert _caps({"atelier": {"enabled": False}, "desktop": {}}) == off
+    assert _caps({"atelier": {"enabled": "true"}, "desktop": {"enabled": 1}}) == off  # seul `true` allume
+    on = _caps({"atelier": {"enabled": True}, "desktop": {"enabled": True}})
+    assert on["features"]["atelier"] is True and on["features"]["desktop"] is True
+    assert {k: v for k, v in on["features"].items() if k not in ("atelier", "desktop")} == off["features"]  # le reste, à l'octet
+
+
+def test_desktop_enabled_by_the_installer_variable_is_announced(monkeypatch):
+    monkeypatch.setenv("NOKKER_DESKTOP_TEST", "1")
+    assert _caps({"desktop": {"enabled_env": "NOKKER_DESKTOP_TEST"}})["features"]["desktop"] is True
+    monkeypatch.setenv("NOKKER_DESKTOP_TEST", "0")
+    assert "desktop" not in _caps({"desktop": {"enabled_env": "NOKKER_DESKTOP_TEST"}})["features"]
+
+
+def test_the_cloud_never_announces_the_local_atelier():
+    assert "atelier" not in _caps({"atelier": {"enabled": True}}, local=False)["features"]
+
+
+def test_local_sessions_restore_is_announced_in_lokkal_only():
+    assert _caps({}, local=True)["features"]["local_sessions_restore"] is True
+    assert "local_sessions_restore" not in _caps({}, local=False)["features"]
+
+
+def test_lokkal_capabilities_carry_the_real_provenance_state_and_the_cloud_body_is_unchanged():
+    """`GET /v1/capabilities` (Lokkal) porte l'état RÉEL de la provenance, lecture seule : une ligne partielle garde le défaut strict,
+    seul `enabled: false` écrit l'éteint ; le corps du cloud n'a pas ce champ."""
+    class Cfg:
+        local = {}
+        provenance = {"workspace_trusted": False}
+
+    caps.configure(Cfg())
+    try:
+        kw = dict(ledger=False, hub=False, approvals=False, agents=False, shares=False)
+        got = caps.for_caller("local", local=True, local_owner=True, **kw)["provenance"]
+        assert got == {"enabled": True, "strict": True, "allowlist_launders": False, "workspace_trusted": False}
+        Cfg.provenance = {"enabled": False}
+        assert caps.for_caller("local", local=True, local_owner=True, **kw)["provenance"]["enabled"] is False
+        assert "provenance" not in caps.for_caller("u", local=False, local_owner=False, **kw)
     finally:
         caps.configure(None)

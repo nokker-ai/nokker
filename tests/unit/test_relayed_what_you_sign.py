@@ -279,3 +279,64 @@ def test_relayed_call_after_the_full_flow_still_sends_once(world):  # noqa: F811
                                                     approval_id=card.id))
     assert not out.is_error and [c[0] for c in FakeMail.calls] == ["mail_send"]
     assert _row(w, card.id).arguments is None  # déjà effacés : l'appel porte les siens, vérifiés par l'empreinte
+
+
+# ═════════════ coffre de la MACHINE : masqué avant le dépôt (display_arguments) ═════════════
+
+LOCAL_VALUE = "tournesol" + "-marine-1987"  # valeur du coffre LOCAL, sans motif reconnaissable (deux morceaux)
+
+
+def _local_known() -> KnownSecrets:
+    known = KnownSecrets()
+    known.add("PORTE_ATELIER", LOCAL_VALUE)
+    return known
+
+
+def test_local_vault_value_never_reaches_the_relayed_summary(world):  # noqa: F811
+    """Une valeur que seul le coffre de la machine connaît : nokker.ai reçoit les arguments tels quels (empreinte), mais
+    le résumé de la page part de la vue masquée PAR LA MACHINE ; les destinataires restent lisibles."""
+    w = world
+    w.worker.known = _local_known()
+    args = {"to": "anne@example.com", "subject": "porte", "body": f"Le code de la porte est {LOCAL_VALUE}, merci."}
+    card = _card(w, "mail_send", args)
+    assert w.worker.sync_once() == 1
+    assert _row(w, card.id).arguments == args  # l'empreinte porte toujours sur les vrais arguments
+    page = _page(w, card.id)
+    assert LOCAL_VALUE not in json.dumps(page) and LOCAL_VALUE not in json.dumps(_row(w, card.id).summary)
+    lines = _lines(page)
+    assert lines["body"]["redacted"] and "[secret:PORTE_ATELIER]" in lines["body"]["value"]
+    assert lines["to"]["items"] == ["anne@example.com"] and lines["subject"]["value"] == "porte"
+    assert page["summary"]["headline"] == "Envoyer un e-mail en ton nom à 1 destinataire"
+
+
+def test_ordinary_relayed_summary_is_unchanged_with_a_local_vault(world):  # noqa: F811
+    """Témoin : rien du coffre local dans les arguments → aucune vue masquée, résumé identique à celui de nokker.ai."""
+    w = world
+    w.worker.known = _local_known()
+    card = _card(w, "mail_send", MAIL)
+    assert w.worker.sync_once() == 1
+    assert _page(w, card.id)["summary"] == summarize("mail_send", MAIL)
+
+
+def test_forged_display_arguments_cannot_hide_or_rewrite_what_is_signed():
+    """La vue masquée ne peut que REMPLACER des morceaux par des poignées `[secret:…]` : réécrire un mot, cacher un
+    destinataire ou changer de clés la fait ignorer (résumé rendu des vrais arguments)."""
+    known = KnownSecrets()
+    svc = RelayService(store=MemoryRelayStore(), known=known)
+    args = {"to": "anne@example.com", "subject": "rdv", "body": "Paye 900 CHF a Paul"}
+
+    def lines(display):
+        ch = json.dumps({"approval_id": "ap_1", "aud": "nokker-approval", "tool": "mail_send",
+                         "args_sha256": args_sha256(args), "nonce": "n", "exp": 1})
+        s = svc._what_you_sign("ap_1", ch, {"arguments": args, "display_arguments": display})[2]
+        return {line["key"]: line for line in s["lines"]}
+
+    ok = lines({**args, "body": "Paye [secret:X] a Paul"})
+    assert ok["body"]["value"] == "Paye [secret:X] a Paul" and ok["body"]["redacted"]
+    for forged in ({**args, "body": "Paye 9 CHF a Paul"}, {**args, "body": "[secret:X] 9 CHF a Paul"},
+                   {**args, "to": "[secret:X]"}, {**args, "body": "Paye [secret:X] a Pierre"},
+                   {k: v for k, v in args.items() if k != "subject"}, {**args, "cc": "x@example.com"},
+                   {**args, "body": "Paye 900 CHF a Paul[secret:X]"}, "tout", {**args, "body": ["Paye"]}):
+        got = lines(forged)
+        assert got["body"]["value"] == "Paye 900 CHF a Paul" and got["to"]["items"] == ["anne@example.com"], forged
+        assert "redacted" not in got["body"] and set(got) == {"to", "subject", "body"}

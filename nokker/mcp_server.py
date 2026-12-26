@@ -16,7 +16,6 @@ import logging
 import os
 import stat
 import sys
-import uuid
 from typing import Any
 from urllib.parse import quote
 
@@ -28,9 +27,7 @@ logger = logging.getLogger("nokker.mcp_server")
 
 DEFAULT_URL = "http://127.0.0.1:8742"
 DEFAULT_TOKEN_ENV = "NOKKER_TOKEN"
-SEND_TIMEOUT_S = 600.0  # un tour réel peut durer plusieurs minutes (outils, cartes)
 READ_TIMEOUT_S = 30.0
-MAX_MESSAGE = 20_000
 
 INSTRUCTIONS = ("Nokker : envoyer un message à un fil et lire la réponse, lister et lire ses fils, chercher dans la "
                 "mémoire du compte. Une action à effet demandée dans un message attend la décision de l'utilisateur "
@@ -100,25 +97,8 @@ def build_server(api: NokkerApi) -> MCPServer:
                 for m in (data.get("messages") or []) if isinstance(m, dict)]
         return {"thread": _thread_view(data), "messages": msgs}
 
-    @server.tool(name="nokker_thread_send",
-                 description="Envoie un message à un fil (nouveau fil si thread_id est absent) et rend la réponse de "
-                             "Nokker. Une action à effet attend la décision de l'utilisateur sur sa carte.")
-    async def thread_send(message: str, thread_id: str | None = None) -> dict[str, Any]:
-        if not message.strip():
-            raise ToolError("message vide")
-        if len(message) > MAX_MESSAGE:
-            raise ToolError(f"message au-delà de {MAX_MESSAGE} caractères")
-        tid = thread_id or f"mcp-{uuid.uuid4().hex[:12]}"
-        data = await api.request("POST", "/v1/chat/completions", headers={"X-Session-Id": tid},
-                                 json={"model": "nokker", "stream": False,
-                                       "messages": [{"role": "user", "content": message}]},
-                                 timeout=SEND_TIMEOUT_S)
-        try:
-            reply = data["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError):
-            raise ToolError("réponse sans message") from None
-        return {"thread_id": tid, "reply": reply}
-
+    # Pas d'outil d'écriture dans un fil : un message venu d'un client MCP n'est jamais pris pour un accord humain.
+    # Les lectures (fils, mémoire) restent.
     @server.tool(name="nokker_memory_search", description="Cherche dans la mémoire longue du compte.")
     async def memory_search(query: str, k: int = 5) -> dict[str, Any]:
         if not query.strip():

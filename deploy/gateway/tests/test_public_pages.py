@@ -82,11 +82,11 @@ async def penv():
 
 def strict_headers_ok(r, index=False):
     csp = r.headers["Content-Security-Policy"]
-    for d in ("default-src 'none'", "script-src 'unsafe-inline'", "connect-src 'none'", "form-action 'none'",
-              "frame-ancestors 'none'", "base-uri 'none'", "sandbox allow-scripts",
-              "allow-popups-to-escape-sandbox"):  # le lien « Signaler » s'ouvre hors du sandbox
+    for d in ("default-src 'none'", "form-action 'none'", "frame-src 'none'", "frame-ancestors 'none'", "base-uri 'none'"):
         assert d in csp, d
-    assert "http" not in csp and "*" not in csp and "allow-same-origin" not in csp and "allow-forms" not in csp
+    # 23.12.2026 : sans script ni fenêtre (le lien « Signaler » navigue la page elle-même), sandbox vide
+    assert csp.endswith("; sandbox") and "script-src" not in csp and "allow-" not in csp
+    assert "http" not in csp and "*" not in csp
     assert r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Referrer-Policy"] == "no-referrer"
     assert r.headers["Cache-Control"] == "no-store" and r.headers["Content-Type"].startswith("text/html")
     assert r.headers["X-Frame-Options"] == "DENY"
@@ -151,10 +151,10 @@ async def test_page_publique_machine_eteinte(penv):
     assert r.headers["X-Nokker-Mirror-Copy"].startswith("2027-01-15T08:00")
     assert mirror.calls == [{"host": "jean.nokker.app", "public_id": PUB}]
     # pas de copie publique (dépubliée, jamais copiée) : hors ligne, rien d'autre
-    assert (await c.get("/AAAAAAAAAAAAAAAAAAAAAAAA", headers=H(P))).status == 502
+    assert (await c.get("/AAAAAAAAAAAAAAAAAAAAAAAA", headers=H(P))).status == 503
     # sans miroir configuré : hors ligne
     relay.mirror_public = None
-    assert (await c.get(f"/{PUB}", headers=H(P))).status == 502
+    assert (await c.get(f"/{PUB}", headers=H(P))).status == 503
 
 
 async def test_page_publique_plafond_de_debit(penv, monkeypatch):

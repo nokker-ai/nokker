@@ -76,7 +76,7 @@ EXCLUDED_RULES = frozenset({
     "payments:to_pay",                     # carte « à payer » (et paiement par l'agent de paiement) : passkey seule
 })
 EXCLUDED_RULE_PREFIXES = ("ops:prod",)  # `ops:prod` et `ops:prod:*`
-EXCLUDED_TOOLS = frozenset({"ssh_trust", "account_delete", "forge_push", "send_bulk_email", "agent_arm",
+EXCLUDED_TOOLS = frozenset({"ssh_trust", "ssh_session_open", "account_delete", "forge_push", "send_bulk_email", "agent_arm",
                             "improve_apply",
                             "skill_create", "skill_update", "skill_revert",
                             # script arbitraire (ses appels internes passent les portes, mais le lancement reste humain)

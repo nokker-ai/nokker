@@ -89,3 +89,35 @@ def test_estimate_is_measured_against_prompt_tokens():
     _ask(p, "s")
     assert CALIBRATOR.factor("m") > 1.5  # 30 000 comptés par l'amont pour un message de quelques jetons : borné à 2,5
     CALIBRATOR.reset()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_turn_header_only_inside_a_turn_and_only_towards_the_router(stream):
+    from nokker.core import turn_key
+
+    seen: list = []
+    p = _prov(seen, stream=stream)
+    _ask(p, "th_alice", stream)  # hors tour : pas d'en-tête
+    with turn_key.current_turn("th_alice", 7):
+        _ask(p, "th_alice", stream)
+    assert "x-nokker-turn" not in seen[0]
+    assert seen[1]["x-nokker-turn"] == turn_key.turn_id("th_alice", 7) and "th_alice" not in seen[1]["x-nokker-turn"]
+    seen.clear()
+    with turn_key.current_turn("th_alice", 7):
+        _ask(_prov(seen, url="https://api.exemple.test/v1", stream=stream), "th_alice", stream)  # autre amont : jamais
+        _ask(_prov(seen, stream=stream, session_header=False), "th_alice", stream)  # BYOK
+    assert all("x-nokker-turn" not in h for h in seen)
+
+
+def test_origin_header_only_for_non_person_turns():
+    from nokker.core import turn_key
+
+    seen: list = []
+    p = _prov(seen)
+    with turn_key.current_turn("th_a", 1, "headless"):
+        _ask(p, "th_a")
+    with turn_key.current_turn("th_a", 2):
+        _ask(p, "th_a")
+    with turn_key.current_turn("th_a", 3, "root"):  # valeur hors liste : ignorée
+        _ask(p, "th_a")
+    assert seen[0]["x-nokker-origin"] == "headless" and "x-nokker-origin" not in seen[1] and "x-nokker-origin" not in seen[2]

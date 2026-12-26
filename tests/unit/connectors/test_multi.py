@@ -565,3 +565,46 @@ def test_same_label_mine_and_shared_is_ambiguous_never_silent():
     assert csrc.call("calendar_events", {"calendar": "famille/Personal"}, CTX).content == (
         "calendar_ambiguous : « famille » désigne plusieurs agendas : famille · ca_dddddddddd (à toi), famille · "
         "ca_cccccccccc (partagé par Camille) ; précise : ca_dddddddddd ou ca_cccccccccc.")
+
+
+def test_a_send_to_the_same_domain_as_the_mailbox_stays_a_card_but_is_not_called_outside():
+    """QA 06.12 : « hors allowlist… Envoi vers l'extérieur » pour qa+x@agents.ninabot.ch envoyé depuis qa@agents.ninabot.ch. Même domaine : la
+    carte reste (hors allowlist) mais la règle et le motif ne disent plus « l'extérieur » ; un autre domaine garde la règle d'avant."""
+    class Inner:
+        def action(self, call, spec, turn):
+            return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="effect:send_external",
+                            reason="hors allowlist, brouillon + escalade : x", subject=call.id)]
+
+    g = MailSenderGates(inner=Inner(), boxes=lambda: [PRO])  # PRO : alex@example.org
+    spec = ToolSpec(name="mail_send", description="", parameters={}, source="connector:mail")
+    same = g.action(ToolCall(id="c1", name="mail_send", arguments={"to": "alex+membre@example.org, Bea <bea@EXAMPLE.org>"}), spec, None)[0]
+    assert same.decision == Decision.HITL and same.rule == "effect:send_external:same_domain"
+    assert "même domaine" in same.reason and "example.org" in same.reason and "extérieur" not in same.reason
+    assert same.reason.endswith("Depuis : pro — alex@example.org")
+    other = g.action(ToolCall(id="c2", name="mail_send", arguments={"to": "alex@example.org, z@autre.ch"}), spec, None)[0]
+    assert other.rule == "effect:send_external"  # un destinataire d'un autre domaine : la règle d'avant, « l'extérieur »
+    unread = g.action(ToolCall(id="c3", name="mail_send", arguments={"to": "pas une adresse"}), spec, None)[0]
+    assert unread.rule == "effect:send_external"
+
+
+def test_a_relayed_send_to_the_same_domain_keeps_its_strong_card_but_is_not_called_outside():
+    """QA 06.12, suite : un tour venu du web (`effect:send_external:relayed`, carte forte) gardait « Envoi vers
+    l'extérieur (demandé à distance) » pour une adresse du domaine de la boîte. Même domaine : le libellé le dit, la force,
+    la décision et le motif ne bougent pas ; un autre domaine garde la règle d'avant."""
+    from nokker.approvals.rule_labels import rule_label
+
+    class Inner:
+        def action(self, call, spec, turn):
+            return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="effect:send_external:relayed",
+                            reason="action demandée depuis le web", subject=call.id, strength="strong")]
+
+    g = MailSenderGates(inner=Inner(), boxes=lambda: [PRO])  # PRO : alex@example.org
+    spec = ToolSpec(name="mail_send", description="", parameters={}, source="connector:mail")
+    same = g.action(ToolCall(id="c1", name="mail_send", arguments={"to": "alex+membre@example.org"}), spec, None)[0]
+    assert same.decision == Decision.HITL and same.strength == "strong"
+    assert same.rule == "effect:send_external:same_domain:relayed"
+    assert same.reason.startswith("action demandée depuis le web")
+    label = rule_label(same.rule, "fr")
+    assert "extérieur" not in label and "même domaine" in label and "demandé à distance" in label
+    other = g.action(ToolCall(id="c2", name="mail_send", arguments={"to": "z@autre.ch"}), spec, None)[0]
+    assert other.rule == "effect:send_external:relayed" and other.strength == "strong"

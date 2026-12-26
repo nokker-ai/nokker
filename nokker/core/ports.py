@@ -135,6 +135,9 @@ class Recall:
     # Provenance du fait (nokker/memory/provenance.py) : "" (mémoire qui n'en porte pas), `person`, `assistant`,
     # `unknown_legacy` → ligne de rappel inchangée ; `third_party:<sous-type>` → marqueur de source + `inline()`.
     provenance: str = ""
+    # Borne de caractères propre à cette ligne quand `text` est le CORPS de la note (rappel avec corps) ; 0 = la borne commune
+    # du bloc (`recall_text_limit`).
+    limit: int = 0
 
 
 class MemoryPort(Protocol):
@@ -231,6 +234,10 @@ class RouteDecision:
     tier: Tier
     reasoning: bool
     reason: str  # journalisé à chaque appel (C2)
+    # Palier choisi par la personne pour CE fil (`route/thread_tier.py`) : jamais de repli silencieux, jamais de relance en Deep.
+    forced: bool = False
+    uncapped: bool = False  # forcé sur une machine à soi (Lokkal) : aucun plafond Deep
+    blocked: str = ""  # forcé mais refusé (« deep_per_day ») : le tour ne part pas, la personne reçoit un message
 
 
 @dataclass

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>ch.nokker.desktop</string>
+  <key>ProgramArguments</key>
+  <array><string>__APP__/Contents/MacOS/nokker-desktop</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>15</integer>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>NOKKER_DESKTOP_MODE</key><string>session</string>
+    <key>NOKKER_DESKTOP_BIN</key><string>__SUPPORT__/bin/agent-desktop</string>
+    <key>NOKKER_DESKTOP_LOCK</key><string>__SUPPORT__/agent-desktop.lock.json</string>
+    <key>NOKKER_DESKTOP_STATE</key><string>__SUPPORT__/state</string>
+    <key>NOKKER_CORE_URL</key><string>http://127.0.0.1:8742</string>
+  </dict>
+  <key>StandardOutPath</key><string>__LOGS__/nokker-desktop.log</string>
+  <key>StandardErrorPath</key><string>__LOGS__/nokker-desktop.log</string>
+</dict>
+</plist>

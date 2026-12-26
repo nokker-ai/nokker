@@ -24,6 +24,8 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from nokker.pages.sanitize import PAGE_FILE_ERROR
+
 MAX_BYTES = 5 * 1024 * 1024  # par version
 LINK_TTL_S = 3600.0  # lien signé de l'iframe et de « ouvrir »
 PAGE_SUFFIXES = (".html", ".htm")
@@ -33,7 +35,76 @@ _SIG_HEX_LEN = 32
 
 
 class PageError(ValueError):
-    """Page refusée (taille, type) : le message revient au modèle tel quel."""
+    """Page refusée (taille, type) : le message revient au modèle tel quel. `code` : identifiant du refus, s'il en a un."""
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# Une page qui demande un mot de passe ne devient jamais PUBLIQUE (hameçonnage sous un domaine nokker) : la page privée
+# reste permise. Code du refus (route de publication, `PageError` à l'exécution, copie publique de nokker.ai ignorée).
+PASSWORD_FIELD_CODE = "page_password_field"
+# Texte GELÉ (fr, en) : refus de la publication publique d'une page qui porte un champ de mot de passe. Empreinte :
+# sha256 de json.dumps({fr, en}, ensure_ascii=False, sort_keys=True, separators=(",", ":")) — tests/unit/test_public_pages.py.
+PASSWORD_FIELD_TEXTS = {
+    "fr": "Publication publique refusée : la page contient un champ de mot de passe (risque d'hameçonnage). "
+          "Elle reste disponible en privé ; retire ce champ pour la publier.",
+    "en": "Public publishing refused: the page contains a password field (phishing risk). "
+          "It stays available privately; remove this field to publish it.",
+}
+
+
+def password_field_error() -> PageError:
+    """Le refus, avec le texte gelé dans la langue de la requête/du tour (même choix partout : route et exécution)."""
+    from nokker.approvals import rule_labels
+
+    return PageError(password_field_message(rule_labels.current_lang()), code=PASSWORD_FIELD_CODE)
+
+
+def password_field_message(lang: str | None) -> str:
+    """Le texte gelé dans la langue demandée (fr sinon en ; toute autre langue : l'anglais)."""
+    return PASSWORD_FIELD_TEXTS["fr" if (lang or "").lower().startswith("fr") else "en"]
+_PASSWORD_AUTOCOMPLETE = frozenset({"current-password", "new-password"})
+
+
+def has_password_field(content: bytes | str) -> bool:
+    """La page porte-t-elle un champ de mot de passe : `<input type=password>` (casse, espaces, guillemets absents,
+    entités : le parseur met les noms en minuscules et décode les valeurs) ou `autocomplete` `current-password` /
+    `new-password` ? Décodée comme le navigateur (BOM UTF-16/UTF-8 d'abord, sinon UTF-8). Erreur du parseur : oui
+    (échec fermé)."""
+    from html.parser import HTMLParser
+
+    if isinstance(content, bytes):
+        if content.startswith((b"\xff\xfe", b"\xfe\xff")):
+            text = content.decode("utf-16", "replace")
+        else:
+            text = content.decode("utf-8-sig", "replace")
+    else:
+        text = content
+    found = False
+
+    class _Finder(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            nonlocal found
+            if tag != "input" or found:
+                return
+            for name, value in attrs:
+                v = (value or "").strip().lower()
+                if (name == "type" and v == "password") or \
+                        (name == "autocomplete" and _PASSWORD_AUTOCOMPLETE & set(v.split())):
+                    found = True
+                    return
+
+        handle_startendtag = handle_starttag
+
+    try:
+        finder = _Finder(convert_charrefs=True)
+        finder.feed(text)
+        finder.close()
+    except Exception:  # noqa: BLE001 — illisible : on ne publie pas ce qu'on n'a pas pu lire
+        return True
+    return found
 
 
 MODERATED_MESSAGE = ("page retirée par la modération de nokker.ai : la republier demande l'opérateur "
@@ -144,7 +215,8 @@ class PageStore:
         with self._mu:
             return next((m for m in self._load().values() if m.thread_id == thread_id and m.path == path), None)
 
-    def read(self, page_id: str, version: int | None = None) -> tuple[PageMeta, bytes] | None:
+    def read(self, page_id: str, version: int | None = None, accept_language: str | None = None, *, notice: bool = False,
+             raw: bool = False) -> tuple[PageMeta, bytes] | None:
         meta = self.get(page_id)
         if meta is None:
             return None
@@ -152,7 +224,16 @@ class PageStore:
         if not 1 <= v <= meta.version:
             return None
         f = self.root / page_id / f"v{v}.html"
-        return (meta, f.read_bytes()) if f.is_file() else None
+        from nokker.pages.sanitize import inert_page
+
+        # Liste blanche (sans script, `on…`, formulaire, cadre, meta refresh, base, link, ping). `notice` : la page SERVIE qui avait
+        # un script reçoit la ligne statique gelée (pages privées et publiques) ; les autres lectures (publication, miroir,
+        # empreintes) la lisent sans.
+        if not f.is_file():
+            return None
+        if raw:  # le FICHIER de la version, tel quel : pour ce dont l'empreinte doit être la sienne (miroir : nokker.ai vérifie
+            return meta, f.read_bytes()  # sha256(html) ; il réécrit lui-même la copie qu'il sert, `mirror_pages.copy_for_relay`)
+        return meta, inert_page(f.read_bytes(), accept_language, notice=notice)
 
     # ── écriture ──
     def _save(self, meta: PageMeta, content: bytes | None) -> None:
@@ -167,7 +248,7 @@ class PageStore:
     @staticmethod
     def check(path: str, content: bytes) -> None:
         if not path.lower().endswith(PAGE_SUFFIXES):
-            raise PageError("une page est un fichier .html (CSS, JS et images en ligne)")
+            raise PageError(PAGE_FILE_ERROR)
         if len(content) > MAX_BYTES:
             raise PageError(f"page trop grande ({len(content)} octets, {MAX_BYTES} au plus)")
 
@@ -245,6 +326,8 @@ class PageStore:
             if not (1 <= int(version) <= meta.version and f.is_file()
                     and hashlib.sha256(f.read_bytes()).hexdigest() == sha256):
                 raise PageError("cette version de la page n'est plus celle de la carte : republie")
+            if has_password_field(f.read_bytes()):  # carte posée avant ce refus : jamais publique non plus
+                raise password_field_error()
             meta.public, meta.public_version, meta.public_index = True, int(version), bool(index)
             meta.public_id = meta.public_id or secrets.token_urlsafe(18)
             self._save(meta, None)
@@ -342,13 +425,30 @@ class PageStore:
 
 # En-têtes de toute réponse qui sert une page (docs/GATEWAY.md §5) : origine opaque, ni cookie, ni stockage, ni appel
 # authentifié à l'API — même servie depuis 127.0.0.1 à côté de l'interface locale.
+# 23.12.2026 (mesures de front, vrai Chromium) : une page écrite par le modèle envoyait une valeur à un écouteur (fetch, image,
+# formulaire, sendBeacon, window.open) ; une CSP resserrée AVEC scripts ne ferme pas la navigation de la page sur elle-même
+# (location, meta refresh, a.click) ni WebRTC. Les pages sont donc servies SANS SCRIPT, sans formulaire, sans fenêtre, sans
+# cadre, sans aucun appel réseau : du HTML, du CSS en ligne, des images/polices en data: ou blob:. Les balises que la CSP ne
+# ferme pas (meta http-equiv, base, link, ping) sont retirées à la lecture (`pages/sanitize.py`). = relais
+# (`deploy/gateway/relay.py::PAGES_CSP`, test d'égalité).
+PAGES_CSP = ("default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; sandbox")
 PAGE_HEADERS = {
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",  # = relais
+    "Content-Security-Policy": PAGES_CSP,  # = relais
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+
+# Aperçu d'une appli en cours d'exécution (serveur de développement d'une session de code, Lokkal seulement, route
+# `/v1/local/preview/…`) : une appli a besoin de ses scripts, de ses appels à elle-même et de ses formulaires ; origine
+# opaque comme avant. NON resserré par la décision du 23.12.2026 (pages du modèle) : limite écrite, à rouvrir avec la personne.
+# 24.12.2026 : une appli de dev appelle SA PROPRE origine (scripts, /api, websocket de rechargement) mais plus rien d'autre : aucune image
+# ni appel vers l'extérieur ('self' = l'origine qui sert l'aperçu ; l'origine du document reste opaque, sans cookie).
+PREVIEW_CSP = ("default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+               "img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; connect-src 'self'; "
+               "form-action 'self'; base-uri 'self'; sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads")
+PREVIEW_HEADERS = {**PAGE_HEADERS, "Content-Security-Policy": PREVIEW_CSP}
 
 def download_name(meta: PageMeta) -> str:
     """Nom du fichier téléchargé : le titre (ou le nom du fichier), sans caractère qui casse l'en-tête."""
@@ -359,17 +459,15 @@ def download_name(meta: PageMeta) -> str:
 
 # En-têtes d'une page PUBLIQUE servie par le noyau (le relais pose les siens par-dessus, docs/LOKKAL.md §7.26) : son
 # propre JS en ligne seulement, aucune source externe, aucun appel réseau ni formulaire, jamais dans un cadre.
+PUBLIC_PAGES_CSP = ("default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; sandbox")  # = relais (`PUBLIC_CSP`) : sans script, sans fenêtre, jamais dans un cadre
 PUBLIC_PAGE_HEADERS = {
     "Content-Type": "text/html; charset=utf-8",
-    "Content-Security-Policy": ("default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                                "img-src data:; font-src data:; media-src data:; connect-src 'none'; "
-                                "form-action 'none'; base-uri 'none'; frame-ancestors 'none'; "
-                                "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox"),
+    "Content-Security-Policy": PUBLIC_PAGES_CSP,
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
     "X-Frame-Options": "DENY",
 }
 
-__all__ = ["LINK_TTL_S", "MODERATED_MESSAGE", "download_name", "MAX_BYTES", "PAGE_HEADERS", "PUBLIC_PAGE_HEADERS", "PageError", "PageMeta",
+__all__ = ["PREVIEW_CSP", "PASSWORD_FIELD_CODE", "PASSWORD_FIELD_TEXTS", "password_field_message", "password_field_error", "LINK_TTL_S", "MODERATED_MESSAGE", "download_name", "MAX_BYTES", "PAGE_HEADERS", "PREVIEW_CSP", "PAGES_CSP", "PREVIEW_HEADERS", "PUBLIC_PAGES_CSP", "PUBLIC_PAGE_HEADERS", "PageError", "PageMeta",
            "PageStore", "is_page_id", "is_public_id"]

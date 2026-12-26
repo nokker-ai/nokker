@@ -41,14 +41,23 @@ from nokker.approvals.rule_labels import (
     request_lang,
     resolve_lang,
     rule_label,
+    ui_scope,
 )
 from nokker.byok.context import active as byok_active
+from nokker.byok.context import halt_scope as byok_halt_scope
 from nokker.byok.context import turn_scope as byok_turn_scope
 from nokker.context.engine import _MONTHS
 from nokker.context.turn_model import serving_model, turn_model_scope
-from nokker.core import action_claims, note_claims, session_opts, tool_loop_guard, tool_name_scrub
+from nokker.core.step_timing import step_timer
+from nokker.core import action_claims, erasures, note_claims, session_opts, tool_loop_guard, tool_name_scrub
+from nokker.core import data_class as dcl
+from nokker.core import judge_class as jc
+from nokker.core import data_class_texts as dct
 from nokker.core import model_texts as mt
 from nokker.core import person_texts as ptx
+from nokker.secrets.vault import VaultNotFresh
+from nokker.core.turn_key import current_turn
+from nokker.core.model_line import SERVED
 from nokker.core.model_served import clean_served, same_model
 from nokker.core.approval_repeat import (
     APPROVAL_REPEAT_MAX,
@@ -60,7 +69,7 @@ from nokker.core.controls import STEER_MAX_CHARS, Steer, TurnControls
 from nokker.core.deferred_args import deferred_args_error
 from nokker.core.idforms import INTERNAL_ID
 from nokker.core.lang_detect import detect_lang
-from nokker.core.live_input import LiveToolInputs
+from nokker.core.live_input import NESTED_FILES_TOOLS, LiveToolInputs
 from nokker.core.ports import (
     Approvals,
     ContextEngine,
@@ -104,12 +113,13 @@ from nokker.core.turn import (
     Verdict,
     strip_thinking,
 )
+from nokker.core.stops import StopBook
 from nokker.core.turn_lock import TurnLocks
 from nokker.images.render import has_images, materialize
 from nokker.ledger.attribution import merge_tags, spend_tag
 from nokker.redact.guard import RULE as MASKED_VALUE
 from nokker.redact.guard import refusal as masked_value_refusal
-from nokker.tenancy.context import submit_in_context, tenant_of_thread
+from nokker.tenancy.context import current_tenant_or_none, submit_in_context, tenant_of_thread
 from nokker.memory import session_mode as _session_mode
 from nokker.tools.select import relevant_tools
 
@@ -123,6 +133,8 @@ DIRECT_CHANNEL = "local-direct"
 NOTE_CHARS = 600  # début du résultat repris dans la ligne « [hors tour] » du tour suivant
 FIND_TOOL = "tool_find"
 MEMORY_TOOLS = frozenset({"memory_search", "memory_get"})
+# Codes d'échec d'un tour refusé pour sa classe de données (noyau ou Router) : sans repli, sans escalade, sans relecture.
+_CLASS_FAILURES = frozenset({"data_class_refused", "context_tier_unpriced", "secret_blocked"})
 CLARIFY_TOOL = "clarify"
 # Ajoutée au dernier appel quand la limite d'appels est atteinte (jamais gardée dans l'historique).
 # Fin de tâche sur tests verts (`conclude_on_green`) : la note du dernier appel ne parle pas d'une limite atteinte.
@@ -299,6 +311,16 @@ def _refusal_advice(rule: Verdict | None, decision: Decision) -> str:
     return mt.pick(mt.RETRY_ADVICE)
 
 
+def _redaction_memory() -> Any:
+    from nokker.qa.redaction_memory import RedactionMemory
+
+    return RedactionMemory()
+
+
+# Outils dont un résultat caviardé désigne un fichier ou une sortie SENSIBLE : ses replis faibles sont aussi retenus.
+_SENSITIVE_READS = frozenset({"read_file", "search_files", "terminal", "process_logs", "ssh_run"})
+
+
 def worst(verdicts: list[Verdict]) -> Decision:
     return max((v.decision for v in verdicts), key=lambda d: d.severity, default=Decision.ALLOW)
 
@@ -471,6 +493,18 @@ def thread_model_down_reply(name: str, failure: BaseException | None, lang: str 
     return ptx.THREAD_MODEL_DOWN[lg].format(name=name, why=why, why_en=why_en)
 
 
+def thread_tier_down_reply(tier: str, failure: BaseException | None, lang: str | None = None, *, blocked: str = "") -> str:
+    """Réponse d'un palier choisi pour le fil (Ship / Deep) qui ne peut pas servir le tour : non servi (`unavailable`), plafond
+    Deep du jour (`deep_per_day`) ou panne (`failure`). Jamais de repli : le choix reste posé. Langue du tour."""
+    lg = norm_lang(lang) or current_lang()
+    name = str(tier).capitalize()
+    if blocked == "deep_per_day":
+        return ptx.THREAD_TIER_DEEP_CAP[lg]
+    if blocked == "unavailable":
+        return ptx.THREAD_TIER_ABSENT[lg].format(tier=name)
+    return ptx.THREAD_TIER_DOWN[lg].format(tier=name, why=person_failure_label(failure, lg)[0])
+
+
 def prompt_text(assembled) -> str:
     """Le prompt tel qu'un template de chat le rend, à l'ordre près : message système, schémas d'outils (Qwen les
     rend dans le bloc système, donc juste après lui), puis le reste des messages. Sert à mesurer le préfixe
@@ -478,6 +512,19 @@ def prompt_text(assembled) -> str:
     msgs = [json.dumps(m, ensure_ascii=False, sort_keys=True) for m in assembled.messages]
     tools = json.dumps(assembled.tools, ensure_ascii=False, sort_keys=True)
     return "\n".join([*msgs[:1], tools, *msgs[1:]])
+
+
+def _first_token(turn: Turn | None, t_send: float, feed: Callable[..., Any]) -> Callable[..., Any]:
+    """Enveloppe d'un puits de flux : note, une fois, le délai avant le premier jeton non vide."""
+    def wrapped(*args: Any, **kw: Any) -> Any:
+        if turn is not None and turn.first_token_ms is None and any(isinstance(a, str) and a for a in args):
+            turn.first_token_ms = int((time.perf_counter() - t_send) * 1000)
+        return feed(*args, **kw)
+    return wrapped
+
+
+def _thread_tag(thread_id: str) -> str:
+    return hashlib.sha256(thread_id.encode()).hexdigest()[:8]
 
 
 def reusable_tokens(previous: str | None, current: str, prompt_tokens: int) -> int | None:
@@ -548,6 +595,57 @@ class _MuteStream:
 _MUTE_STREAM = _MuteStream()
 
 
+class _CallStream:
+    """Puits d'UN appel modèle : le client (SSE) et le bus (`turn.chunk`) reçoivent les MÊMES morceaux, ceux d'un seul `ScrubbedDeltas` ;
+    le bus n'a donc jamais un texte que le client n'aurait pas, ni plus tôt, ni moins caviardé. Il porte aussi le signal « réfléchit… »
+    (`thinking(state, call_index)`, SANS texte, jamais le contenu ni un résumé de la réflexion) : `start` au premier morceau de
+    réflexion de l'amont, `end` au premier morceau VISIBLE ou à la fin de l'appel. Les autres attributs (`reasoning`) viennent du client."""
+
+    def __init__(self, primary: TurnStream | None, bus: Any, call_index: int, signal: bool = True) -> None:
+        self._primary, self._bus, self._call, self._signal_on = primary, bus, call_index, signal
+        self._started = self._ended = False
+        if bus is not None:
+            bus.call_index = call_index
+
+    def _sinks(self) -> list[Any]:
+        return [s for s in (self._primary, self._bus) if s is not None]
+
+    def _signal(self, state: str) -> None:
+        if not self._signal_on:  # réglage `local.thinking_signal` éteint : aucun « réfléchit… », ni sur le SSE ni sur le bus
+            return
+        for sink in self._sinks():
+            fn = getattr(sink, "thinking", None)
+            if callable(fn):
+                try:
+                    fn(state, self._call)
+                except Exception:  # noqa: BLE001 — un indicateur ne casse jamais un tour
+                    logger.debug("signal de réflexion ignoré", exc_info=True)
+
+    def thinking_start(self) -> None:
+        if not self._started:
+            self._started = True
+            self._signal("start")
+
+    def call_end(self) -> None:
+        if self._started and not self._ended:
+            self._ended = True
+            self._signal("end")
+
+    def delta(self, text: str) -> None:
+        self.call_end()  # le premier morceau visible ferme « réfléchit… »
+        for sink in self._sinks():
+            sink.delta(text)
+
+    def reset(self) -> None:
+        for sink in self._sinks():
+            sink.reset()
+
+    def __getattr__(self, name: str) -> Any:
+        if self._primary is None:
+            raise AttributeError(name)
+        return getattr(self._primary, name)
+
+
 @dataclass
 class Kernel:
     store: Store
@@ -574,6 +672,12 @@ class Kernel:
     # (`X-Nokker-Stream-Tokens: 1`), un puits muet reçoit le texte, de sorte que `cancel(keep_partial=True)`, demandé APRÈS le début
     # de l'appel, ait un partiel à garder. Ce que voit le client (ordre des événements SSE, jetons) ne change pas. Faux : comme avant.
     stream_upstream: bool = False
+    # Morceaux de texte sur le bus d'événements (`turn.chunk`, `turn.thinking`) : le noyau appelle l'amont en flux pour les fournir
+    # (comme `stream_upstream`). Éteint par défaut ; allumé sur l'hôte local (`local.turn_chunks`).
+    bus_chunks: bool = False
+    # Signal « réfléchit… » (`nokker.thinking` du SSE et `turn.thinking` du bus), RÉGLAGE PROPRE (`local.thinking_signal`), indépendant de
+    # `bus_chunks` : faux = aucun signal, comme avant ce signal. Vrai par défaut.
+    thinking_signal: bool = True
     max_calls: int = 8
     # Garde « c'est fait » sans action faite (core/action_claims.py) : réglage d'hôte `local.action_claims_guard`, éteint par défaut.
     action_claims_guard: bool = False
@@ -585,6 +689,16 @@ class Kernel:
     # 16384, comme l'agent de référence du banc G1 ; à 2048, le 397B était coupé en pleine réflexion (L01, 23.10).
     # Un palier qui pose `tiers.<nom>.max_tokens` prime sur ce défaut (`_loop_max_tokens`).
     max_tokens: int | None = None
+    # Plancher du plafond de sortie d'un appel qui propose les outils de l'Atelier : un script COMPLET doit tenir (à 2048 jetons le
+    # 27B était coupé en plein code, `finish_reason: length`). Ne s'applique pas à un palier qui fixe son `max_tokens`.
+    atelier_min_tokens: int = 8192
+    # Écriture en direct de l'Atelier : `(thread_id, sender, turn_index, data) -> None`, posé par le serveur quand l'Atelier est allumé.
+    # Reçoit les morceaux d'`atelier_propose`/`atelier_repair` ; ces appels ne passent PAS par `tool.input.delta`.
+    atelier_live: Any = None
+    # Guide du Bureau : `thread_id -> [texte, …]`, consignes de la PERSONNE (route POST /v1/threads/{id}/guide) rendues UNE fois ;
+    # elles entrent dans le tour comme messages `user`, avant le prochain appel modèle, jamais dans un résultat d'outil (qui porte
+    # aussi du texte d'écran, donc du texte qu'un tiers peut écrire). Indépendant de `steer_enabled`.
+    guide_source: Any = None
     # Réponse coupée par la limite (finish_reason « length ») SANS appel d'outil : ce n'est pas une réponse, le
     # noyau demande de continuer, au plus ce nombre de fois par tour.
     truncation_retries: int = 2
@@ -613,11 +727,8 @@ class Kernel:
     # Langue du COMPTE (réglage de la personne) : `account_lang(sender)` rend fr/en/de/it, ou None quand elle n'y est pas
     # posée (inconnu, expéditeur non-compte, défaut). Posé par `build` avec la tenance ; None : aucune langue de compte.
     account_lang: Any = None
-    # Fils dont le tour en cours doit s'arrêter (POST /v1/threads/{id}/cancel, client terminal) : vérifié avant chaque
-    # appel modèle et chaque outil ; le tour finit sur « annulé », sans erreur d'amont.
     _sticky: dict[str, list[str]] = field(default_factory=dict, init=False, repr=False)  # fil -> outils chargés, dans l'ordre
     _sticky_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
-    _cancelled: set[str] = field(default_factory=set, init=False, repr=False)
     _keep_partial: set[str] = field(default_factory=set, init=False, repr=False)  # fils dont l'annulation garde le partiel
     _unavailable_seen: dict[tuple[str, int], set[str]] = field(default_factory=dict, init=False, repr=False)
     # `route.model_mismatch` : (palier, modèle servi) déjà signalés, par (fil, tour).
@@ -635,7 +746,7 @@ class Kernel:
             self._keep_partial.add(thread_id)
         else:
             self._keep_partial.discard(thread_id)
-        self._cancelled.add(thread_id)
+        self.stops.stop(thread_id)
         self.controls.poke()  # un tour en pause se réveille et finit sur « annulé »
 
     def _announce_lang(self, thread_id: str) -> str | None:
@@ -809,14 +920,14 @@ class Kernel:
         """Point de contrôle de la boucle : en pause, le tour attend ici (rien à moitié fait) jusqu'à la reprise ou
         l'annulation. Rend vrai si le tour a attendu."""
         tenant = tenant_of_thread(turn.thread_id)
-        if turn.thread_id in self._cancelled or not self.controls.is_paused(turn.thread_id, tenant, turn.sender):
+        if self.cancel_requested(turn.thread_id) or not self.controls.is_paused(turn.thread_id, tenant, turn.sender):
             return False
         where = {"at": at, **({"tool": tool} if tool else {})}
         self._observe_opt("turn_paused", turn, dict(where))
         t0 = time.monotonic()
-        self.controls.wait(turn.thread_id, tenant, turn.sender, lambda: turn.thread_id in self._cancelled)
+        self.controls.wait(turn.thread_id, tenant, turn.sender, lambda: self.cancel_requested(turn.thread_id))
         ms = int((time.monotonic() - t0) * 1000)
-        cancelled = turn.thread_id in self._cancelled
+        cancelled = self.cancel_requested(turn.thread_id)
         self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.ALLOW, layer=0, rule="loop:paused",
                                           reason=f"pause avant {'l’outil ' + tool if tool else 'l’appel modèle'}, "
                                                  f"{ms / 1000:.1f} s{' (annulé pendant la pause)' if cancelled else ''}")])
@@ -826,7 +937,14 @@ class Kernel:
 
     def _take_steers(self, turn: Turn, resumed: bool) -> None:
         """Avant un appel modèle : mention de reprise (si le tour a déjà commencé) puis steers en attente, dans l'ordre
-        d'arrivée. Steer éteint : rien n'est ajouté (ce que voit le modèle ne change pas)."""
+        d'arrivée. Steer éteint : rien n'est ajouté (ce que voit le modèle ne change pas). Les consignes de Guide (`guide_source`)
+        entrent d'abord, quel que soit `steer_enabled`."""
+        if self.guide_source is not None:
+            try:
+                for text in self.guide_source(turn.thread_id):
+                    turn.messages.append(Message(role="user", content=self.invariants.check_input(str(text)).text))
+            except Exception:  # noqa: BLE001 — une consigne perdue ne casse jamais le tour
+                logger.exception("consignes de Guide non lues")
         if not self.steer_enabled:
             return
         if resumed and turn.messages:
@@ -837,7 +955,15 @@ class Kernel:
 
     def cancel_requested(self, thread_id: str) -> bool:
         """Le tour du fil doit s'arrêter (sans consommer la demande : la boucle la lira après l'outil en cours)."""
-        return thread_id in self._cancelled
+        return self.stops.requested(thread_id)
+
+    def turn_generation(self, thread_id: str) -> int:
+        """Génération d'arrêt retenue par le tour en cours (ou le dernier) du fil : un travail lancé pour ce tour (titre
+        automatique) est abandonné si `stopped_since(fil, génération)` devient vrai, même après le début d'un autre tour."""
+        return self.stops.held(thread_id)
+
+    def stopped_since(self, thread_id: str, generation: int) -> bool:
+        return self.stops.stopped_since(thread_id, generation)
 
     def note_owner_call(self, thread_id: str, name: str, arguments: dict, result: ToolResult) -> None:
         args = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
@@ -861,6 +987,12 @@ class Kernel:
     def _direct_call(self, thread_id: str, name: str, arguments: dict, sender: str | None = None) -> ToolResult | str:
         spec = self.tools.spec(name)
         tc = ToolCall(id=f"direct-{time.monotonic_ns()}", name=name, arguments=arguments)
+        if spec is None:
+            # Outil absent du jeu de CE fil (inconnu, ou retiré : la voix d'une session cloud n'a pas `todo`/`write_file`) : un refus
+            # « outil inconnu », JAMAIS une carte. Sans spec, la porte des permissions le prenait pour une écriture (« accept_edits_write »,
+            # QA 06.12 : une carte fantôme à chaque affichage d'une page de session).
+            return ToolResult(call_id=tc.id, name=name, is_error=True, refused=True,
+                              content=mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name))
         masked = masked_value_refusal(name, spec, arguments)
         if masked is not None:
             return ToolResult(call_id=tc.id, name=name, is_error=True, content=masked, reason=MASKED_VALUE, refused=True)
@@ -924,6 +1056,33 @@ class Kernel:
         return Turn(thread_id=ctx.thread_id, index=ctx.turn_index, input=InputCheck(text=""), channel=ctx.channel,
                     sender=ctx.sender)
 
+    def _secret_memory_verdicts(self, tc: ToolCall, turn: Turn) -> list[Verdict]:
+        """Refus d'un appel qui recolle un secret vu dans le fil (ou du coffre) dans ce qu'il fait sortir ; [] sinon."""
+        mem = self.redaction_memory
+        if mem is None:
+            return []
+        try:
+            return mem.verdict(tc, turn, getattr(self.invariants, "known", None))
+        except Exception:  # noqa: BLE001 — contrôle illisible : échec fermé, texte existant de l'adresse-secret
+            logger.warning("mémoire de caviardage : contrôle impossible (%s)", tc.name)
+            from nokker.qa.redaction_memory import CODE, RULE
+            from nokker.tools.url_guard import _REASON_CHECK_FAILED, refusal_reason
+
+            return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule=RULE,
+                            reason=refusal_reason(_REASON_CHECK_FAILED), subject=tc.id, code=CODE)]
+
+    def _learn_secrets(self, turn: Turn, tc: ToolCall, spec: Any, raw: ToolResult, redacted: ToolResult) -> None:
+        """Ce que le résultat BRUT montrait de sensible entre dans la mémoire de caviardage du fil (jamais journalisé)."""
+        mem = self.redaction_memory
+        if mem is None:
+            return
+        try:
+            sensitive = bool(redacted.secret_handles) and tc.name in _SENSITIVE_READS
+            mem.learn(turn.thread_id, tc.name, spec, str(raw.content or ""), getattr(self.invariants, "known", None),
+                      sensitive=sensitive)
+        except Exception:  # noqa: BLE001 — la mémoire ne casse jamais un tour
+            logger.warning("mémoire de caviardage : résultat non retenu (%s)", tc.name)
+
     def script_tool_call(self, name: str, arguments: dict, turn: Turn, ctx: ToolContext) -> dict[str, Any]:
         """Un appel d'outil venu du script d'`execute_code` (nokker/tools/execute_code.py) : les MÊMES portes que
         `_tool_step` (effet de CET appel, règles, invariants, carte prouvée, escalade), le MÊME caviardage
@@ -942,12 +1101,15 @@ class Kernel:
         verdicts = self.gates.action(tc, spec, turn)
         if self.provenance is not None:  # un script qui lit un mail puis envoie : même politique que la boucle
             verdicts = self.provenance.check(tc, spec, turn) + verdicts
+        verdicts = self._secret_memory_verdicts(tc, turn) + verdicts
         self._log_verdicts(turn, verdicts)
         decision = worst(verdicts)
         if decision is Decision.ALLOW:
             inner = ToolContext(thread_id=ctx.thread_id, turn_index=ctx.turn_index, channel=ctx.channel,
                                 sender=ctx.sender, kernel=self, turn=turn)
-            result = self.invariants.redact_result(self.tools.call(name, arguments, inner), spec)
+            raw = self.tools.call(name, arguments, inner)
+            result = self.invariants.redact_result(raw, spec)
+            self._learn_secrets(turn, tc, spec, raw, result)
             if self.provenance is not None:
                 self.provenance.record(turn, tc, spec, result)
             return {"status": "error" if result.is_error else "ok", "content": result.content or ""}
@@ -978,15 +1140,45 @@ class Kernel:
         panne qui bloque la carte."""
         if self.advisor is None or rule is None:
             return None
+        # Carte qui DEVRAIT recevoir un avis : sans avis (classe, panne, délai), la mention « avis indisponible » (gelée HPC) la
+        # remplace ; la carte n'est jamais bloquée. Une carte hors `strengths` n'a ni avis ni mention (comme avant).
+        wanted = (rule.strength or "standard") in tuple(getattr(self.advisor, "strengths", ("strong",)))
+        unavailable = jc.UNAVAILABLE if wanted else None
+        if not self._judge_class_ok(turn, tc, rule):
+            logger.info("avis de carte : charge utile confidentielle ou de classe incalculable, juge non appelé (fil %s)",
+                        turn.thread_id)
+            return ptx.pick(unavailable, turn.lang or None) if unavailable else None
         try:
             advice = self.advisor.advise(turn, tc.name, tc.arguments, rule.reason, rule.strength)
         except Exception:  # noqa: BLE001 — une carte sans avis reste une carte
             logger.warning("avis de carte en échec", exc_info=True)
-            return None
+            return ptx.pick(unavailable, turn.lang or None) if unavailable else None
         self._record_judge_call(turn, self.advisor, getattr(self.advisor, "last_model", ""),
                                 getattr(self.advisor, "last_usage", None),
                                 getattr(self.advisor, "last_latency_s", 0.0), "juge : avis sur une carte forte")
+        if advice is None and unavailable is not None:
+            return ptx.pick(unavailable, turn.lang or None)
         return advice
+
+    def _judge_class_ok(self, turn: Turn, tc: ToolCall, rule: Verdict | None) -> bool:
+        """Ce que l'avis enverrait au juge (message de la personne, outil, arguments, motif) est-il `standard` ? Politique inerte :
+        oui, comme avant. Armée : la classe la plus stricte entre ce contenu et celle que la porte du Router a calculée pour ce fil
+        (`_turn_rating`) ; confidentiel ou incalculable : non (échec fermé)."""
+        pol = self.data_class
+        if pol is None:
+            return True
+        try:
+            if self._turn_rating.get(turn.thread_id) == dcl.CONFIDENTIAL:
+                return False
+            spec = self.tools.spec(tc.name)
+            texts = [turn.input.text or "", tc.name, rule.reason if rule is not None else "",
+                     json.dumps(tc.arguments or {}, ensure_ascii=False, default=str)]
+            if pol.call(tc.name, getattr(spec, "source", None), tc.arguments).confidential:
+                return False
+            return jc.texts_allowed(pol, texts)
+        except Exception:  # noqa: BLE001 — incalculable : confidentiel
+            logger.warning("classe de données : calcul impossible pour le juge, non appelé", exc_info=True)
+            return False
 
     def _auto_review_eligible(self, rule: Verdict | None, tc: ToolCall, effect: Effect) -> bool:
         """La carte qui va être posée passe-t-elle par le relecteur automatique (§8) ? Drapeau, backend capable, et
@@ -1158,10 +1350,7 @@ class Kernel:
         return reply + FINAL_REVIEW_NOTE.format(why=why, remarks=res.remarks or "(sans détail)")
 
     def _take_cancel(self, thread_id: str) -> bool:
-        if thread_id in self._cancelled:
-            self._cancelled.discard(thread_id)
-            return True
-        return False
+        return self.stops.take(thread_id)
     # Budget d'appels mémoire explicites par tour (le noyau fait déjà le rappel automatique) : au-delà, le noyau
     # répond sans exécuter. Mesuré au banc (17.10.2026) : identite-meta 9-14 memory_search/memory_get par tour.
     memory_calls_per_turn: int = 3
@@ -1194,6 +1383,8 @@ class Kernel:
     # Plafonds des testeurs (docs/TENANCY.md §5, `nokker/tenancy/limits.py::TenantLimits`) : vérifiés AVANT le tour,
     # jamais pour le locataire interne. `None` = aucun plafond (tests, bancs).
     limits: TenantLimits | None = None
+    # Libellé d'origine des clés Bearer statiques : {identité: person|headless|background} ; absent = headless (nokker/tenancy/origin.py).
+    api_key_origin: dict[str, str] = field(default_factory=dict)
     # Budget des projets d'équipe (docs/LOKKAL.md §7.15, `nokker/team/budget.py::ProjectBudget`) : un tour rattaché à un
     # projet porte son étiquette au ledger ; au-delà du plafond du projet, refusé AVANT tout appel modèle (comme
     # `limits`). `None` = équipe éteinte, rien n'est attribué.
@@ -1252,14 +1443,25 @@ class Kernel:
     # sensible dont un argument critique ne vient que d'une source non fiable. Partagé par les copies du noyau
     # (`dataclasses.replace`, sous-agents). None = éteint (défaut) : aucun verdict ni texte de plus.
     provenance: Any = None
+    # Mémoire de caviardage par fil (`nokker/qa/redaction_memory.py`, PROVENANCE.md §11) : les valeurs sensibles VUES dans
+    # les résultats d'outils (forme de comparaison seulement, en mémoire, bornée) ; un appel qui en recolle les morceaux
+    # dans une adresse, une requête ou une commande réseau est refusé. Toujours active ; partagée par les sous-agents.
+    redaction_memory: Any = field(default_factory=lambda: _redaction_memory())
     # Dernier prompt rendu par fil (`prompt_text`), pour `LLMCall.reusable_tokens` ; borné aux fils récents.
     _last_prompts: OrderedDict = field(default_factory=OrderedDict, repr=False)
     _last_prompts_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     last_prompts_max: int = 256
+    # Dernier palier réellement servi par fil (`tier_effective` de GET /v1/threads/{id}) : en mémoire, borné, perdu au redémarrage.
+    _last_tiers: OrderedDict = field(default_factory=OrderedDict, repr=False)
+    _tier_unavailable: OrderedDict = field(default_factory=OrderedDict, repr=False)  # fil → raison du dernier palier forcé non servi
     # File par fil (docs/LOKKAL.md §7.4.9) : `run_turn` prend le verrou équitable du fil, quel que soit l'appelant (API,
     # Telegram, tour de fond, suite d'une décision, CLI, sous-agents). Le hub et l'exécuteur de cartes partagent ces
     # verrous (`BubbleHub.thread_lock`).
     turn_locks: TurnLocks = field(default_factory=TurnLocks, repr=False)
+    # Arrêts des fils (POST /v1/threads/{id}/cancel, client terminal ; nokker/core/stops.py) : générations vérifiées avant
+    # chaque appel modèle et chaque outil ; le tour finit sur « annulé », sans erreur d'amont. Partagés, comme les verrous,
+    # par les copies du noyau (sous-agents) : l'arrêt du parent vise ses enfants (`<fil>/sa-<id>`).
+    stops: StopBook = field(default_factory=StopBook, repr=False)
     # Plafond DUR de tours de SUITE consécutifs par fil sans message de la personne (tâche du téléphone, pas du bureau) : au-delà, le tour est refusé, journalisé, sans appel modèle. 0 = pas de plafond. Vu sur lokkal-test1 (12.11) : 85 tours
     # de suite enchaînés en 9 minutes, chacun posant une nouvelle carte. Un message de la personne remet le compte à zéro.
     follow_chain_max: int = 12
@@ -1280,6 +1482,14 @@ class Kernel:
     # Garde-fou contre les boucles d'outils de lecture (`core/tool_loop_guard.py`) : `local.tool_loop_guard` ; None = défaut
     # (note à 4 appels stagnants, suspension à 8), False = éteint, `Thresholds` = seuils choisis. Réglable par session.
     tool_loop_guard: Any = None
+    # Classe de données d'un tour (`core/data_class.py`, docs/DATA-CLASS.md) : `DataClassPolicy`, posée SEULEMENT quand un palier est
+    # restreint (`data_class.restricted_tiers` / `tiers.<nom>.admitted_class`). None (défaut, aujourd'hui partout) : aucun calcul,
+    # aucun marquage, aucun en-tête : les requêtes partent à l'octet près comme avant.
+    data_class: Any = None
+    # Classe du tour par fil (`standard` | `restricted`), posée à chaque appel modèle par `_class_gate`, lue par les appels d'outils MCP HTTP
+    # (`turn_class_of`) pour l'en-tête `x-nokker-turn-class`.
+    _turn_class: dict = field(default_factory=dict, repr=False)
+    _turn_rating: dict = field(default_factory=dict, repr=False)  # fil -> classe CALCULÉE par la porte au dernier appel (juge)
     # Pause / reprise / steer (`core/controls.py`) : partagés par les copies du noyau (`dataclasses.replace`).
     controls: TurnControls = field(default_factory=TurnControls, repr=False)
     # Steer et mention de reprise vus par le modèle (STEER_BLOCK, RESUME_NOTE) : éteints par défaut, tant que les
@@ -1349,6 +1559,13 @@ class Kernel:
                        reusable_tokens=reusable_tokens(previous, rendered, comp.usage.prompt),
                        **_call_id_of(comp), **_served_of(comp))
         turn.calls.append(call)
+        with self._last_prompts_lock:
+            self._last_tiers[turn.thread_id] = route.tier.value
+            self._last_tiers.move_to_end(turn.thread_id)
+            self._tier_unavailable.pop(turn.thread_id, None)  # un appel a servi : la raison précédente est périmée
+            while len(self._last_tiers) > self.last_prompts_max * 8:
+                self._last_tiers.popitem(last=False)
+        SERVED.record(route.tier.value, call.model_served)  # ligne « modèle » du bloc [Environnement] : dernier servi connu
         self._report_model_mismatch(turn, route.tier, call)
         # Réflexion de la dernière réponse SANS appel d'outil : `_seal_thinking` la range sur le message final du tour.
         msg = getattr(comp, "message", None)
@@ -1362,7 +1579,28 @@ class Kernel:
                     hashlib.sha256(turn.thread_id.encode()).hexdigest()[:8], turn.index, len(turn.calls) - 1,
                     route.tier.value, comp.model, u.prompt, u.completion,
                     u.cached if u.cached_reported else "?", comp.latency_s or 0.0, route_reason[:160])
+        self._log_call_extras(turn, assembled, u, call)
         return call
+
+    def _log_call_extras(self, turn: Turn, assembled, usage, call: LLMCall) -> None:
+        """Ligne SŒUR de `route :` (même clé `fil tour appel`) avec ce qui y manque, en nombres et hachages courts, jamais un contenu :
+        `raison` (jetons de réflexion), `premier_jeton_ms` (flux seulement, sinon ?), `prefixe_sha` / `prefixe_car` (préfixe stable : texte du
+        préfixe + schémas des outils du cœur, ce que couvre `assembled.prefix_sha256`), `reutilisable` (jetons du préfixe commun avec le
+        dernier prompt du fil), `tete_sha` (hachage de ce qui part RÉELLEMENT en tête : message système + outils déclarés, pour voir si le
+        début de l'invite change d'un appel à l'autre)."""
+        try:
+            stable = getattr(self.context, "stable_prefix", None)
+            car = len(stable()) if callable(stable) else -1
+            head = hashlib.sha256((str((assembled.messages or [{}])[0].get("content", "")) + "\x00"
+                                   + json.dumps(assembled.tools, sort_keys=False, default=str)).encode()).hexdigest()[:8]
+            logger.info("appel : fil=%s tour=%d appel=%d raison=%s premier_jeton_ms=%s prefixe_sha=%s prefixe_car=%d reutilisable=%s tete_sha=%s",
+                        _thread_tag(turn.thread_id), turn.index, len(turn.calls) - 1,
+                        usage.reasoning if usage.reasoning_reported else "?",
+                        turn.first_token_ms if turn.first_token_ms is not None else "?",
+                        (assembled.prefix_sha256 or "")[:8], car,
+                        call.reusable_tokens if call.reusable_tokens is not None else "?", head)
+        except Exception:  # noqa: BLE001 — un journal manqué ne casse jamais un tour
+            logger.debug("ligne appel : en échec", exc_info=True)
 
     def record_side_call(self, turn: Turn, tier: Tier, comp, reason: str, messages: list[dict],
                          side: str = "advisor", meta: dict[str, Any] | None = None) -> LLMCall:
@@ -1373,6 +1611,7 @@ class Kernel:
                        usage=comp.usage, latency_s=comp.latency_s, route_reason=reason, **_call_id_of(comp),
                        **_served_of(comp))
         turn.calls.append(call)
+        SERVED.record(tier.value, call.model_served)
         self._report_model_mismatch(turn, tier, call)
         try:
             self.ledger.record(turn.thread_id, turn.index, call)
@@ -1476,6 +1715,8 @@ class Kernel:
         why = _FORCED_WHY.get(rule, rule)
         if not reply and turn.failure is not None and turn.failure.get("code") == "quota_exceeded":
             reply = turn.failure["person_message"]  # quota atteint à la conclusion : la phrase de quota, sans escalade
+        elif reply and turn.failure is not None and turn.failure.get("code") in _CLASS_FAILURES:
+            pass  # refus de classe à la conclusion : la phrase de la personne telle quelle, ni relecture ni escalade
         elif not reply:
             turn.error = "max_calls"  # échec : ni conclusion ni escalade motivée
             if turn.failure is None:  # un amont en échec à la conclusion a déjà dit pourquoi (provider_error)
@@ -1491,6 +1732,42 @@ class Kernel:
             reply = self._final_review(turn, reply, why)
         turn.messages.append(Message(role="assistant", content=reply))
         return reply
+
+    def last_tier(self, thread_id: str) -> str | None:
+        """Dernier palier (`ship`, `deep`…) qui a servi un appel de ce fil depuis le démarrage, ou None."""
+        with self._last_prompts_lock:
+            return self._last_tiers.get(thread_id)
+
+    def tier_unavailable_reason(self, thread_id: str) -> str | None:
+        """Pourquoi le palier FORCÉ de ce fil n'a pas servi la dernière fois (`unavailable` : non servi ici ; `deep_cap` : plafond
+        Deep du jour ; `down` : panne d'amont ou quota), `None` si rien à signaler. En mémoire du noyau, vidée par un appel réussi."""
+        with self._last_prompts_lock:
+            return self._tier_unavailable.get(thread_id)
+
+    def _thread_tier_stop(self, turn: Turn, route: RouteDecision, failure: BaseException | None) -> str:
+        """Le palier choisi pour le fil ne sert pas ce tour : pose l'échec (`thread_tier_unavailable`), le verdict
+        `router:thread_tier` et rend le message de la personne. Aucun autre palier n'est essayé, rien n'est escaladé."""
+        reply = thread_tier_down_reply(route.tier.value, failure, blocked=route.blocked)
+        why = route.blocked or _short_error(failure)
+        with self._last_prompts_lock:
+            self._tier_unavailable[turn.thread_id] = {"deep_per_day": "deep_cap", "unavailable": "unavailable"}.get(route.blocked, "down")
+            self._tier_unavailable.move_to_end(turn.thread_id)
+            while len(self._tier_unavailable) > self.last_prompts_max * 8:
+                self._tier_unavailable.popitem(last=False)
+        turn.failure = {"code": "thread_tier_unavailable", "message": f"palier {route.tier.value} choisi pour le fil : {why}",
+                        "person_message": reply}
+        self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.DENY, layer=0,
+                                          rule="router:thread_tier", reason=turn.failure["message"])])
+        return reply
+
+    def _vault_failure(self, turn: Turn) -> str:
+        """Le coffre distant n'a pas été relu à l'échéance : le tour s'arrête avant tout envoi (`turn.failure`, code `vault_not_fresh`,
+        sans repli). Le message de la personne reste dans l'historique ; la phrase est celle de `person_texts.VAULT_UNAVAILABLE`."""
+        text = ptx.pick(ptx.VAULT_UNAVAILABLE, turn.lang or None)
+        turn.failure = {"code": "vault_not_fresh", "message": "coffre non relu à l'échéance : aucun appel au modèle", "person_message": text, "retry": True}
+        self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.DENY, layer=0, rule="vault:not_fresh",
+                                          reason="coffre distant non relu à l'échéance : rien n'est envoyé au modèle")])
+        return text
 
     def _quota_failure(self, turn: Turn, quota: dict[str, str | None]) -> str:
         """Pose l'échec « quota d'inférence atteint » du tour (`turn.failure` : code `quota_exceeded`, `retry_at` ISO UTC
@@ -1514,17 +1791,27 @@ class Kernel:
         manque dit clairement. La porte bascule s'applique comme dans la boucle : doute (REDO_DEEP) hors Deep → une
         relance en Deep ; refus → escalade avec le motif de la porte. Chaîne vide seulement si l'amont échoue ou ne rend
         rien (l'appelant escalade alors)."""
+        if route.forced and (route.blocked or route.tier not in self.providers):
+            return self._thread_tier_stop(turn, route, None)  # palier choisi pour le fil : pas d'autre palier pour conclure
         assembled = self.context.assemble(turn, history, recall, [], route.tier)
         route, assembled = self._fit_context(turn, route, assembled,
                                              lambda t: self.context.assemble(turn, history, recall, [], t))
         assembled.messages.append({"role": "user", "content": note or mt.pick(mt.WRAP_UP)})
         assembled.tools = []
+        gate_class, class_refusal = self._class_gate(turn, history, recall, route, assembled)
+        if class_refusal is not None:  # la classe a pu monter en cours de tour : pas d'appel de conclusion vers ce palier
+            return self._class_failure_text(turn, class_refusal)
         try:
-            comp, live = self._complete(self._provider_for(route.tier), assembled, route, thread_id, stream, turn)
+            comp, live = self._complete(self._provider_for(route.tier), assembled, route, thread_id, stream, turn,
+                                        gate_class=gate_class)
         except TurnCancelled:
             raise
         except Exception as e:  # noqa: BLE001 — l'appelant escalade
             logger.warning("appel de conclusion en échec", exc_info=True)
+            if self.data_class is not None and self.data_class.is_restricted(route.tier.value):
+                text = self._router_class_failure(turn, e)
+                if text is not None:
+                    return text
             quota = quota_reached(e)
             if quota is not None:
                 self._quota_failure(turn, quota)
@@ -1539,7 +1826,7 @@ class Kernel:
         verdicts = self.gates.switch(candidate, turn, route.tier)
         self._log_verdicts(turn, verdicts)
         decision = worst(verdicts)
-        if (decision is Decision.REDO_DEEP and route.tier is not Tier.DEEP and redo_allowed
+        if (decision is Decision.REDO_DEEP and route.tier is not Tier.DEEP and redo_allowed and not route.forced
                 and Tier.DEEP in self.providers and session_opts.escalation_allowed(thread_id)):
             if live is not None:
                 live.discard()  # la conclusion doutée ne reste pas à l'écran
@@ -1577,7 +1864,7 @@ class Kernel:
         return lang, recognized
 
     def resolve_lang_signal(self, thread_id: str, sender: str | None, explicit: str | None,
-                            text: str | None) -> tuple[str, bool, bool]:
+                            text: str | None, hint: str | None = None) -> tuple[str, bool, bool]:
         """(langue, reconnue, signal) : même langue que `resolve_lang` ; `signal` est faux seulement quand elle retombe sur le
         DÉFAUT du code (`fr`, ni requête, ni compte, ni message détecté, ni langue du fil, ni `NOKKER_LANG`)."""
         explicit = norm_lang(explicit) or request_lang()
@@ -1595,6 +1882,8 @@ class Kernel:
         if detected:
             return resolve_lang(detected=detected), True, True
         thread = norm_lang(self.thread_lang(thread_id))
+        if not thread and norm_lang(hint):  # indice du client (Telegram `language_code`) : repli, après le compte, le message et le fil
+            return resolve_lang(thread=hint), True, True
         installation = installation_lang()
         return resolve_lang(thread=thread, installation=installation), False, bool(thread or installation)
 
@@ -1616,11 +1905,11 @@ class Kernel:
                 signal = sig and again == explicit
         else:
             # Un tour de contrôle (btw, objectif, boucle) porte un texte écrit par le client : ni détecté ni mémorisé.
-            lang, recognized, signal = self.resolve_lang_signal(inp.thread_id, inp.sender, None, text)
+            lang, recognized, signal = self.resolve_lang_signal(inp.thread_id, inp.sender, None, text, inp.lang_hint)
             recognized = recognized and not inp.control
         if inp.lang != lang or inp.lang_recognized != recognized or inp.lang_signal != signal:
             inp = replace(inp, lang=lang, lang_recognized=recognized, lang_signal=signal)
-        with lang_scope(lang):
+        with lang_scope(lang), ui_scope(inp.ui_lang):
             return self._run_turn_serial(inp, stream)
 
     def _run_turn_serial(self, inp: TurnInput, stream: TurnStream | None = None) -> Turn:
@@ -1632,9 +1921,19 @@ class Kernel:
         attend sa fin, prend l'index suivant et voit son contexte."""
         from nokker.tools.scope import thread_scope
 
+        # Génération d'arrêt retenue à la DEMANDE du tour, avant d'attendre sa place : un arrêt posé pendant qu'il est en
+        # file le vise ; un arrêt d'avant sa demande, non.
+        held = self.stops.now()
         with self.turn_locks.get(inp.thread_id), thread_scope(inp.thread_id), ExitStack() as leases:  # outils offerts selon le fil
+            self.stops.begin(inp.thread_id, held)
             lease_token = _byok_leases.set(leases)  # emprunts BYOK du tour : rendus à la sortie, avant `leases.close()`
             leases.callback(_byok_leases.reset, lease_token)
+            # Garde de départ BYOK : un appel causé par ce tour (lui-même, sous-agent, titre, capture, juge) ne part plus
+            # sur la clé de la personne si le fil a été arrêté depuis `held` ou si le compte a été supprimé depuis (clé
+            # du locataire, posée par `account/delete.py` ; l'effacement d'une note, lui, n'arrête pas un tour).
+            erased, tenant = erasures.current(), current_tenant_or_none()
+            leases.enter_context(byok_halt_scope(
+                lambda: self.stops.stopped_since(inp.thread_id, held) or erasures.erased_since(erased, tenant)))
             if inp.control in FOLLOW_CONTROLS:
                 n = self._follow_chain.get(inp.thread_id, 0) + 1
                 self._follow_chain[inp.thread_id] = n
@@ -1758,7 +2057,11 @@ class Kernel:
         # Tour BYOK : hors du quota du Router, compté à part sous la garde de débit (`limits:byok_turns_per_day`).
         # Un modèle de fil servi par le compte relié (`own_key` faux) garde le quota du Router : pas une clé de la personne.
         byok_kw = {"byok": True} if byok_active() is not None and byok_active().own_key else {}
-        over = self.limits.check_turn(inp.sender, shared=shared, **byok_kw) if self.limits is not None else None
+        from nokker.tenancy import origin as origin_mod
+
+        turn_origin = origin_mod.from_channel(inp.channel, inp.control) or origin_mod.norm(inp.origin or origin_mod.PERSON)
+        origin_kw = {"origin": turn_origin} if turn_origin != origin_mod.PERSON else {}  # une personne : appel inchangé
+        over = self.limits.check_turn(inp.sender, shared=shared, **byok_kw, **origin_kw) if self.limits is not None else None
         if over is not None:
             return self._limited_turn(inp, checked, over)
         # 1 ter. Serveurs MCP INDISPENSABLES de la session (`mcp_required`) : l'un ne répond pas = le tour échoue ICI, avant le
@@ -1781,7 +2084,7 @@ class Kernel:
                                                                  self.recall_k)
         turn = Turn(thread_id=inp.thread_id, index=self.store.next_index(inp.thread_id), input=checked,
                     channel=inp.channel, sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
-                    lang_seen=(inp.lang or "") if inp.lang_recognized else "", surface=inp.surface,
+                    lang_seen=(inp.lang or "") if inp.lang_recognized else "", surface=inp.surface, origin=turn_origin,
                     at=float(self.turn_clock()))
         if self.questions is not None and not inp.control and checked.text.strip():
             self._close_question(inp.thread_id, checked.text)
@@ -1891,7 +2194,6 @@ class Kernel:
         dropped: list[Steer] = []
         self.controls.begin(inp.thread_id)
         try:
-            self._cancelled.discard(inp.thread_id)  # une annulation d'avant ce tour ne le vise pas
             self._keep_partial.discard(inp.thread_id)
             for call_index in range(cap):
                 state.call_index = call_index
@@ -1921,9 +2223,17 @@ class Kernel:
                 # 3. Palier pour CET appel.
                 route = self._choose_route(state)
                 state.current_tier = route.tier
-                assembled = self.context.assemble(turn, history, recall, loaded, route.tier)
-                route, assembled = self._fit_context(turn, route, assembled,
-                                                     lambda t: self.context.assemble(turn, history, recall, loaded, t))
+                if route.forced and (route.blocked or route.tier not in self.providers):
+                    # Palier choisi pour le fil, non servi ou refusé (plafond Deep) : le tour ne part pas ailleurs.
+                    reply = self._thread_tier_stop(turn, route, None)
+                    turn.messages.append(Message(role="assistant", content=reply))
+                    break
+                if self.data_class is not None and not turn.head:  # avant le 1er assemblage : l'en-tête du tour est ensuite figé
+                    recall = self._filter_recall(turn, recall, route)
+                with step_timer("assemble"):
+                    assembled = self.context.assemble(turn, history, recall, loaded, route.tier)
+                    route, assembled = self._fit_context(turn, route, assembled,
+                                                         lambda t: self.context.assemble(turn, history, recall, loaded, t))
                 state.current_tier = route.tier
                 relaunch_cap: int | None = None
                 if cheap_relaunch:  # relance après une coupure en réflexion : pour CET appel seulement
@@ -1942,6 +2252,7 @@ class Kernel:
                 comp = None
                 live: ScrubbedDeltas | None = None
                 failure: Exception | None = None
+                class_refusal: dict[str, Any] | None = None
                 for attempt_route in self._routes_with_fallback(route):
                     if attempt_route is not route:
                         # Palier demandé indisponible (vu en réel 19.10 : Deep → HTTP 502 du Router) : on retombe
@@ -1955,16 +2266,41 @@ class Kernel:
                         route = attempt_route
                         state.current_tier = route.tier
                         assembled = self.context.assemble(turn, history, recall, loaded, route.tier)
+                    # Classe de données (docs/DATA-CLASS.md) : palier restreint seulement ; sinon (None, None) et l'appel est inchangé.
+                    gate_class, class_refusal = self._class_gate(turn, history, recall, route, assembled)
+                    if class_refusal is not None:
+                        break  # aucun appel, aucun repli : le tour est refusé
                     try:
                         comp, live = self._complete(self._provider_for(route.tier), assembled, route, inp.thread_id,
-                                                    stream, turn, max_tokens_cap=relaunch_cap)
+                                                    stream, turn, max_tokens_cap=relaunch_cap, gate_class=gate_class)
                         break
                     except TurnCancelled:
                         raise  # l'utilisateur a annulé : ni repli de palier ni escalade
+                    except VaultNotFresh as e:
+                        failure = e
+                        break  # coffre distant non relu : RIEN n'est parti au modèle (l'erreur vient du caviardage, avant tout appel), aucun repli
                     except Exception as e:  # noqa: BLE001 — un amont indisponible n'est pas un bug du noyau
                         failure = e
                         if quota_reached(e) is not None:
                             break  # quota d'inférence atteint : pas une panne, aucun repli de palier (le même quota s'applique)
+                        if (self.data_class is not None and self.data_class.is_restricted(route.tier.value)
+                                and dcl.router_refusal(e) is not None):
+                            break  # refus du Router vers un palier restreint (classe, contexte, secret) : aucun repli
+                if comp is None and isinstance(failure, VaultNotFresh):
+                    reply = self._vault_failure(turn)
+                    turn.messages.append(Message(role="assistant", content=reply))
+                    break
+                if class_refusal is not None:
+                    text = self._class_failure_text(turn, class_refusal)
+                    turn.messages.append(Message(role="assistant", content=text))
+                    reply = text
+                    break
+                if comp is None and self.data_class is not None and self.data_class.is_restricted(route.tier.value):
+                    text = self._router_class_failure(turn, failure)
+                    if text is not None:
+                        turn.messages.append(Message(role="assistant", content=text))
+                        reply = text
+                        break
                 if comp is None and byok_active() is not None:
                     # BYOK : ni repli vers le Router ni escalade ; l'erreur du point d'accès du client, lisible.
                     name = byok_active().name
@@ -1978,6 +2314,11 @@ class Kernel:
                         reply = thread_model_down_reply(name, failure)
                     else:
                         reply = byok_down_reply(name, failure)
+                    turn.messages.append(Message(role="assistant", content=reply))
+                    break
+                if comp is None and route.forced:
+                    # Palier choisi pour le fil en panne (erreur, quota) : ni repli, ni escalade ; le choix est conservé.
+                    reply = self._thread_tier_stop(turn, route, failure)
                     turn.messages.append(Message(role="assistant", content=reply))
                     break
                 quota = quota_reached(failure) if comp is None else None
@@ -2009,7 +2350,8 @@ class Kernel:
                                                       rule="router:retried",
                                                       reason=f"{comp.attempts} tentative(s) palier "
                                                              f"{route.tier.value}")])
-                self._record_call(turn, assembled, comp, route, route.reason)
+                with step_timer("record_call"):
+                    self._record_call(turn, assembled, comp, route, route.reason)
                 msg = comp.message
 
                 if msg.tool_calls:
@@ -2024,19 +2366,26 @@ class Kernel:
                             turn.messages.append(Message(role="tool", content=mt.pick(mt.PENDING_SKIPPED), tool_call_id=tc.id, name=tc.name))
                             continue
                         # Point de contrôle avant chaque outil : une pause arrête ici, l'outil part à la reprise.
-                        resumed = self._pause_point(turn, "tool", tc.name) or resumed
-                        if inp.thread_id in self._cancelled:  # annulé : les appels restants ne partent pas
+                        with step_timer("pause_point"):
+                            resumed = self._pause_point(turn, "tool", tc.name) or resumed
+                        if self.cancel_requested(inp.thread_id):  # annulé : les appels restants ne partent pas
                             turn.messages.append(Message(role="tool", content=mt.pick(mt.CALL_CANCELLED),
                                                          tool_call_id=tc.id, name=tc.name))
                             continue
-                        self._observe("tool_call", turn, tc)
+                        with step_timer("observe_call"):
+                            self._observe("tool_call", turn, tc)
                         t0 = time.monotonic()
-                        result = self._tool_step(tc, turn, ctx, loaded, tool_result_cache, loop_guard)
+                        with step_timer("tool_step:" + tc.name):
+                            result = self._tool_step(tc, turn, ctx, loaded, tool_result_cache, loop_guard)
                         self._observe("tool_result", turn, tc, result, int((time.monotonic() - t0) * 1000))
+                        logger.info("outil : fil=%s tour=%d apres_appel=%d nom=%s ms=%d ok=%d", _thread_tag(turn.thread_id), turn.index,
+                                    len(turn.calls) - 1, safe_name(tc.name), int((time.monotonic() - t0) * 1000),
+                                    0 if (result.is_error or result.refused) else 1)
                         if result.images:
                             self._attach_tool_images(turn, result)
                         turn.messages.append(Message(role="tool", content=result.content + result.loop_note,
-                                                     tool_call_id=tc.id, name=tc.name))
+                                                     tool_call_id=tc.id, name=tc.name,
+                                                     data_class=self._label_of(result)))
                         if result.is_error or result.refused:
                             failed_call_ids.add(tc.id)
                         if chain is not None:
@@ -2174,7 +2523,7 @@ class Kernel:
                 verdicts = self.gates.switch(candidate, turn, route.tier)
                 self._log_verdicts(turn, verdicts)
                 decision = worst(verdicts)
-                if (decision is Decision.REDO_DEEP and route.tier is not Tier.DEEP
+                if (decision is Decision.REDO_DEEP and route.tier is not Tier.DEEP and not route.forced
                         and session_opts.escalation_allowed(turn.thread_id)):  # `escalate: false` : pas de relance en Deep
                     # Relance : la réponse candidate n'entre PAS dans l'historique (préfixe et cache intacts).
                     if live is not None:
@@ -2275,6 +2624,9 @@ class Kernel:
         try:
             notice = self.limits.notice(inp.sender, shared=shared) \
                 if self.limits is not None and not byok_kw else None
+            if notice is None and self.limits is not None and not byok_kw and not shared and turn_origin == origin_mod.PERSON \
+                    and hasattr(self.limits, "usage_notice"):
+                notice = self.limits.usage_notice(inp.sender, turn.lang or None)  # 80 % : à la personne seulement, une fois par fenêtre
             if household_ticket is not None and notice is None:
                 notice = self.household.notice(household_ticket)  # foyer en mode soft : quota passé, une fois
         except Exception:  # noqa: BLE001 — un avertissement manqué ne casse jamais le tour
@@ -2507,14 +2859,181 @@ class Kernel:
             logger.warning("noms d'outils du tour illisibles", exc_info=True)
         return names, bool(names & tool_name_scrub.CODE_TOOLS)
 
+    # ───────── classe de données d'un tour (docs/DATA-CLASS.md) ─────────
+
+    def _rate_result(self, tc: ToolCall, spec: Any, original: ToolResult, redacted: ToolResult) -> str | None:
+        """Classe du résultat d'un outil exécuté, posée sur le message à sa naissance. None sans politique active. Un secret trouvé
+        (poignée ajoutée par le caviardage, ou outil à effet SECRET) classe le résultat `confidential` EN PLUS de le caviarder."""
+        pol = self.data_class
+        if pol is None:
+            return None
+        try:
+            fresh = set(redacted.secret_handles) - set(original.secret_handles)
+            return pol.tool_result(tc.name, getattr(spec, "source", None), tc.arguments, redacted.content or "",
+                                   secret=bool(fresh), effect_secret=spec is not None and spec.effect is Effect.SECRET).encode()
+        except Exception:  # noqa: BLE001 — classe incalculable : confidentielle (échec fermé)
+            logger.warning("classe de données : résultat d'outil non classé", exc_info=True)
+            return dcl.conf(dcl.OTHER).encode()
+
+    def _label_of(self, result: ToolResult) -> str | None:
+        """Étiquette du message `tool` d'un résultat. Un résultat sans classe, avec une politique active, est écrit par le noyau
+        (refus, attente : aucune donnée d'une source) : standard sauf marqueur dans son texte."""
+        pol = self.data_class
+        if pol is None:
+            return None
+        if result.data_class is not None:
+            return result.data_class
+        try:
+            return pol.text(result.content or "").encode()
+        except Exception:  # noqa: BLE001
+            return dcl.conf(dcl.OTHER).encode()
+
+    def _episode_ratings(self, turn: Turn, assembled) -> list[dcl.Rating]:
+        """Classe des épisodes et jours résumés DANS la requête (le rendu nomme leurs identifiants) : max de ce qu'ils résument."""
+        mgr = getattr(self.context, "manager", None)
+        pol = self.data_class
+        if mgr is None or pol is None:
+            return []
+        texts = [m["content"] for m in assembled.messages if isinstance(m, dict) and isinstance(m.get("content"), str)]
+        out: list[dcl.Rating] = []
+        days: dict[str, Any] | None = None
+        for ident in sorted(pol.episode_ids(texts)):
+            ids = [ident]
+            if ident.startswith("dy_"):
+                days = days if days is not None else {d.id: d for d in mgr.episodes.list_days(turn.thread_id)}
+                ids = list(days[ident].episode_ids) if ident in days else []
+            for eid in ids:
+                ep = mgr.episodes.get(eid)
+                if ep is not None:
+                    out.append(pol.episode(ep, mgr.episode_turns(ep), self.tools.spec))
+        return out
+
+    def _class_gate(self, turn: Turn, history: list, recall: list, route: RouteDecision, assembled
+                    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Porte de classe AVANT un appel modèle : `(classe à envoyer en X-Gate-Class, refus)`. `(None, None)` : palier non restreint
+        (aucun calcul, requête inchangée). Palier restreint : la classe est CALCULÉE à chaque appel (elle peut monter en cours de
+        tour) ; `confidential` (ou incalculable, ou palier qui ne sait pas porter l'en-tête) = refus `{code, text, labels}`, AUCUN
+        appel, aucun repli, le choix de la personne est gardé. Événement `turn.class` et verdict au ledger : jamais de contenu."""
+        pol = self.data_class
+        if pol is None:
+            return None, None
+        restricted = pol.is_restricted(route.tier.value)
+        self._turn_class[turn.thread_id] = "restricted" if restricted else "standard"  # AVANT le calcul : une panne reste `restricted`
+        if len(self._turn_class) > 5000:
+            self._turn_class.pop(next(iter(self._turn_class)), None)
+        if not restricted:
+            return None, None
+        computed = True
+        try:
+            rating = pol.call_rating(turn, history, recall, self.tools.spec,
+                                     replay_recall=not getattr(self.context, "strip_past_recall", True),
+                                     episodes=self._episode_ratings(turn, assembled))
+            provider = self._provider_for(route.tier)
+            if not accepts_on_delta(provider, "gate_class"):
+                computed, rating = False, dcl.conf(dcl.OTHER)  # palier qui ne sait pas dire sa classe au Router : pas d'appel
+        except Exception:  # noqa: BLE001 — incalculable : confidentiel, aucun appel
+            logger.warning("classe de données : calcul impossible, tour traité comme confidentiel", exc_info=True)
+            computed, rating = False, dcl.conf(dcl.OTHER)
+        refused = rating.confidential
+        self._turn_rating[turn.thread_id] = rating.cls
+        if len(self._turn_rating) > 5000:
+            self._turn_rating.pop(next(iter(self._turn_rating)), None)
+        self._observe_opt("turn_class", turn, {"tier": route.tier.value, "class": rating.cls,
+                                               "labels": list(rating.labels), "refused": refused})
+        reason = (f"classe {rating.cls}" + (f" ({', '.join(rating.labels)})" if rating.labels else "")
+                  + f" vers le palier restreint {route.tier.value}")
+        self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.DENY if refused else Decision.ALLOW, layer=0,
+                                          rule="data_class:refused" if refused else "data_class:standard", reason=reason)])
+        if not refused:
+            return rating.cls, None
+        text = dct.refused(rating.labels, turn.lang or None) if computed else ptx.pick(dct.UNCOMPUTED, turn.lang or None)
+        return None, {"code": "data_class_refused", "text": text, "labels": list(rating.labels), "message": reason}
+
+    def _class_failure(self, turn: Turn, code: str, table: dict[str, str], rule: str, reason: str) -> str:
+        """Échec d'un tour refusé pour sa classe (kernel ou Router) : phrase de la personne, `turn.failure` sans repli (`retry: False`),
+        verdict au ledger. Rend la phrase."""
+        text = ptx.pick(table, turn.lang or None)
+        turn.failure = {"code": code, "message": reason, "person_message": text, "retry": False}
+        self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.DENY, layer=0, rule=rule, reason=reason)])
+        return text
+
+    def _filter_recall(self, turn: Turn, recall: list, route: RouteDecision) -> list:
+        """Palier restreint (`data_class.filter_recall`) : les notes du rappel hors liste d'autorisation ou portant un marqueur sont
+        RETIRÉES avant l'assemblage et le calcul de classe ; le tour continue avec le reste. Avis visible (`turn.notice`, événement
+        `turn.recall_filtered`) : un nombre, jamais un extrait ni un nom de note. Ni le message, ni l'historique, ni les résultats
+        d'outils ne sont filtrés ni réécrits : s'ils sont confidentiels, la porte refuse le tour."""
+        pol = self.data_class
+        if pol is None or not recall or not pol.is_restricted(route.tier.value):
+            return recall
+        try:
+            kept, removed = pol.filter_recall_items(recall)
+        except Exception:  # noqa: BLE001 — filtre en panne : rien n'est retiré, la porte tranchera (échec fermé)
+            logger.warning("classe de données : filtre du rappel en échec", exc_info=True)
+            return recall
+        if removed:
+            text = dct.recall_notice(removed, turn.lang or None)
+            turn.notice = f"{turn.notice} · {text}" if turn.notice else text
+            self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.ALLOW, layer=0, rule="data_class:recall_filtered",
+                                              reason=f"{removed} note(s) du rappel retirée(s) pour le palier restreint {route.tier.value}")])
+            self._observe_opt("recall_filtered", turn, {"count": removed, "notice": text})
+        return kept
+
+    def turn_class_of(self, thread_id: str) -> str:
+        """Classe du tour courant du fil pour les serveurs d'outils : `standard` quand le garde-fou est inerte (aucun palier restreint) ;
+        sinon celle posée par la porte avant le dernier appel modèle (`restricted` si ce palier est restreint) ; `restricted` si la
+        porte n'a pas tourné ou n'a pas pu calculer (échec fermé). Un sous-agent `<fil>/sa-…` lit celle de son fil."""
+        if self.data_class is None:
+            return "standard"
+        key = thread_id
+        while key not in self._turn_class and "/sa-" in key:
+            key = key.rsplit("/sa-", 1)[0]
+        return self._turn_class.get(key) or "restricted"
+
+    def voice_class_of(self, thread_id: str) -> str:
+        """Classe d'un fil pour ce qui part chez un fournisseur de VOIX (garde `nokker/voice/class_gate.py`) : `standard` quand le
+        garde-fou est inerte, ou quand le dernier tour du fil est allé vers un palier non restreint sans classe confidentielle ;
+        `restricted` (palier restreint, ou fil sans classe connue : échec fermé) ; `confidential`. Seul `standard` laisse partir un texte."""
+        if self.data_class is None:
+            return dcl.STANDARD
+        try:
+            if self.turn_class_of(thread_id) != "standard":
+                return "restricted"
+            key = thread_id
+            while key not in self._turn_class and "/sa-" in key:
+                key = key.rsplit("/sa-", 1)[0]
+            return dcl.CONFIDENTIAL if self._turn_rating.get(key) == dcl.CONFIDENTIAL else dcl.STANDARD
+        except Exception:  # noqa: BLE001 — incalculable : confidentiel
+            return dcl.CONFIDENTIAL
+
+    def _class_failure_text(self, turn: Turn, refusal: dict[str, Any]) -> str:
+        """Pose l'échec d'un tour refusé par la porte de classe du noyau et rend la phrase de la personne (déjà écrite)."""
+        turn.failure = {"code": refusal["code"], "message": refusal["message"], "person_message": refusal["text"],
+                        "retry": False}
+        return refusal["text"]
+
+    def _router_class_failure(self, turn: Turn, failure: BaseException | None) -> str | None:
+        """Le Router a refusé un appel vers un palier restreint (403 classe, 413 contexte hors tarif, 400 secret) : phrase de la
+        personne, sans repli, sans escalade. None si l'échec n'est pas l'un d'eux."""
+        kind = dcl.router_refusal(failure)
+        if kind is None:
+            return None
+        table, code = {dcl.ROUTER_DATA_CLASS: (dct.ROUTER_REFUSED, "data_class_refused"),
+                       dcl.ROUTER_CONTEXT: (dct.CONTEXT_TIER, "context_tier_unpriced"),
+                       dcl.ROUTER_SECRET: (dct.SECRET_BLOCKED, "secret_blocked")}[kind]
+        return self._class_failure(turn, code, table, f"router:{code}", f"le Router refuse l'appel ({code}, "
+                                   f"HTTP {_status_of(failure) or '?'}) : aucun repli")
+
     def _tool_step(self, tc: ToolCall, turn: Turn, ctx: ToolContext, loaded: list[ToolSpec],
                    seen: dict[tuple[str, str], ToolResult] | None = None,
                    guard: ToolLoopGuard | None = None) -> ToolResult:
         if tc.name in MEMORY_TOOLS:
-            done = sum(1 for m in turn.messages for c in m.tool_calls if c.name in MEMORY_TOOLS and c.id != tc.id)
-            if done >= self.memory_calls_per_turn:
+            # Budget : seuls les appels déjà SERVIS comptent. L'ancien compte lisait `turn.messages`, où l'assistant pose TOUT le
+            # lot avant son premier appel : un lot de 4 sous un budget de 3 voyait 3 « autres » appels chacun et était refusé en
+            # entier (0 note lue). Le refus ne porte plus que sur l'excédent, dans l'ordre du lot.
+            if turn.memory_served >= self.memory_calls_per_turn:
                 return ToolResult(call_id=tc.id, name=tc.name, content=(
                     mt.pick(mt.MEMORY_BUDGET).format(n=self.memory_calls_per_turn)))
+            turn.memory_served += 1
         if tc.name == FIND_TOOL:
             found = self.tools.find(str(tc.arguments.get("query", "")))
             known = {s.name for s in loaded}
@@ -2570,27 +3089,42 @@ class Kernel:
             again = ToolResult(call_id=tc.id, name=tc.name,
                                content=cached.content + mt.pick(mt.ALREADY_CALLED),
                                is_error=cached.is_error, reservoir_id=cached.reservoir_id,
-                               secret_handles=cached.secret_handles)
+                               secret_handles=cached.secret_handles, data_class=cached.data_class)
             return self._loop_guard_note(loop_guard, turn, tc, again, cached.content)
 
-        verdicts = self.gates.action(tc, spec, turn)
+        with step_timer("gates"):
+            verdicts = self.gates.action(tc, spec, turn)
         if self.provenance is not None:  # en tête : sa règle est celle que nomme la carte ou le refus
-            verdicts = self.provenance.check(tc, spec, turn) + verdicts
-        self._log_verdicts(turn, verdicts)
+            with step_timer("provenance"):
+                verdicts = self.provenance.check(tc, spec, turn) + verdicts
+        with step_timer("secret_memory"):
+            verdicts = self._secret_memory_verdicts(tc, turn) + verdicts  # secret recollé : refus, sa règle en tête
+        with step_timer("log_verdicts"):
+            self._log_verdicts(turn, verdicts)
         decision = worst(verdicts)
         if decision is Decision.ALLOW:
-            result = self.tools.call(tc.name, tc.arguments, ctx)
+            with step_timer("tool_call:" + tc.name):
+                result = self.tools.call(tc.name, tc.arguments, ctx)
             result.call_id = tc.id
             # Caviardage AVANT le contexte et le store : la garantie ne dépend ni du modèle ni de la source d'outils.
-            redacted = self.invariants.redact_result(result, spec)
+            with step_timer("redact_result"):
+                redacted = self.invariants.redact_result(result, spec)
+            with step_timer("learn_rate"):
+                self._learn_secrets(turn, tc, spec, result, redacted)
+                redacted.data_class = self._rate_result(tc, spec, result, redacted)  # classe relevée AU MOMENT du résultat
             if self.provenance is not None:
-                self.provenance.record(turn, tc, spec, redacted)
+                with step_timer("provenance_record"):
+                    self.provenance.record(turn, tc, spec, redacted)
             # Producteurs de bulles : le résultat CAVIARDÉ mais complet — `admit_result` peut le ranger au
             # réservoir et n'en garder qu'un extrait (vu sur le canari 18.10 : web_search sans bulle).
-            suffix = self._observe("tool_executed", turn, tc, spec, redacted)
+            with step_timer("observe_executed"):
+                suffix = self._observe("tool_executed", turn, tc, spec, redacted)
             admit_in = getattr(self.context, "admit_result_in", None)
-            admitted = (admit_in(turn.thread_id, turn.index, redacted) if admit_in is not None
-                        else self.context.admit_result(redacted))
+            with step_timer("admit_result"):
+                admitted = (admit_in(turn.thread_id, turn.index, redacted) if admit_in is not None
+                            else self.context.admit_result(redacted))
+            if admitted.data_class is None:
+                admitted.data_class = redacted.data_class
             if suffix:
                 admitted.content = admitted.content + str(suffix)
             if effect is Effect.READ and cache_key is not None:
@@ -2652,7 +3186,7 @@ class Kernel:
         if self.approval_wait_s <= 0 or self.approval_inline is None:
             return None
         try:
-            out = self.approval_inline(approval, self.approval_wait_s, lambda: turn.thread_id in self._cancelled)
+            out = self.approval_inline(approval, self.approval_wait_s, lambda: self.cancel_requested(turn.thread_id))
         except Exception:  # une attente qui plante laisse la carte au chemin habituel
             logger.warning("attente de la décision de la carte en échec", exc_info=True)
             return None
@@ -2767,8 +3301,8 @@ class Kernel:
     def _routes_with_fallback(self, route: RouteDecision) -> list[RouteDecision]:
         """Le palier choisi, puis Ship en repli s'il est différent et configuré (jamais l'inverse : Ship est le
         plancher, son indisponibilité escalade). Tour BYOK : un seul point d'accès, aucun repli."""
-        if route.tier is Tier.SHIP or Tier.SHIP not in self.providers or byok_active() is not None:
-            return [route]
+        if route.tier is Tier.SHIP or Tier.SHIP not in self.providers or byok_active() is not None or route.forced:
+            return [route]  # palier choisi pour le fil : aucun autre palier ne répond à sa place
         return [route, RouteDecision(tier=Tier.SHIP, reasoning=route.reasoning,
                                      reason=f"repli : {route.tier.value} indisponible")]
 
@@ -2788,15 +3322,22 @@ class Kernel:
                                                   reason=f"sonde de vision {getattr(provider, 'model', '?')} : "
                                                          f"{'oui' if vision else 'non'} ({probe.last_reason})")])
         # Images non lues signalées pour CE tour seulement ; celles des tours d'avant sont délestées en une ligne.
+        unread: dict[str, int] = {}
         messages, skipped = materialize(assembled.messages, vision=vision, blobs=self.images, thread_id=thread_id,
-                                        current_turn=turn.index if turn is not None else None)
-        if skipped and turn is not None and not any(v.rule == "images:not_read" for v in turn.verdicts):
-            self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.ALLOW, layer=0,
-                                              rule="images:not_read",
-                                              reason=f"{skipped} image(s) non envoyée(s) : modèle sans vision "
-                                                     f"({getattr(provider, 'model', '?')})")])
+                                        current_turn=turn.index if turn is not None else None, unread=unread)
+        # Un événement PAR raison, avec son propre compte (le texte de la personne dit « une image » / « N images » pour UNE raison) ;
+        # chacun une seule fois par tour (même garde que `images:not_read`).
+        for reason, n in sorted(unread.items()):
+            rule = "images:not_read" if reason == "no_vision" else f"images:{reason}"
+            if turn is None or any(v.rule == rule for v in turn.verdicts):
+                continue
+            why = {"no_vision": f"modèle sans vision ({getattr(provider, 'model', '?')})",
+                   "too_small": "trop petite pour être lue (les deux côtés sous 32 px)",
+                   "unreadable": "en-tête illisible"}.get(reason, reason)
+            self._log_verdicts(turn, [Verdict(gate=Gate.SWITCH, decision=Decision.ALLOW, layer=0, rule=rule,
+                                              reason=f"{n} image(s) non envoyée(s) : {why}")])
             if self.observer is not None and hasattr(self.observer, "attachment_skipped"):
-                self._observe("attachment_skipped", turn, skipped, "no_vision")
+                self._observe("attachment_skipped", turn, n, reason)
         # Filet du fil (lot fix-batch-1) : coffre + motifs forts sur TOUT ce qui part, y compris les blocs qui n'ont pas
         # de porte à eux (plan, mémoire de projet, profil, arguments d'outils rejoués). Un amont qui refuse un secret
         # (Router : `400 secret_detected`) casserait le tour entier ; un texte sans secret part à l'identique.
@@ -2839,34 +3380,62 @@ class Kernel:
             logger.warning("nina ombre : en échec", exc_info=True)
 
     def _complete(self, provider: Provider, assembled, route: RouteDecision, thread_id: str,
-                  stream: TurnStream | None, turn: Turn | None = None, max_tokens_cap: int | None = None):
+                  stream: TurnStream | None, turn: Turn | None = None, max_tokens_cap: int | None = None,
+                  gate_class: str | None = None):
         """Un appel modèle (en streaming si le client l'a demandé et que le provider sait le faire). Un flux
         coupé APRÈS le premier morceau (`StreamInterrupted`, vu en réel 19.10) : reset du client puis UN rejeu
         sans streaming. Toute autre erreur remonte (repli de palier ou escalade chez l'appelant)."""
         messages = self._wire_messages(provider, assembled, thread_id, turn)
+        t_send = time.perf_counter()
+        if turn is not None:
+            turn.first_token_ms = None  # hors flux : `?` au journal
         live = None
         tools_live: LiveToolInputs | None = None
         kwargs = {}
+        # Morceaux sur le bus (`turn.chunk`, `turn.thinking`, docs/CLIENT-API.md) : drapeau `bus_chunks`, observateur qui sait en
+        # fournir un. Le même `ScrubbedDeltas` nourrit le client et le bus.
+        bus = self._observe("turn_stream", turn) if (self.bus_chunks and turn is not None and self.observer is not None
+                                                      and hasattr(self.observer, "turn_stream")) else None
+        call_stream: _CallStream | None = None
+        if bus is not None or (self.thinking_signal and stream is not None and callable(getattr(stream, "thinking", None))):
+            call_stream = _CallStream(stream, bus, len(turn.calls) if turn is not None else 0, self.thinking_signal)
+            stream = call_stream
         if stream is not None and accepts_on_delta(provider):
             # Retenue : base + début de secret connu en fin de texte (`secret_tail`), au lieu de 2 × le plus long secret.
             live = ScrubbedDeltas(self.invariants.scrub_output, stream, DEFAULT_HOLDBACK,
                                   known=getattr(self.invariants, "known", None))
-            kwargs["on_delta"] = self._cancellable(live.feed, thread_id)
+            kwargs["on_delta"] = self._cancellable(_first_token(turn, t_send, live.feed), thread_id)
             tools_live = self._live_tool_inputs(provider, assembled, turn)
             if tools_live is not None:
-                kwargs["on_tool_delta"] = self._cancellable(tools_live.feed, thread_id)
+                kwargs["on_tool_delta"] = self._cancellable(_first_token(turn, t_send, tools_live.feed), thread_id)
             think_sink = getattr(stream, "reasoning", None) if self.reasoning_stream else None
+            # Drapeau `host_reasoning_stream` éteint : l'amont n'est PAS écouté sur ce canal (contrat de sûreté) ; « réfléchit… » part à
+            # l'envoi de l'appel et n'a pas besoin de la réflexion.
             if callable(think_sink) and accepts_on_delta(provider, "on_reasoning_delta"):
-                # Réflexion en direct : même caviardage avec retenue que la réponse, vers un champ séparé du flux.
-                think_live = ScrubbedDeltas(self.invariants.scrub_output,
-                                            _ReasoningSink(think_sink, len(turn.calls) if turn is not None else 0),
-                                            DEFAULT_HOLDBACK, known=getattr(self.invariants, "known", None))
-                kwargs["on_reasoning_delta"] = self._cancellable(think_live.feed, thread_id)
+                feeders: list[Callable[[str], None]] = []
+                if callable(think_sink):
+                    # Réflexion en direct : même caviardage avec retenue que la réponse, vers un champ séparé du flux.
+                    think_live = ScrubbedDeltas(self.invariants.scrub_output,
+                                                _ReasoningSink(think_sink, len(turn.calls) if turn is not None else 0),
+                                                DEFAULT_HOLDBACK, known=getattr(self.invariants, "known", None))
+                    feeders.append(think_live.feed)
+
+                def _on_reasoning(piece: str) -> None:
+                    for feed in feeders:
+                        feed(piece)
+
+                kwargs["on_reasoning_delta"] = self._cancellable(_on_reasoning, thread_id)
+        if gate_class is not None:  # palier restreint : la classe CALCULÉE, jamais un défaut (docs/DATA-CLASS.md)
+            kwargs["gate_class"] = gate_class
         cap = self._loop_max_tokens(provider)
         budget: dict[str, Any] = {"max_tokens": cap} if cap else {}
         if max_tokens_cap:  # relance après une coupure en réflexion : plafond bas, même pour un palier à `max_tokens` fixé
             own = getattr(provider, "max_tokens", None) if getattr(provider, "max_tokens_pinned", False) else cap
             budget["max_tokens"] = min(int(own), max_tokens_cap) if isinstance(own, int) and own else max_tokens_cap
+        if (self.atelier_live is not None and not getattr(provider, "max_tokens_pinned", False)
+                and any((t.get("function") or {}).get("name") in NESTED_FILES_TOOLS for t in assembled.tools or ()
+                        if isinstance(t, dict))):
+            budget["max_tokens"] = max(int(budget.get("max_tokens") or 0), self.atelier_min_tokens)
         if accepts_on_delta(provider, "stable_prefix"):
             # Provider qui pose lui-même ses points de cache (format anthropic) : le préfixe stable du Context Engine
             # lui est désigné. Aucun autre provider ne déclare ce mot-clé : leurs appels ne changent pas.
@@ -2880,20 +3449,34 @@ class Kernel:
         # Fork (`context/fork.py`) : l'enfant garde l'affinité de cache du fil parent ; sinon, le fil.
         session = getattr(self.context, "session_key", None)
         session = session if isinstance(session, str) and session else thread_id
+        if call_stream is not None and "on_delta" in kwargs:
+            # « réfléchit… » part à l'ENVOI de l'appel : la personne le voit tout de suite, sans attendre le premier jeton de
+            # réflexion de l'amont (~1 s). Rien d'autre que l'état ne sort (docs/CLIENT-API.md) ; `end` suit le premier texte visible.
+            call_stream.thinking_start()
         try:
-            comp = provider.complete(messages, assembled.tools, reasoning=route.reasoning,
-                                     session_key=session, **budget, **kwargs)
+            with current_turn(session, turn.index if turn is not None else 0, getattr(turn, "origin", "")):
+                comp = provider.complete(messages, assembled.tools, reasoning=route.reasoning,
+                                         session_key=session, **budget, **kwargs)
+            if call_stream is not None:
+                call_stream.call_end()
         except StreamInterrupted as e:
             logger.warning("flux amont interrompu (%s) : rejeu sans streaming", e)
             if live is not None:
                 live.discard()
             if tools_live is not None:
                 tools_live.discard()
-            comp = provider.complete(messages, assembled.tools, reasoning=route.reasoning,
-                                     session_key=session, **budget)
+            try:
+                with current_turn(session, turn.index if turn is not None else 0, getattr(turn, "origin", "")):
+                    comp = provider.complete(messages, assembled.tools, reasoning=route.reasoning,
+                                             session_key=session, **budget)
+            finally:
+                if call_stream is not None:
+                    call_stream.call_end()
             self._expose_reasoning(turn, comp, stream)
             return comp, None
         except Exception as e:
+            if call_stream is not None:
+                call_stream.call_end()
             if isinstance(e, TurnCancelled) and live is not None:
                 e.partial = live.emitted  # déjà streamé et caviardé : gardé si l'hôte l'a demandé (`keep_partial`)
             if live is not None:
@@ -2902,7 +3485,7 @@ class Kernel:
                 tools_live.discard()
             raise
         if tools_live is not None:
-            tools_live.finish()  # arguments complets : la retenue du caviardage sort (le texte caviardé en entier)
+            tools_live.finish(length=getattr(comp, "finish_reason", None) == "length")  # arguments complets : la retenue du caviardage sort (le texte caviardé en entier)
         self._expose_reasoning(turn, comp, stream)
         self._shadow(turn, route, messages, assembled.tools, comp)
         self._calibrate_tokens(route, messages, assembled.tools, comp)
@@ -2949,10 +3532,10 @@ class Kernel:
     def _cancellable(self, feed: Callable[..., None], thread_id: str) -> Callable[..., None]:
         """Relais d'un morceau en flux qui vérifie l'annulation AVANT de le remettre (D6) : annulé, il lève
         `TurnCancelled`, ce qui coupe le flux de l'amont au prochain morceau (texte ou arguments d'outil)."""
-        cancelled = self._cancelled
+        requested = self.stops.requested
 
         def fed(*args: Any) -> None:
-            if thread_id in cancelled:
+            if requested(thread_id):
                 raise TurnCancelled(thread_id)
             feed(*args)
 
@@ -2962,13 +3545,19 @@ class Kernel:
         """Écriture en direct (X22, docs/BUBBLES.md §6) : seulement pour un tour streamé, un provider qui remet les
         arguments d'outils au fil de l'eau, un appel qui propose des outils, et un observateur qui publie
         `tool.input.delta`. Le texte passe par le caviardage avec retenue, comme la réponse."""
-        if (turn is None or self.observer is None or not assembled.tools
-                or not hasattr(self.observer, "tool_input_delta")
+        has_observer = self.observer is not None and hasattr(self.observer, "tool_input_delta")
+        if (turn is None or not assembled.tools or not (has_observer or self.atelier_live is not None)
                 or not accepts_on_delta(provider, "on_tool_delta")):
             return None
 
         def emit(data: dict) -> None:
-            self._observe("tool_input_delta", turn, data)
+            if data.get("name") in NESTED_FILES_TOOLS:  # code d'un script de l'Atelier : `task.code`, jamais `tool.input.delta`
+                hook = self.atelier_live
+                if hook is not None:
+                    hook(turn.thread_id, turn.sender, turn.index, data)
+                return
+            if has_observer:
+                self._observe("tool_input_delta", turn, data)
 
         return LiveToolInputs(self.invariants.scrub_output, emit, holdback_for(self.invariants))
 

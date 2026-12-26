@@ -119,7 +119,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"
@@ -173,7 +173,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"
@@ -206,7 +206,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"
@@ -261,29 +261,25 @@
         "type": "string"
        },
        "type": {
-        "type": "string",
-        "enum": [
-         "textbox",
-         "checkbox",
-         "radio",
-         "combobox",
-         "slider"
-        ]
+        "type": "string"
        },
        "ref": {
         "type": "string",
-        "pattern": "^e\\d+$"
+        "pattern": "^(f\\d+)?e\\d+$"
        },
        "value": {
         "type": [
          "string",
          "boolean",
-         "number"
-        ]
+         "number",
+         "array"
+        ],
+        "items": {
+         "type": "string"
+        }
        }
       },
       "required": [
-       "type",
        "ref",
        "value"
       ],
@@ -343,7 +339,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"
@@ -381,7 +377,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "direction": {
      "type": "string",
@@ -426,7 +422,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "maxChars": {
      "type": "integer",
@@ -452,7 +448,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"
@@ -583,7 +579,7 @@
     },
     "startRef": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "endRef": {
      "$ref": "#/properties/startRef"
@@ -624,7 +620,7 @@
     },
     "ref": {
      "type": "string",
-     "pattern": "^e\\d+$"
+     "pattern": "^(f\\d+)?e\\d+$"
     },
     "element": {
      "type": "string"

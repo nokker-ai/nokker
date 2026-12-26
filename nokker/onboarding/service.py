@@ -18,6 +18,7 @@ from typing import Any
 
 from nokker.approvals.base import BaseApprovals
 from nokker.approvals.crypto import load_p256_public_key_spki
+from nokker.approvals.rule_labels import request_lang
 from nokker.onboarding import terms
 from nokker.tenancy.context import tenant_scope
 from nokker.onboarding.acceptances import Acceptances
@@ -53,6 +54,9 @@ class Onboarding:
     # Coupon bêta par compte (C16) : attributions du service billing, lues au moment de la création du compte (le
     # service billing peut être monté après l'onboarding). None ou rend None : l'éligibilité n'est pas posée.
     beta_grants: Callable[[], Any] | None = None
+    # Foyer (`household_http.service`, posé par `serve` : le service est monté après l'onboarding) : un invité sans compte qui s'inscrit par le lien
+    # d'une invitation au foyer y entre dans le même geste (`inv["household_invite_id"]`, fourni par front1). None : l'acceptation reste manuelle.
+    household: Callable[[], Any] | None = None
 
     def invitation(self, token: str) -> dict[str, Any]:
         """Lecture seule pour l'écran d'accueil : `{valid, lang, prenom}` — ne consomme rien."""
@@ -98,7 +102,10 @@ class Onboarding:
                 ip: str | None, training_consent: bool = False) -> dict[str, str]:
         invitation_id = str(inv["invitation_id"])
         try:
-            account = self.tenancy.create_account(inv["email"], inv["lang"] or lang, invitation_id)
+            # Langue du compte à sa création : celle de l'invitation (choisie par l'opérateur), sinon la langue DE LA REQUÊTE de
+            # l'application web (`?lang=`, `Accept-Language`) : jamais celle d'un client terminal (`Accept-Language` y vient du
+            # `LANG` du système : `rule_labels.NON_HUMAN_SURFACES`), sinon celle des conditions acceptées. `fr` = non posée.
+            account = self.tenancy.create_account(inv["email"], inv["lang"] or request_lang() or lang, invitation_id)
         except IdentityTaken:
             account = self.tenancy.account_by_email(inv["email"])
             if account is None or self.approvals.list_devices(account.account_id):
@@ -119,6 +126,11 @@ class Onboarding:
                 raise
         if inv.get("beta_coupon") is True:
             self._grant_beta(invitation_id)
+        hid = str(inv.get("household_invite_id") or "")
+        house = self.household() if self.household is not None and hid else None
+        if house is not None:
+            with tenant_scope(account.tenant_id):
+                house.accept_from_signup(account, hid)
         return {"account_id": account.account_id, "device_id": device.id, "lang": account.lang or "fr"}
 
     def _grant_beta(self, invitation_id: str) -> None:

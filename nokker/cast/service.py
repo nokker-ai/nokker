@@ -28,6 +28,7 @@ from typing import Any
 from nokker.cast import texts as T
 from nokker.cast.bridge import BridgeError, HttpBridge, view_of
 from nokker.cast.render import Rendered, RenderError, page, render
+from nokker.cast.sanitize import inert_html
 from nokker.cast.screens import IMAGE, PAGE, Screen, ScreenBook
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSpec
@@ -40,8 +41,9 @@ DEFAULT_MEMBER = "local-owner"  # = nokker.local.api.LOCAL_OWNER : tour sans exp
 BUBBLE_HTML_MAX = 256 * 1024
 # Cadre de l'aperçu servi par le noyau (`GET /v1/cast/{id}/frame`) : SA propre CSP, sans `allow-same-origin` — la page
 # rendue ne lit jamais les cookies ni le stockage de l'application, et le web peut poser une CSP stricte sur la sienne.
-FRAME_CSP = ("sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-             "img-src data: https:")
+# rc.9.47 : aucun script (`sandbox` SANS `allow-scripts`), aucune image distante, aucun préchargement : l'aperçu se lit sans
+# JS et ne fait aucune requête à l'ouverture ; le HTML servi est en plus rendu inerte (`cast/sanitize.py`).
+FRAME_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; prefetch-src 'none'; sandbox"
 FRAME_HEADERS = {"Content-Type": "text/html; charset=utf-8", "Content-Security-Policy": FRAME_CSP,
                  "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 FRAME_URL_TTL_S = 120
@@ -393,7 +395,8 @@ class CastService:
         if c is None:
             return None
         self._expired(c)
-        html = page(c.rendered, live=False)
+        # Le HTML part au front : filtré ICI par la même liste blanche que le cadre (`inert_html`), jamais la page brute.
+        html = inert_html(page(c.rendered, live=False))
         too_big = len(html.encode()) > BUBBLE_HTML_MAX
         actions = ([{"id": "approve", "label": "Approuver", "primary": True}, {"id": "refuse", "label": "Refuser"}]
                    if c.status == "pending" else [{"id": "stop", "label": "Arrêter"}] if c.status == "showing" else [])
@@ -425,8 +428,8 @@ class CastService:
                 "expires_at": _iso(float(exp))}
 
     def frame_html(self, cast_id: str, *, exp: str = "", sig: str = "", user: str | None = None) -> str:
-        """HTML du cadre : EXACTEMENT celui de la bulle (`bubble_state["html"]`). Accès : signature valide et non
-        échue, OU propriétaire authentifié. `LookupError` sinon (404) ; `ValueError` au-delà de 256 Ko (413)."""
+        """HTML du cadre : celui de la bulle (`bubble_state["html"]`) rendu inerte (`inert_html`). Accès : signature valide
+        et non échue, OU propriétaire authentifié. `LookupError` sinon (404) ; `ValueError` au-delà de 256 Ko (413)."""
         import hmac
 
         with self._lock:
@@ -444,7 +447,7 @@ class CastService:
             if not fresh or not hmac.compare_digest(self._frame_sig(c, str(exp)), str(sig or "")):
                 raise LookupError("aperçu inconnu")
         self._expired(c)
-        html = page(c.rendered, live=False)
+        html = inert_html(page(c.rendered, live=False))  # rc.9.47 : ni meta refresh, ni lien, ni adresse distante
         if len(html.encode()) > BUBBLE_HTML_MAX:
             raise ValueError("html_too_large")
         return html

@@ -79,6 +79,10 @@ CODE_SESSION_TOOLS = frozenset({"terminal", "write_file", "patch", "read_file", 
 CODE_SESSION_SOURCES = frozenset({"builtin:code-skills"})
 
 
+# Gestion du foyer (nokker/household/tools.py) : jamais offerte à un profil mineur (il ne crée ni n'invite).
+HOUSEHOLD_ADMIN_TOOLS = frozenset({"household_create", "household_invite"})
+
+
 def minor_tool_filter(household: Any) -> Callable[[str], Callable[[ToolSpec], bool] | None]:
     """`TenantRegistry.restrict` : locataire → prédicat des outils offerts, ou None (pas un profil mineur)."""
 
@@ -97,7 +101,7 @@ def minor_tool_filter(household: Any) -> Callable[[str], Callable[[ToolSpec], bo
                 return source.split(":", 1)[1] in allowed
             if spec.name in AGENT_TOOLS:
                 return agents
-            return spec.name not in CODE_SESSION_TOOLS and source not in CODE_SESSION_SOURCES
+            return spec.name not in CODE_SESSION_TOOLS and spec.name not in HOUSEHOLD_ADMIN_TOOLS and source not in CODE_SESSION_SOURCES
 
         return keep
 

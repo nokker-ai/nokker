@@ -137,6 +137,14 @@ class _NoUpstream:
         return None
 
 
+class _FakeKubectl:
+    """Le client kubectl vu du noyau : seulement l'argv d'un `exec` (la commande n'est jamais lancée : voir `cluster`)."""
+
+    @staticmethod
+    def exec_argv(pod: str, argv: list[str], stdin: bool = False) -> list[str]:
+        return ["kubectl-factice", "exec", *(["-i"] if stdin else []), pod, "--", *argv]
+
+
 @dataclass
 class FakeCluster:
     """Ce que le faux module du bac à sable kubernetes a vu : un pod par environnement ouvert."""
@@ -144,6 +152,7 @@ class FakeCluster:
     workspace_root: str
     pods: list[Any] = field(default_factory=list)
     reaped: list[str] = field(default_factory=list)
+    with_kubectl: bool = False  # les pods portent un faux client kubectl (commandes du noyau : crochets)
 
     def factory(self) -> Any:
         cluster = self
@@ -155,6 +164,9 @@ class FakeCluster:
                 self.root = os.path.realpath(os.path.join(cluster.workspace_root, sub_path))
                 self.commands: list[str] = []
                 self.closed = False
+                self.pod = f"p{len(cluster.pods)}"
+                if cluster.with_kubectl:  # `run_hook` (processus neuf) passe par `kubectl.exec_argv`, plus par `execute`
+                    self.kubectl = _FakeKubectl()
                 cluster.pods.append(self)
 
             def real(self, path: str) -> str | None:
@@ -193,6 +205,17 @@ def cluster(tmp_path, monkeypatch):
     root.mkdir()
     c = FakeCluster(workspace_root=str(root))
     monkeypatch.setitem(sys.modules, "nokker.tools.k8s_sandbox", c.module())
+
+    def run_read_process(argv, **kw):
+        """Aucun `kubectl` n'est lancé : l'`exec` direct du noyau est enregistré sur le pod visé (hermétique)."""
+        pod = next((p for p in c.pods if p.pod in argv), None)
+        if pod is not None:
+            pod.commands.append(" ".join(argv))
+        return {"returncode": 0, "output": ""}
+
+    import nokker.tools.code as _code
+
+    monkeypatch.setattr(_code, "run_read_process", run_read_process)
     return c
 
 

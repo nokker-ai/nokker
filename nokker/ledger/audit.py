@@ -50,6 +50,9 @@ logger = logging.getLogger("nokker.ledger.audit")
 GENESIS = "0" * 64
 VERSION = 1
 ARG_CHARS = 2000  # une chaîne d'argument au-delà est coupée (son empreinte complète est dans args_sha256)
+# La COMMANDE d'un outil de shell : jamais coupée avant la limite que l'écran local accepte (`approvals/target.py::LOCAL_COMMAND_MAX`,
+# au-delà : refus d'office) : le journal ne perd pas ce que la personne a pu voir. Marge pour le caviardage.
+COMMAND_ARG_CHARS = 10_000
 PREVIEW_CHARS = 200
 CSV_FIELDS = ("seq", "at", "thread_id", "turn_index", "channel", "actor", "tool", "effect", "target", "role",
               "address", "is_error", "ms", "args", "args_sha256", "result_sha256", "preview", "prev", "hash")
@@ -63,11 +66,12 @@ def entry_hash(entry: dict[str, Any]) -> str:
     return hashlib.sha256(canonical({k: v for k, v in entry.items() if k != "hash"}).encode()).hexdigest()
 
 
-def _clip_args(obj: Any) -> Any:
+def _clip_args(obj: Any, limit: int = ARG_CHARS) -> Any:
     if isinstance(obj, str):
-        return obj if len(obj) <= ARG_CHARS else obj[:ARG_CHARS] + f"[… {len(obj) - ARG_CHARS} car. coupés]"
+        return obj if len(obj) <= limit else obj[:limit] + f"[… {len(obj) - limit} car. coupés]"
     if isinstance(obj, dict):
-        return {str(k): _clip_args(v) for k, v in obj.items()}
+        return {str(k): _clip_args(v, COMMAND_ARG_CHARS if k == "command" and limit == ARG_CHARS else limit)
+                for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_clip_args(v) for v in obj]
     return obj

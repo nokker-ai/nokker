@@ -8,7 +8,8 @@
 - Elle ne s'approuve qu'à la clé d'appareil (passkey sur app.nokker.ai, relayée par la boîte aux lettres X10, ou
   preuve signée locale), jamais au jeton local seul, ni par la passerelle avec un jeton d'accès : la route locale et
   `decide_local` refusent `approve` sur cette règle ; refuser reste possible partout.
-- Une page épinglée `local` est refusée à la demande ET à l'exécution.
+- Une page épinglée `local` est refusée à la demande ET à l'exécution ; une page qui porte un champ de mot de passe
+  aussi (`has_password_field`, code `page_password_field`), et nokker.ai range sa copie sans publication.
 - C'est un geste du noyau (`ApprovalExecutor.handlers`), pas un appel d'outil : pas de tour de suite.
 """
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Any
 
 from nokker.core.ports import Approval
 from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
-from nokker.pages.store import PageError, PageMeta, PageStore
+from nokker.pages.store import PageError, PageMeta, PageStore, has_password_field, password_field_error
 
 logger = logging.getLogger("nokker.pages.public")
 
@@ -45,14 +46,15 @@ def request_publish(approvals: Any, store: PageStore, meta: PageMeta, *, index: 
     """Pose la carte forte de publication de la DERNIÈRE version de la page. PageError si la page est `local`."""
     if meta.locality == "local":
         raise PageError("page épinglée `local` : elle ne quitte pas la machine")
-    found = store.read(meta.page_id)
+    found = store.read(meta.page_id, raw=True)  # carte : empreinte et taille du FICHIER de la version
     if found is None:
         raise PageError("page introuvable")
     meta, content = found
-    import hashlib
+    if has_password_field(content):  # hameçonnage : une page à mot de passe reste privée
+        raise password_field_error()
 
     args = {"page_id": meta.page_id, "path": meta.path, "title": meta.title, "version": meta.version,
-            "sha256": hashlib.sha256(content).hexdigest(), "size": len(content), "index": bool(index)}
+            "sha256": meta.sha256, "size": meta.size, "index": bool(index)}
     call = ToolCall(id=f"publish-{meta.page_id}-v{meta.version}", name=PUBLISH_TOOL, arguments=args)
     seen = "indexable par les moteurs de recherche" if index else "non indexée (noindex)"
     verdict = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=PUBLISH_RULE,

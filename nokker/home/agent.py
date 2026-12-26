@@ -315,7 +315,9 @@ class HomeAgent:
 
     def plan(self, demande: str, entity_map: str, filters: str, session_key: str,
              schema: dict[str, Any] | None = None) -> Plan:
-        messages = build_messages(demande, entity_map, filters)
+        from nokker.qa import annex_guard
+
+        messages = annex_guard.scrub_messages(build_messages(demande, entity_map, filters))  # coffre : la demande et la carte des entités
         calls: list[tuple[str, Any]] = []
         last = "aucun palier"
         for tier, provider in ((self.small_tier, self.small), (self.fallback_tier, self.fallback)):

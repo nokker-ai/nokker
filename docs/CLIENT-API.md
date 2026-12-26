@@ -32,6 +32,7 @@ iPhone Duo), Mini App Telegram. Base `https://<hôte>/v1`, JSON, flux en SSE. Co
 | GET | `/v1/events` | SSE de l'utilisateur, tous fils confondus (voir ci-dessous) |
 | GET | `/v1/approvals?status=pending` | cartes en attente |
 | GET | `/v1/approvals/{id}` | une carte : outil, arguments, effet, raison, avis de Nina, niveau, expiration (forme JSON exacte : docs/APPROVALS.md §5); `target` : ce que l'outil va toucher, lisible, à afficher À LA PLACE de `arguments` — commande (`terminal`), chemin (`write_file`, `patch` en mode replace, `read_file`), URL (`web_fetch`, `browser_navigate`), « destinataire — sujet » (`mail_send`, envois), « domaine.service — entité » (`maison_action_forte`) ; caviardée comme l'historique (poignées `[secret:…]`, cartes, AVS), 200 caractères au plus, NFC, sans retour à la ligne ni caractère de contrôle ; **absente** (ni `null`) pour un outil sans cible connue ; calculée à la création de la carte et figée ; même champ dans `GET /v1/local/approvals` et dans `approval.requested` |
+| | (`GET /v1/approvals/{id}` — champs de la 9.48.2) | `target_chars` et `target_truncated` : longueur d'origine de la cible et « coupée à 200 ? » (dérivés des arguments à la lecture, rien de stocké) ; `full_text` et `full_text_chars` : LOCAL seulement, jamais dans le dépôt vers nokker.ai : le texte COMPLET caviardé par la même fonction que `target` (coffre, secrets, AVS, cartes) sans aplatir les sauts de ligne ni couper : `terminal`/`process_start` la commande, `write_file` le chemin puis le contenu, `patch` le chemin puis le diff ; `runs_file: [{path, content: "unknown", label}]` quand une commande LANCE un fichier (`bash f.sh`, `python3 x.py`, `./run`, `source`, `make`, `-c "$(cat f)"`, entrée standard d'un interpréteur) : `label` = texte gelé de la personne (`{path}` échappé, tronqué au milieu). Une commande, un contenu `write_file`/`patch` de plus de 8 000 caractères n'a PAS de carte : refus d'office, règle `command:too_long` |
 | POST | `/v1/approvals/{id}/challenge` | défi à signer |
 | GET · POST | `/v1/approvals/suggestions` · `…/{id}/accept` · `…/{id}/dismiss` | règles « toujours autoriser » proposées depuis l'historique des cartes (drapeau `approval_suggestions`, éteint par défaut) ; accepter écrit la règle dans les réglages du propriétaire de la machine, sinon `409 no_rule_store` (docs/APPROVALS.md §7) |
 | POST | `/v1/approvals/{id}/decision` | décision (signature brute, WebAuthn, ou TOTP — docs/APPROVALS.md §3.3-§3.5 ; sur un refus, `reason` facultatif : texte de 500 caractères au plus, sinon `400 bad_reason`, ignoré sur une approbation, docs/HOST-EMBED.md « Motif d'un refus »), déclenche l'exécution + le tour de continuation si approuvée (refusée : le tour de continuation seul, sans outil, `tool.result` `status: "refused"`, `reason: "declined"`) ; répond après l'exécution (`executed`/`failed`) si elle tient en 45 s, sinon avec la carte `approved` (l'exécution suit en fond) |
@@ -289,6 +290,19 @@ les webhooks. Noyau cloud seulement (Lokkal : le relais).
 (casse et espaces tolérés ; toute autre valeur est ignorée). Elle remplit la ligne « Canal » du bloc `[Environnement]`
 quand le canal est `api` ; listée dans `Access-Control-Allow-Headers` (noyau cloud et relais).
 
+## Titres automatiques et épinglage des fils (migration 104)
+
+- `title_auto` (interne, non exposé) : vrai quand le fil naît SANS nom ou « à la volée » (48 premiers caractères) ; faux dès qu'une
+  personne nomme ou renomme (`PATCH {title}`, même titre renvoyé). Un fil sans nom porte « Nouvelle session » (« New session » si
+  la langue du compte est connue et n'est pas le français).
+- À la fin du PREMIER tour d'un fil `title_auto`, le noyau demande un titre de 2 à 7 mots au fournisseur du tour (petit palier s'il
+  est servi, sinon Ship ; route BYOK ou modèle choisi pour le fil : cette route), dans un fil de fond borné ; le tour ne l'attend
+  jamais. Écriture atomique (rien n'écrase un renommage), puis `thread.updated`. Jamais pour un fil d'agent, de sous-agent, de session
+  de code, ni un fil que d'autres personnes voient (membres, équipe, foyer, mur, nœud maison). Réglage `threads: {auto_title: true}`
+  (défaut vrai ; `false` = aucun appel). Texte du prompt : `nokker/threads/autotitle.py` (gelé).
+- `PATCH /v1/threads/{id} {pinned: bool}` : propriétaire seulement (`403` pour un membre, `400` si non booléen), persistant, `thread.updated`.
+  `pinned` figure dans `GET /v1/threads` et `GET /v1/threads/{id}` (faux par défaut ; vrai aussi pour « Premiers pas »). Capacité `thread_pin`.
+
 ## Capacités : `GET /v1/capabilities` (05.11.2026, branche `p2/kernel-cloud-polish`)
 
 Le web lit cette route une fois après connexion au lieu de sonder `/v1/house`, `/v1/local/cost`, `/v1/speech`… (404
@@ -298,11 +312,11 @@ en série). Authentifiée (même identité que `/v1/speech` : session cloud, jet
 ```
 {"version": 1, "mode": "cloud" | "lokkal",
  "features": {"accord": bool, "account": bool, "agents": bool, "approvals": bool, "billing": bool, "cloud_byok": bool, "code": bool,
-              "connectors_multi": bool, "connectors_oauth": bool, "consolidation": bool, "family_calendar": bool, "folder": bool, "glance": bool, "guide": bool, "house": bool,
-              "household": bool, "household_paper": bool, "learning": bool, "local": bool, "local_cost": bool,
+              "connectors_multi": bool, "connectors_oauth": bool, "consolidation": bool, "device_removal_cuts_sessions": bool, "family_calendar": bool, "folder": bool, "glance": bool, "guide": bool, "house": bool,
+              "files": bool, "household": bool, "household_minors": bool, "household_paper": bool, "learning": bool, "local": bool, "local_cost": bool,
               "long_memory": bool, "operate": bool, "packs": bool, "pay": bool, "pay_agent": bool, "plan": bool,
               "presence": bool, "share": bool, "show_me": bool, "speech": bool, "sso": bool, "steer": bool,
-              "team": bool, "threads": bool, "turn_cost": bool, "who_does_what": bool}}
+              "team": bool, "thread_pin": bool, "threads": bool, "turn_cost": bool, "who_does_what": bool}}
 ```
 
 - `true` = les routes de la fonction répondent à CET appelant (installation et profil). Clés triées, toujours
@@ -462,7 +476,9 @@ pas de bascule automatique en message normal** — le client envoie alors un mes
 arrive trop tard (le modèle écrit déjà sa réponse finale, ou le tour conclut sans outils) est rendu par
 `turn.steer_dropped` : le client le renvoie en message normal. Jamais perdu en silence.
 
-**Événements** (`/v1/events`, audience du fil) : `turn.paused {thread_id, turn_id, at: "model"|"tool", tool?}` quand
+**Événements** (`/v1/events`, audience du fil) : `ssh.session {thread_id, state: opened|closed|expired|exhausted, hosts, until, used, max}`
+(session de diagnostic, docs/SSH-SESSION-CARD.md ; jamais de contenu de commande ; bouton « Fermer » :
+`POST /v1/threads/{id}/ssh-session/close`, propriétaire seul) ; `turn.paused {thread_id, turn_id, at: "model"|"tool", tool?}` quand
 le tour s'arrête VRAIMENT à un point de contrôle (rien si le fil est en pause sans tour) ; `turn.resumed {thread_id,
 turn_id, at, tool?, paused_ms}` quand il repart (pas après une annulation : `turn.done` suit) ; `turn.steered
 {thread_id, turn_id, steer_id}` quand un steer entre dans le contexte ; `turn.steer_dropped {thread_id, turn_id,
@@ -472,6 +488,10 @@ modèle (steer, mention de reprise) : docs/CONTEXT-FORMAT.md, derrière `steer_e
 **`mcp.server_unavailable {thread_id, turn_id, server, reason}`** : un serveur MCP ne répond pas ; ses outils (et seulement les siens) sont retirés pour ce tour, les autres continuent, et le tour suivant le retente. `reason` : classe de l'erreur et début du message, sans adresse. Le modèle reçoit une seule ligne dans l'index des outils.
 
 **`route.model_mismatch {thread_id, turn_id, tier, model_expected, model_served, call_id, upstream?}`** : le modèle servi par l'amont (en-tête `X-Model-Served` du Router, sinon champ `model` du corps pour un amont direct ; `upstream` : id d'amont, seulement s'il est connu) n'est pas celui du palier, par exemple un routeur qui a basculé sur un repli. Information seulement, le tour continue ; une fois par (palier, modèle servi) et par tour ; comparaison insensible à la casse, au préfixe de fournisseur et au suffixe de date (`claude-sonnet-5-5-20261101` = `claude-sonnet-5-5`) ; rien sans modèle configuré sur le palier. La valeur servie est aussi au ledger (`model_served`), voir docs/HOST-EMBED.md §11.
+
+**`turn.class {thread_id, turn_id, tier, class, labels, refused}`** : classe de données d'un appel vers un palier RESTREINT (docs/DATA-CLASS.md), émise avant chaque appel de ce palier. `class` : `standard` | `confidential` ; `labels` : codes fermés (`note`, `marker`, `source`, `command`, `path`, `secret`, `attachment`, `message`, `summary`, `host`, `hop`, `other`), jamais un extrait, un marqueur ni un nom de note ; `refused` : le noyau n'a PAS fait l'appel. Aucun palier n'est restreint par défaut : l'événement n'existe alors jamais. Information seulement.
+
+**`turn.recall_filtered {thread_id, turn_id, count, notice}`** : notes confidentielles du rappel retirées du contexte d'un palier RESTREINT (docs/DATA-CLASS.md) ; `notice` est la phrase d'avis (« 2 notes confidentielles non utilisées »), reprise dans `turn.done.notice`. Un nombre seulement : jamais d'extrait ni de nom de note. Information seulement ; jamais émis sans palier restreint.
 
 **`route.fallback {thread_id, turn_id, from, to, reason}`** : le palier demandé (`from`, par exemple `deep`) n'a pas répondu et le noyau a répondu avec `to` (`ship`) pour cet appel. `reason` est un motif court et fermé (classe de panne en anglais + statut HTTP : `service unavailable (HTTP 502)`), jamais le texte de l'amont : ni adresse, ni jeton, ni trace. Une fois par (tour, from, to), même si plusieurs appels du tour se replient. Jamais pour un quota atteint (pas de repli), ni pour un tour BYOK, ni pour un tour Ship (il n'y a pas de repli Ship vers Deep). Information seulement : un observateur qui lève ne casse pas le tour. Le flux OpenAI de `chat/completions` ne change pas : l'événement est sur ce canal seulement. Le verdict `router:fallback` du ledger est inchangé.
 
@@ -508,6 +528,7 @@ s'appliquent** (absents sinon) :
   `turn.done` n'y figure pas (le client `-p` la connaît de toute façon). Le motif d'un refus est sur le `tool.result`
   de l'appel (`reason`, docs/LOKKAL.md §7.4.2).
   **`status: "refused"` (17.11)** : le `tool.result` d'un refus de porte (et la réponse de `tools/call`) porte en plus
+  **`reason_label` (24.12)** : sur le `tool.result` d'un REFUS (`status: "refused"`), le libellé gelé de la règle (`reason`) dans la langue de la requête, pour l'afficher à la personne (ex. `command:too_long` : « Commande trop longue pour être affichée : non proposée, rien exécuté »). Absent quand la règle n'a pas de libellé : jamais une chaîne vide. Événement SSE seulement : l'historique du fil (GET des messages) ne porte pas les refus de porte, la ligne n'y revient pas au rechargement.
   `status: "refused"` et `reason` (le code de la règle, ou son nom quand elle n'a pas de code), champs EN PLUS : `ok` et
   `is_error` de l'événement gardent leur valeur d'avant. Le MODÈLE, lui, reçoit toujours le même texte « Refusé : … » avec
   `is_error=False` (un refus n'est pas un échec d'outil : il ne fait pas monter le palier et ne compte pas comme erreur
@@ -609,7 +630,22 @@ pas, elle concatène TOUT `delta.content` reçu et ne doit jamais voir de texte 
 Choix assumé : le texte streamé d'un appel qui finit en outils a pu s'afficher un instant — pas grave (caviardé), le
 reset le retire. Le texte d'un appel final s'affiche AVANT le verdict de la porte bascule ; si elle le remplace
 (escalade), le chunk final corrige. Le web recharge de toute façon le fil à la fin du flux (`store.ts::send`).
-`turn.delta` sur `/v1/events` reste unique par tour (réponse complète juste avant `turn.done`). Côté amont,
+`turn.delta` sur `/v1/events` reste unique par tour (réponse complète juste avant `turn.done`).
+
+**Morceaux en direct et « réfléchit… » (23.12.2026, additif).** Deux événements nouveaux sur `/v1/events`, et un signal dans le SSE ; tout client qui
+ne les connaît pas les ignore (vérifié : web, CLI, VS Code, SDK ACP, mobile) :
+- `turn.chunk {thread_id, turn_id, seq, call_index, text}` : morceaux du texte d'un appel modèle, ceux du MÊME `ScrubbedDeltas` que le SSE (même
+  caviardage, même retenue : 80 caractères, début de secret connu, mot entier, bloc PEM ouvert) ; jamais un texte que le SSE n'aurait pas. `seq`
+  croît de 1 par événement `turn.chunk` du TOUR (tous ses appels modèle) : un client qui rejoue (`Last-Event-ID`) ignore `seq` déjà vu.
+  `{…, seq, call_index, reset: true}` : le texte des morceaux reçus n'est pas la réponse (l'appel a fini en outil) : le client le vide. Une
+  réponse plus courte que la retenue ne sort qu'à la fin : c'est voulu. `turn.delta` reste la réponse qui fait foi : le client remplace
+  ce qu'il a recollé par `turn.delta`. Même audience que `turn.delta`. Un client qui lance lui-même le tour par le SSE ignore ces événements
+  pour ce fil (il a déjà le flux). Drapeau `local.turn_chunks` (défaut vrai sur l'hôte local ; faux ailleurs : rien n'est publié).
+- `turn.thinking {thread_id, turn_id, call_index, state}`, `state` = `start` | `end` : « réfléchit… ». `start` à l'ENVOI de l'appel au modèle (sans attendre le premier morceau de réflexion de
+  l'amont) ; `end` au premier morceau VISIBLE ou à la fin de l'appel. **Jamais** le contenu de la réflexion, ni un résumé, ni sa taille : l'événement
+  n'a pas d'autre champ (testé).
+- SSE de `POST /v1/chat/completions` avec `X-Nokker-Stream-Tokens: 1` : chunk sans `delta`, `nokker: {"thinking": {"state", "call_index"}}`, mêmes
+  règles. Sans l'en-tête : aucun signal, le flux est celui d'avant. Côté amont,
 `SokkanProvider` passe en `stream: true` (+ `stream_options.include_usage`) seulement quand le noyau lui donne un
 `on_delta`, reconstitue la même `Completion` (content, tool_calls par index, usage) et ne réessaie que tant
 qu'aucun morceau n'a été remis — et seulement dans le budget de l'appel (`call_budget_s`, défaut 180 s, réessais

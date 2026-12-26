@@ -75,7 +75,7 @@ def add_traces_subparser(sub: Any) -> None:
     e.add_argument("--since", type=_day, default=None, help="premier jour inclus (AAAA-MM-JJ, UTC ; défaut : 7 jours)")
     e.add_argument("--until", type=_day, default=None, help="dernier jour inclus (AAAA-MM-JJ, UTC ; défaut : maintenant)")
     e.add_argument("--include-eval", action="store_true",
-                   help="ajoute les lignes training_ok=false (évaluation) ; PII des testeurs caviardées quand même")
+                   help="ajoute les lignes training_ok=false des locataires INTERNES seulement (évaluation) ; un testeur sans consentement n'est jamais exporté")
     e.add_argument("--target", action="append", choices=TARGETS, help="filtre de cible (répétable)")
     e.add_argument("--tenant-type", action="append", choices=("internal", "tester"), help="filtre (répétable)")
     e.add_argument("--no-reconstruct", action="store_true", help="seulement les appels enregistrés (prompt exact)")

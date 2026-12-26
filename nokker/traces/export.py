@@ -212,6 +212,9 @@ class PgTraceSource:
         return [r["turn"] for r in rows if synthetic_kind(r["turn"])]
 
 
+EVAL_TENANT_TYPES = ("internal",)  # locataires dont les lignes peuvent partir en évaluation sans consentement : les nôtres, jamais un testeur
+
+
 @dataclass
 class ExportOptions:
     since: datetime
@@ -365,7 +368,10 @@ def export(source: TraceSource, out_dir: str | Path, opts: ExportOptions, *, kno
                 counts["excluded_bench"] += 1
                 return
             ok = training_ok(account)
-            if not ok and not opts.include_eval:
+            if not ok and not (opts.include_eval and tenant_type in EVAL_TENANT_TYPES):
+                # Un testeur SANS consentement d'entraînement n'est JAMAIS exporté, même pour l'évaluation (décision du 06.12 : /terms §4,
+                # « entraîner et évaluer nos modèles » seulement si la case est cochée). `--include-eval` ne vaut que pour les locataires de
+                # la liste explicite EVAL_TENANT_TYPES (les nôtres).
                 counts["excluded_no_training_consent"] += 1
                 return
             in_prompt = synthetic_in_prompt(tenant, thread, index, prompt)  # avant scellés et PII : texte d'origine

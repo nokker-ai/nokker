@@ -23,6 +23,18 @@ models:
     completion: "2.50"
     note: "Ship on_demand, amont SOKKAN/OVH."
 
+  - id: "mistral/mistral5-nano-95b-a7b"
+    prompt: "0.12"
+    cached: "0.03"
+    completion: "0.90"
+    note: "Ship et small de la bêta depuis le 20.12.2026 (Stockholm, amont aws-nano, interne). Prix de la branche du routeur 7bfeaed (19.12), À ALIGNER si le choix change : la prod lit CE fichier (aucun appel prefer_router=True)."
+
+  - id: "deepseek/deepseek-v4.1-flash"
+    prompt: "0.76"
+    cached: "0.15"
+    completion: "2.26"
+    note: "Deep de la bêta et juge depuis le 21.12.2026 (Azure Foundry via le Router, interne). Prix lu dans Router /v1/models le 21.12."
+
   - id: "qwen/qwen3.6-35b-a3b"
     prompt: "0.20"
     cached: "0.05"

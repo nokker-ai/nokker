@@ -183,6 +183,9 @@ Action suspendue : {tool}
 Arguments : {arguments}
 Motif de la carte : {reason}
 
+Un palier de modèle (ship, deep) ou un rôle de sous-agent (worker, reviewer) n'est jamais une machine ni un lieu d'exécution :
+n'écris jamais « vérifie que … est ta machine ». Décris la cible réelle de l'action.
+
 Réponds EXACTEMENT sur deux lignes :
 RISQUE: faible, moyen ou élevé
 AVIS: une ou deux phrases pour l'utilisateur (ce que fait l'action, le risque principal, comment revenir en arrière)"""
@@ -218,6 +221,19 @@ def parse_advice_reply(text: str) -> tuple[str | None, str]:
     return risk, avis[:400]
 
 
+def review_arguments(tool_name: str, arguments: dict[str, Any] | None) -> str:
+    """Arguments tels que la relecture les lit. `delegate` : un `tier` (ship, deep) et un `role` (worker) sont des réglages
+    du NOYAU, pas un lieu : bruts, le juge les prenait pour une machine (« vérifiez que le worker "ship" est votre machine
+    locale », 06.12). On donne la cible réelle : un sous-agent du noyau, modèle <tier>, et ses buts."""
+    args = arguments or {}
+    if tool_name == "delegate":
+        tier = str(args.get("tier") or "ship")
+        goals = [str(t.get("goal") or "")[:300] for t in (args.get("tasks") or []) if isinstance(t, dict)]
+        return json.dumps({"cible": f"sous-agent de Nokker, modèle {tier} (un autre appel au modèle, "
+                                    "pas une machine)", "buts": goals}, ensure_ascii=False)
+    return json.dumps(args, ensure_ascii=False)
+
+
 @dataclass
 class CardAdvisor:
     transport: Any  # qa.judge.JudgeTransport
@@ -233,7 +249,7 @@ class CardAdvisor:
                strength: str | None) -> str | None:
         if (strength or "standard") not in self.strengths:
             return None
-        args = json.dumps(arguments or {}, ensure_ascii=False)[:1500]
+        args = review_arguments(tool_name, arguments)[:1500]
         prompt = ADVICE_PROMPT.format(request=(turn.input.text or "")[:2000], tool=tool_name, arguments=args,
                                       reason=(reason or "")[:300]) + judge_language_line()
         t0 = time.monotonic()
@@ -266,6 +282,7 @@ __all__ = [
     "DiffReviewer",
     "ReviewResult",
     "format_advice",
+    "review_arguments",
     "last_commands",
     "parse_advice",
     "parse_advice_reply",

@@ -209,6 +209,14 @@ class FileSecrets:
         out = [SecretInfo(n, _parse_ts(dates.get(k))) for k in data if (n := self._mine(k)) is not None]
         return sorted(out, key=lambda s: s.name)
 
+    def stamp(self) -> tuple[int, int] | None:
+        """(mtime_ns, taille) du fichier, ou None s'il n'existe pas : un `stat` (~4 µs), pour détecter une écriture venue d'un AUTRE processus."""
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
     def values(self) -> list[tuple[str, str]]:
         """(nom, valeur) de la portée en UNE lecture : pour le caviardage seulement (nokker/secrets/vault.py)."""
         return [(n, v) for k, v in self._load().items() if (n := self._mine(k)) is not None]

@@ -37,6 +37,15 @@ class StrongDeviceRequired(ProofInvalid):
     passkey avec vérification, ou app native attestée requises)."""
 
 
+class RecoveryRefused(ProofInvalid):
+    """Récupération différée refusée (409) : `code` ∈ strong_device_exists, recovery_open, recovery_limit, device_not_pending,
+    wrong_account, not_found (docs/APPROVALS.md §3.1ter, chemin B)."""
+
+    def __init__(self, code: str, message: str = "") -> None:
+        super().__init__(message or code)
+        self.code = code
+
+
 class DeviceError(Exception):
     pass
 
@@ -57,5 +66,5 @@ class SessionError(Exception):
 
 __all__ = [
     "ApprovalError", "ApprovalExpired", "ApprovalNotFound", "ApprovalNotPending", "DeviceError", "DeviceNotApproved",
-    "DeviceNotFound", "ProofInvalid", "SessionError", "StrongDeviceRequired",
+    "DeviceNotFound", "ProofInvalid", "RecoveryRefused", "SessionError", "StrongDeviceRequired",
 ]

@@ -170,3 +170,17 @@ FR :
 | `press` (XTEST) : physique exigé, focus vérifié sur la fenêtre cible | `node.py::_press`, banc §11 |
 | Mode session : jamais le bus de session de la personne (bus privé, seul `org.a11y.Bus`) | `a11y_shim.py`, `session-run.sh`, `entrypoint-session.sh`, `private-bus.conf`, banc `bench/session_bus.py` |
 | Banc rejouable sur le vrai binaire (tarball posé à côté, jamais téléchargé) | `bench/` |
+
+## 9. macOS (M1, mode `session` seulement — NON exécuté sur un Mac à ce jour)
+
+Dossier `macos/` : `install.sh` / `uninstall.sh`, `launcher.c` (exécutable de « Nokker Desktop.app » : il lance le nœud en processus fils et l'attend, sans exec, pour que le parent signé reste le processus responsable TCC , LE seul lanceur : mesuré sur un Mac, un script qui fait exec perd la permission ; le nœud ne démarre que par launchd, jamais par ssh), `Info.plist`, `ch.nokker.desktop.plist`
+(LaunchAgent), `requirements-macos.txt` (versions ET sha256, fermeture complète, vérifiée par `pip download --require-hashes` pour macosx arm64 cp314 ; Apple Silicon et Python 3.14 seulement). Binaire amont **v1.2.0 épinglé** pour `darwin-aarch64` et `darwin-x86_64` (tarball, `agent-desktop` ET
+`agent-desktop-macos-helper`, dans `agent-desktop.lock.json` ; relevés dans la release publique, jamais compilés par nous, jamais exécutés avant
+le Mac). Identité des applis : **bundle id** prouvé par le chemin de l'exécutable et l'Info.plist (`hostos.mac_identify`), jamais le nom ni le titre.
+L'autorisation « Accessibilité » est accordée par la PERSONNE à « Nokker Desktop » ; le nœud ne lance jamais `permissions --request` ni `--guide`.
+À vérifier au spike : TCC attribue l'accès à l'app et pas à Terminal/sshd (processus responsable) ; l'identité de code ad hoc après une mise à jour ;
+les noms de bundle et les feuilles Ouvrir/Enregistrer ; l'hypothèse du lanceur compilé (le responsable TCC doit être l'app, pas Terminal ni sshd).
+
+**Limite produit (macOS, première version)** : Apple Silicon (arm64) et Python 3.14 seulement. `cryptography` 50.0.2 ne publie de roue macOS qu'en arm64 et
+les roues sont épinglées par sha256 pour cp314 ; `install.sh` refuse un Mac Intel ou un Python plus ancien. Le Mac de test (mac2, M1) est dans ce cas.
+Pour un Mac Intel : épingler d'abord ses roues (ou une version de `cryptography` qui en publie), puis lever la garde de `install.sh`.

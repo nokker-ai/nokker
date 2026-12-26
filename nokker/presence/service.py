@@ -3,6 +3,7 @@
 Maison, avec un statut dérivé de l'état existant. Lecture seule, aucune table, aucun texte vu par le modèle."""
 from __future__ import annotations
 
+import time
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -52,7 +53,12 @@ class PresenceService:
         entries: list[dict[str, Any]] = []
         pending: dict[str, Any] = {}
         if self.approvals is not None:
+            now = time.time()
             for a in _safe(lambda: self.approvals.pending(account_id), []):
+                # Seule une carte VRAIMENT en attente compte : statut `pending` et non échue (jamais une carte décidée, expirée ou d'un
+                # outil de suivi) ; chaque carte n'attend que SON fil.
+                if getattr(a, "status", "pending") != "pending" or (getattr(a, "expires_at", None) or now + 1) <= now:
+                    continue
                 pending.setdefault(a.thread_id, a)
         member = _safe(lambda: self.room.member(account_id), None) if self.room is not None else None
         viewer = {"household": member is not None, "payer": bool(member and member.payer),

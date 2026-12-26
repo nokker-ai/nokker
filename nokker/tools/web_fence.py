@@ -100,6 +100,10 @@ class _Out:
         return "\n".join(x for x in (head, *self.lines, tail) if x)
 
 
+# Les quatre services web extérieurs (noms affichés) : un document dont `engine` en est un a été lu par ce service, qui a reçu l'adresse.
+EXTERNAL_ENGINE_LABELS = {"exa": "Exa", "parallel": "Parallel", "firecrawl": "Firecrawl", "keenable": "Keenable"}
+
+
 def _search(query: str, items: list[Any], out: _Out) -> None:
     out.lines.append(mt.pick(mt.WEB_FENCE_RESULTS).format(query=_one_line(query, 300), n=len(items)))
     for i, it in enumerate(items, start=1):
@@ -137,6 +141,8 @@ def _fetch(items: list[Any], out: _Out, default_url: str = "") -> None:
         ck, text = _first(it, _TEXT_KEYS)
         extra = _extra(it, {uk, tk, ck, "engine", "error"})
         out.lines.append(mt.pick(mt.WEB_FENCE_PAGE).format(where=where, n=len(text)))
+        if it.get("engine") in EXTERNAL_ENGINE_LABELS:  # lue par un service extérieur : le dire, avec son nom (hors de la zone non fiable)
+            out.lines.append(mt.pick(mt.WEB_READ_BY_EXTERNAL).format(engine=EXTERNAL_ENGINE_LABELS[it["engine"]]))
         out.fence("web:page", "\n\n".join(x for x in (title, text, "\n".join(extra)) if x))
 
 
@@ -199,4 +205,4 @@ def fence_web_result(name: str, args: dict[str, Any] | None, old_result: str) ->
     return out.render(tail)
 
 
-__all__ = ["KERNEL_TEXTS", "fence_web_result", "split_data"]
+__all__ = ["EXTERNAL_ENGINE_LABELS", "KERNEL_TEXTS", "fence_web_result", "split_data"]

@@ -17,6 +17,7 @@ from typing import Any
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSource, ToolSpec
 from nokker.core.turn import Effect, ToolResult
+from nokker.pages.sanitize import PAGE_TOOL_DESCRIPTION
 from nokker.pages.store import PageError, PageMeta, PageStore
 from nokker.tools.checkpoints import WORKSPACE_MOUNT, _written_paths, host_path
 
@@ -27,10 +28,7 @@ PAGE_TOOLS = ("page_create", "design_check")
 _DATA = re.compile(r"<!-- nokker:page -->\s*(\{.*?\})\s*<!-- /nokker:page -->", re.S)
 _SPEC = ToolSpec(
     name="page_create",
-    description=("Montre une page HTML du dossier de travail dans le chat (bulle « artefact », aperçu vivant) : un "
-                 "fichier .html autonome (CSS, JS, images en ligne ou en data:, liens relatifs seulement : la page est "
-                 "servie depuis une autre origine), qui reste privé. Ses modifications suivantes mettent l'aperçu à "
-                 "jour d'elles-mêmes."),
+    description=PAGE_TOOL_DESCRIPTION,
     parameters={"type": "object", "required": ["path"], "properties": {
         "path": {"type": "string", "description": "le fichier .html, relatif au dossier de travail"},
         "title": {"type": "string", "description": "titre court de la bulle"}}},

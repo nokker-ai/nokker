@@ -67,3 +67,51 @@ def test_reaccept_through_the_real_server(world):
     assert call("GET", "/v1/account")[1]["terms_outdated"] is False
     with tenant_scope(acc.tenant_id):
         assert [r["invitation_id"] for r in acceptances.for_account(acc.account_id)] == ["inv-1", None]
+
+
+def test_the_registry_declares_the_current_version_so_a_changed_text_cannot_ship_without_its_entry():
+    """Chaque changement des conditions entre dans terms/changes.json (sections, résumé fr/en) : sans cela, la bannière « Les conditions ont changé »
+    n'aurait rien à dire. La dernière entrée porte les empreintes fr ET en du texte courant."""
+    from nokker.onboarding import terms
+
+    assert terms.current_declared()
+    cur = terms.changes_since("0" * 64, "fr")  # version acceptée inconnue du registre : tous les changements connus
+    assert cur[-1]["sections"] == ["5"] and "Suède et France" in cur[-1]["summary"] and "ElevenLabs" in cur[-1]["summary"]
+    assert "Sweden and France" in terms.changes_since("0" * 64, "en")[-1]["summary"]
+    assert terms.changes_since(terms.load("fr").sha256, "fr") == [] and terms.changes_since(terms.load("en").sha256, "en") == []  # déjà à jour
+
+
+def test_get_account_tells_an_outdated_tester_what_changed_in_their_language_and_nothing_once_accepted():
+    from nokker.onboarding import terms
+    from nokker.onboarding.http import _terms_state
+
+    acc = type("A", (), {"lang": "en"})()
+    old = [{"terms_version_sha256": "1" * 64, "lang": "en"}]
+    st = _terms_state(acc, old)
+    assert st["terms_outdated"] is True and st["terms_current"]["version"] == terms.load("en").sha256
+    assert st["terms_changes"][0]["sections"] == ["5"] and "Sweden and France" in st["terms_changes"][0]["summary"]
+    fresh = [{"terms_version_sha256": terms.load("en").sha256, "lang": "en"}]
+    st = _terms_state(acc, fresh)
+    assert st["terms_outdated"] is False and "terms_changes" not in st
+    assert "terms_changes" not in _terms_state(acc, [])  # compte sans aucune acceptation : rien à réaccepter
+
+
+def test_an_editorial_correction_keeps_the_previous_acceptance_valid_but_new_acceptances_need_the_current_text():
+    """07.12 : l'adresse du siège change dans § 1 (entrée `"editorial": true`). Qui avait accepté la version d'avant
+    n'a rien à réaccepter (pas de bannière, voix gardée) ; une NOUVELLE acceptation ne vaut que pour le texte courant."""
+    from nokker.onboarding import terms
+    from nokker.onboarding.http import _terms_state
+
+    entries = list(terms._changes())
+    assert entries[-1].get("editorial") is True and entries[-1]["version"]["fr"] == terms.load("fr").sha256
+    before = entries[-2]["version"]  # Version 4 du 06.12, avant la correction d'adresse
+    acc = type("A", (), {"lang": "fr"})()
+    for lang in ("fr", "en"):
+        assert terms.still_accepted(before[lang]) and terms.lang_of_version(before[lang]) is None
+        st = _terms_state(acc, [{"terms_version_sha256": before[lang], "lang": lang}])
+        assert st["terms_outdated"] is False and "terms_changes" not in st
+    older = entries[-3]["version"]["fr"] if len(entries) > 2 else "1" * 64  # avant un changement de FOND : à réaccepter
+    assert not terms.still_accepted(older) and not terms.still_accepted("1" * 64)
+    st = _terms_state(acc, [{"terms_version_sha256": "1" * 64, "lang": "fr"}])
+    assert st["terms_outdated"] is True and all("adresse" not in c["summary"] for c in st["terms_changes"])
+    assert "Cardinal-Journet 27" in terms.load("fr").text and "Riantbosson" not in terms.load("en").text

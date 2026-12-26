@@ -44,7 +44,11 @@ fr_text() {
     'postgres is not running (nokker doctor --fix)') f="postgres ne tourne pas (nokker doctor --fix)";;
     'databases (pg_dump)') f="bases (pg_dump)";;
     'files (.env, config, state, vault)') f="fichiers (.env, config, state, vault)";;
-    'OpenBao vault (volume %s_vault, vault stopped during the copy)') f="coffre OpenBao (volume %s_vault, coffre arrêté le temps de la copie)";;
+    'OpenBao vault (%s, vault stopped during the copy)') f="coffre OpenBao (%s, coffre arrêté le temps de la copie)";;
+    'OpenBao vault: container not found; set NOKKER_VAULT_CONTAINER=<name> in .env (backup refused: it would not hold the vault)') f="coffre OpenBao : conteneur introuvable ; poser NOKKER_VAULT_CONTAINER=<nom> dans .env (sauvegarde refusée : elle n'aurait pas le coffre)";;
+    'OpenBao vault: the copy is empty or unreadable, backup refused') f="coffre OpenBao : copie vide ou illisible, sauvegarde refusée";;
+    'OpenBao vault: %s did not restart, start it by hand') f="coffre OpenBao : %s n'a pas redémarré, à relancer à la main";;
+    'OpenBao vault held outside the standard volume: NOT replaced; the saved copy is in %s') f="coffre OpenBao tenu hors du volume standard : PAS remplacé ; la copie sauvegardée est dans %s";;
     'retention: deleted s3://%s/%s') f="rétention : supprimé s3://%s/%s";;
     'backup NOT encrypted (it holds the secrets of the install): do not copy it elsewhere as it is') f="sauvegarde NON chiffrée (contient les secrets de l'installation) : ne la copiez pas ailleurs telle quelle";;
     'backup: %s (%s bytes)') f="sauvegarde : %s (%s octets)";;
@@ -54,6 +58,8 @@ fr_text() {
     'invalid archive') f="archive invalide";;
     'wrong checksums: damaged archive') f="empreintes incorrectes : archive abîmée";;
     'backup in %s, install in %s: update first (nokker update --version %s)') f="sauvegarde en %s, installation en %s : mettez d'abord à jour (nokker update --version %s)";;
+    'not enough disk space in %s: %s MB free, about %s MB needed (nothing was backed up)') f="pas assez de place disque dans %s : %s Mo libres, environ %s Mo nécessaires (rien n'a été sauvegardé)";;
+    'backup refused: %s is empty or cannot be read back') f="sauvegarde refusée : %s est vide ou ne se relit pas";;
     'restore: confirm with --yes') f="restauration : confirmez avec --yes";;
     'Replace the data of %s with the backup of %s? [y/N] ') f="Remplacer les données de %s par la sauvegarde du %s ? [o/N] ";;
     'aborted') f="abandon";;
@@ -156,7 +162,56 @@ s3_list() { # s3_list <bucket/préfixe> → clés
   s3 GET "$_b?list-type=2&prefix=$_p" | tr '<' '\n' | sed -n 's/^Key>//p'
 }
 
+# VAULT-BACKUP-BEGIN (extrait par tests/backup-vault.sh)
+vault_cid() { # conteneur du coffre : NOKKER_VAULT_CONTAINER (coffre tenu hors de ce compose), sinon le service openbao
+  _n=$(getv NOKKER_VAULT_CONTAINER)
+  if [ -n "$_n" ]; then docker inspect -f '{{.Id}}' "$_n" 2>/dev/null || true; else dc ps -aq openbao 2>/dev/null | head -1; fi
+}
+vault_src() { # vault_src <conteneur> → « bind <dossier> » ou « volume <nom> » : ce qui est RÉELLEMENT monté sur /openbao/file
+  docker inspect -f '{{range .Mounts}}{{if eq .Destination "/openbao/file"}}{{.Type}} {{if eq .Type "volume"}}{{.Name}}{{else}}{{.Source}}{{end}}{{end}}{{end}}' "$1"
+}
+backup_vault() { # backup_vault <archive>. Le dossier copié est lu sur le conteneur, jamais supposé : un coffre déplacé
+  # (dossier de l'hôte, compose séparé) donnait une archive de l'ancien volume, sans aucune erreur (22.12.2026).
+  _c=$(vault_cid)
+  if [ -z "$_c" ]; then
+    [ "$(getv NOKKER_SECRETS_PROVIDER)" = openbao ] || return 0
+    die 'OpenBao vault: container not found; set NOKKER_VAULT_CONTAINER=<name> in .env (backup refused: it would not hold the vault)'
+  fi
+  say 'OpenBao vault (%s, vault stopped during the copy)' "$(vault_src "$_c")"
+  _up=$(docker inspect -f '{{.State.Running}}' "$_c"); _ok=1
+  [ "$_up" = true ] && { docker stop "$_c" >/dev/null || _ok=0; }
+  [ "$_ok" = 1 ] && { docker run --rm --network none --user 0 --volumes-from "$_c:ro" --entrypoint tar "$PGIMG" -C /openbao/file -cf - . > "$1" || _ok=0; }
+  # Relancé même si la copie a échoué : une sauvegarde ne laisse jamais le coffre arrêté.
+  [ "$_up" = true ] && { docker start "$_c" >/dev/null || warn 'OpenBao vault: %s did not restart, start it by hand' "$_c"; }
+  # L'archive est RELUE : au moins un fichier non vide. Un code de retour nul ne prouve pas que le coffre est dedans.
+  [ "$_ok" = 1 ] && tar -tvf "$1" 2>/dev/null | awk '$1 ~ /^-/ && $3 > 0 {n++} END {exit !n}' \
+    || die 'OpenBao vault: the copy is empty or unreadable, backup refused'
+}
+# VAULT-BACKUP-END
+
 # --- backup -----------------------------------------------------------------------------------------------------
+free_mb() { # place libre (Mo) du système de fichiers qui porte $1 (ou son plus proche dossier existant)
+  _p=$1; while [ ! -d "$_p" ] && [ "$_p" != / ] && [ "$_p" != . ]; do _p=$(dirname "$_p"); done
+  df -Pk "$_p" 2>/dev/null | awk 'NR == 2 {print int($4 / 1024)}'
+}
+space_check() { # refus net AVANT de commencer plutôt qu'un disque plein : 4 fois la taille des données + 100 Mo
+  _db=$(dc exec -T postgres psql -U postgres -Atc 'select coalesce(sum(pg_database_size(datname)), 0) from pg_database' 2>/dev/null | tr -d ' \r' | tail -1)
+  case "$_db" in ''|*[!0-9]*) _db=0;; esac
+  _fk=$(du -sk "$DIR/state" "$DIR/vault" "$DIR/config" "$DIR/home" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+  _need=$(( ( _db / 1048576 + _fk / 1024 ) * 4 + 100 ))
+  for _w in "${TMPDIR:-/tmp}" "$([ "$remote" = 1 ] || printf '%s' "$TO")"; do
+    [ -n "$_w" ] || continue
+    _free=$(free_mb "$_w"); case "$_free" in ''|*[!0-9]*) continue;; esac
+    [ "$_free" -ge "$_need" ] || die 'not enough disk space in %s: %s MB free, about %s MB needed (nothing was backed up)' "$_w" "$_free" "$_need"
+  done
+}
+verify_dumps() { # chaque dump est relu par pg_restore --list, les fichiers par tar : un code de retour nul ne prouve rien
+  for _d in nokker corthexis; do
+    [ -s "$B/db/$_d.dump" ] && dc exec -T postgres pg_restore --list < "$B/db/$_d.dump" >/dev/null 2>&1 \
+      || die 'backup refused: %s is empty or cannot be read back' "$_d"
+  done
+  [ -s "$B/files.tar" ] && tar -tf "$B/files.tar" >/dev/null 2>&1 || die 'backup refused: %s is empty or cannot be read back' files
+}
 do_backup() {
   case "$TO" in s3://*) remote=1;; *) remote=0;; esac
   if [ "$remote" = 1 ] || [ -n "$ENCRYPT" ] || [ -n "${NOKKER_BACKUP_PASSPHRASE:-}" ]; then
@@ -164,24 +219,22 @@ do_backup() {
   fi
   need curl || [ "$remote" = 0 ] || die 'curl is required for S3'
   dc ps --status running --services 2>/dev/null | grep -qx postgres || die 'postgres is not running (nokker doctor --fix)'
+  space_check
   TS=$(date -u +%Y%m%dT%H%M%SZ); W=$(mktemp -d); trap 'rm -rf "$W"' EXIT; umask 077
   B="$W/nokker-backup-$TS"; mkdir -p "$B/db"
   ver=$(sed -n 's/^NOKKER_VERSION=//p' "$DIR/VERSION" 2>/dev/null || getv NOKKER_VERSION)
   printf '{"format": 1, "created": "%s", "version": "%s", "project": "%s", "profiles": "%s"}\n' \
     "$TS" "$ver" "$PROJECT" "$(getv COMPOSE_PROFILES)" > "$B/meta.json"
   say 'databases (pg_dump)'
-  for db in nokker corthexis; do dc exec -T postgres pg_dump -U postgres -Fc "$db" > "$B/db/$db.dump"; done
+  # trace_calls (docs/TRACES.md) : prompts et réponses gardés pour le diagnostic. Jamais sauvegardés : la table revient vide.
+  for db in nokker corthexis; do dc exec -T postgres pg_dump -U postgres -Fc --exclude-table-data=trace_calls "$db" > "$B/db/$db.dump"; done
   dc exec -T postgres pg_dumpall -U postgres --globals-only --no-role-passwords > "$B/db/globals.sql"
   say 'files (.env, config, state, vault)'
   tar -C "$DIR" -cf "$B/files.tar" .env config state vault $( [ -f "$DIR/backup.env" ] && echo backup.env ) $( [ -d "$DIR/home" ] && echo home )
-  if dc ps --services 2>/dev/null | grep -qx openbao; then
-    say 'OpenBao vault (volume %s_vault, vault stopped during the copy)' "$PROJECT"
-    dc stop openbao >/dev/null 2>&1 || true
-    docker run --rm --network none -v "${PROJECT}_vault:/v:ro" --entrypoint tar "$PGIMG" -C /v -cf - . > "$B/vault-volume.tar"
-    dc start openbao >/dev/null 2>&1 || true
-  fi
+  backup_vault "$B/vault-volume.tar"
+  verify_dumps
   ( cd "$B" && sha256sum meta.json files.tar db/* $( [ -f vault-volume.tar ] && echo vault-volume.tar ) > SHA256SUMS ) 2>/dev/null \
-    || ( cd "$B" && shasum -a 256 meta.json files.tar db/* > SHA256SUMS )
+    || ( cd "$B" && shasum -a 256 meta.json files.tar db/* $( [ -f vault-volume.tar ] && echo vault-volume.tar ) > SHA256SUMS )
   tar -C "$W" -cf "$W/out.tar" "nokker-backup-$TS"
   name="nokker-backup-$TS.tar"; out="$W/out.tar"
   if [ "$ENCRYPT" = 1 ]; then enc "$W/out.tar" "$W/out.tar.enc"; out="$W/out.tar.enc"; name="$name.enc"; fi
@@ -194,12 +247,14 @@ do_backup() {
            | while read -r k; do s3 DELETE "$b/$k" -o /dev/null && say 'retention: deleted s3://%s/%s' "$b" "$k"; done
        fi;;
     *) mkdir -p "$TO"; chmod 700 "$TO"; cp "$out" "$TO/$name"; chmod 600 "$TO/$name"; dest="$TO/$name"
+       cmp -s "$out" "$dest" || die 'backup refused: %s is empty or cannot be read back' "$dest"
        [ "$ENCRYPT" = 1 ] || warn 'backup NOT encrypted (it holds the secrets of the install): do not copy it elsewhere as it is'
        if [ "$KEEP" -gt 0 ]; then
          ls -1 "$TO"/nokker-backup-*.tar* 2>/dev/null | sort -r | tail -n +"$((KEEP + 1))" | while read -r f; do rm -f "$f"; done
        fi;;
   esac
   say 'backup: %s (%s bytes)' "$dest" "$size"
+  [ -z "${NOKKER_BACKUP_RESULT_FILE:-}" ] || printf '%s\n' "$dest" > "$NOKKER_BACKUP_RESULT_FILE"   # chemin pour install.sh --update
 }
 
 # --- restore ----------------------------------------------------------------------------------------------------
@@ -239,7 +294,12 @@ do_restore() {
   for db in nokker corthexis; do
     dc exec -T postgres pg_restore -U postgres -d "$db" --clean --if-exists --exit-on-error < "$B/db/$db.dump"
   done
-  if [ -f "$B/vault-volume.tar" ]; then
+  _c=$(vault_cid); _s=""; [ -z "$_c" ] || _s=$(vault_src "$_c")
+  if [ -f "$B/vault-volume.tar" ] && { [ "$(getv NOKKER_VAULT_EXTERNAL)" = 1 ] || case "$_s" in ''|"volume ${PROJECT}_vault") false;; esac; }; then
+    # Coffre tenu ailleurs (dossier de l'hôte, compose séparé) : peut servir à d'autres et avoir sa propre clé. On ne l'écrase pas.
+    mkdir -p "$DIR/vault-restore"; cp "$B/vault-volume.tar" "$DIR/vault-restore/"; chmod 700 "$DIR/vault-restore"
+    warn 'OpenBao vault held outside the standard volume: NOT replaced; the saved copy is in %s' "$DIR/vault-restore/vault-volume.tar"
+  elif [ -f "$B/vault-volume.tar" ]; then
     say 'OpenBao vault'
     docker volume rm "${PROJECT}_vault" >/dev/null 2>&1 || true; docker volume create "${PROJECT}_vault" >/dev/null
     docker run --rm -i --network none -v "${PROJECT}_vault:/v" --entrypoint tar "$PGIMG" -C /v -xf - < "$B/vault-volume.tar"

@@ -28,9 +28,10 @@ NEVER_BY_KNOCK = frozenset({
     "household:guardian", "pages:publish", "wall:publish", "ops:prod", "home:strong",
     "permissions:relayed_connector", "permissions:local_connector_strong",
     "effect:send_external", "effect:spend",
+    "household:invite",  # inviter ouvre l'accès au foyer : jamais d'un toc (la variante `:relayed` est couverte par le préfixe)
 })
 # Familles entières jamais par un toc (paiements, auto-amélioration), quelle que soit la règle exacte.
-NEVER_BY_KNOCK_PREFIXES = ("payments:", "improve:", "ops:prod:")
+NEVER_BY_KNOCK_PREFIXES = ("payments:", "improve:", "ops:prod:", "effect:send_external:", "household:invite:")  # toutes les variantes d'envoi (same_domain, relayed…)
 
 # Fenêtre d'une carte armée : 60 s au plus (la config peut la réduire, jamais l'allonger).
 APPROVE_MAX_WINDOW_S = 60.0

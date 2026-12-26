@@ -46,6 +46,7 @@ SCRUBBED: tuple[tuple[str, str, int | None], ...] = (
     ("bs_", HEX, 16), ("bf_", B64URL, 16),  # session et image du navigateur en direct
     ("cs_", HEX, 16),    # session de code
     ("dk_", HEX, 16), ("dt_", HEX, 16), ("ds_", HEX, 16),  # bureau : nœud, tâche, étape
+    ("ad_", HEX, 16), ("al_", HEX, 16),  # atelier : brouillon et script installé
     ("cast_", HEX, 12), ("cr_", HEX, 12),  # diffusion et sa demande
     ("ep_", HEX, 12), ("rs_", HEX, 12), ("dy_", HEX, 12),  # contexte : épisode, réservoir, jour
     ("fh_", HEX, 16),    # crochet de forge
@@ -66,6 +67,8 @@ SECRET_MIN = 20
 
 # Préfixe -> raison de ne pas le caviarder.
 SAFE: dict[str, str] = {
+    "ctl_": "identifiant de la bulle « Prendre la main » (docs/BROWSER-POOL.md) : empreinte de la session du pool, vit dans l'état de la bulle du "
+            "testeur, jamais dans un texte du modèle",
     "acc_": "identifiant d'appareil ACCORD (docs/ACCORD-DEVICE.md) : montré à la personne dans l'app (liste des "
             "appareils) et écrit au ledger (`via`), jamais dans un texte du modèle",
     "call_": "identifiant d'appel d'outil : n'est jamais montré ni cité (client et journal seulement)",

@@ -36,6 +36,10 @@ def test_factory_gets_the_agreed_signature(tmp_path, cluster, fake_upstream):
     read = src.call("read_file", {"path": "/work/a.txt"}, CTX)
     assert "hello" in read.content and root not in read.content  # lu côté noyau, chemins du pod seulement
     assert src.call("terminal", {"command": "make test"}, CTX).content.count("ran:make test") == 1
-    assert src.run_hook(CTX.thread_id, "./hook.sh", "{}", 5)[0] == 0 and pod.commands[-1] == "./hook.sh"
+    # commande du noyau (crochet, script ssh) : processus neuf par `kubectl exec` direct, JAMAIS par l'environnement
+    # (son instantané de shell) ; un environnement sans `kubectl` : refus, rien ne part
+    with pytest.raises(AttributeError):
+        src.run_hook(CTX.thread_id, "./hook.sh", "{}", 5)
+    assert "./hook.sh" not in pod.commands
     src.close()
     assert pod.closed

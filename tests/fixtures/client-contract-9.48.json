@@ -1,0 +1,254 @@
+{
+  "events": {
+    "attachment.skipped": [
+      {
+        "example": {
+          "count": 1,
+          "reason": "no_vision",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "count",
+          "reason",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "no_vision"
+      },
+      {
+        "example": {
+          "count": 2,
+          "reason": "too_small",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "count",
+          "reason",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "too_small"
+      },
+      {
+        "example": {
+          "count": 1,
+          "reason": "unreadable",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "count",
+          "reason",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "unreadable"
+      }
+    ],
+    "ssh.session": [
+      {
+        "example": {
+          "hosts": [
+            "hote-b"
+          ],
+          "max": 100,
+          "state": "opened",
+          "thread_id": "th_example",
+          "until": "2027-01-15T08:30:00Z",
+          "used": 0
+        },
+        "keys": [
+          "hosts",
+          "max",
+          "state",
+          "thread_id",
+          "until",
+          "used"
+        ],
+        "variant": "opened"
+      },
+      {
+        "example": {
+          "hosts": [
+            "hote-b"
+          ],
+          "max": 100,
+          "state": "closed",
+          "thread_id": "th_example",
+          "until": "2027-01-15T08:30:00Z",
+          "used": 0
+        },
+        "keys": [
+          "hosts",
+          "max",
+          "state",
+          "thread_id",
+          "until",
+          "used"
+        ],
+        "variant": "closed"
+      },
+      {
+        "example": {
+          "hosts": [
+            "hote-b"
+          ],
+          "max": 100,
+          "state": "expired",
+          "thread_id": "th_example",
+          "until": "2027-01-15T08:30:00Z",
+          "used": 0
+        },
+        "keys": [
+          "hosts",
+          "max",
+          "state",
+          "thread_id",
+          "until",
+          "used"
+        ],
+        "variant": "expired"
+      }
+    ],
+    "turn.chunk": [
+      {
+        "example": {
+          "call_index": 0,
+          "seq": 1,
+          "text": "brouillon 00 brouillon ",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "call_index",
+          "seq",
+          "text",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "text"
+      },
+      {
+        "example": {
+          "call_index": 0,
+          "reset": true,
+          "seq": 8,
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "call_index",
+          "reset",
+          "seq",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "reset"
+      }
+    ],
+    "turn.thinking": [
+      {
+        "example": {
+          "call_index": 0,
+          "state": "start",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "call_index",
+          "state",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "start"
+      },
+      {
+        "example": {
+          "call_index": 0,
+          "state": "end",
+          "thread_id": "th_example",
+          "turn_id": "th_example:0"
+        },
+        "keys": [
+          "call_index",
+          "state",
+          "thread_id",
+          "turn_id"
+        ],
+        "variant": "end"
+      }
+    ]
+  },
+  "routes": {
+    "GET /v1/threads/{id}/ssh-session": [
+      {
+        "keys": [
+          "open"
+        ],
+        "status": 200,
+        "variant": "closed"
+      },
+      {
+        "keys": [
+          "hosts",
+          "max",
+          "open",
+          "thread_id",
+          "until",
+          "used"
+        ],
+        "status": 200,
+        "variant": "open"
+      },
+      {
+        "keys": [
+          "error"
+        ],
+        "status": 401,
+        "variant": "no_token"
+      }
+    ],
+    "POST /v1/threads/{id}/ssh-session/close": [
+      {
+        "keys": [
+          "closed",
+          "used"
+        ],
+        "status": 200,
+        "variant": "closed"
+      },
+      {
+        "keys": [
+          "error"
+        ],
+        "status": 401,
+        "variant": "no_token"
+      }
+    ]
+  },
+  "sse": {
+    "nokker.thinking": {
+      "chunk_keys": [
+        "choices",
+        "created",
+        "id",
+        "model",
+        "nokker",
+        "object"
+      ],
+      "keys": [
+        "call_index",
+        "state"
+      ],
+      "nokker_keys": [
+        "thinking"
+      ],
+      "states": [
+        "start",
+        "end"
+      ]
+    }
+  }
+}

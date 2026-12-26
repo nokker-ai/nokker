@@ -27,6 +27,7 @@ from nokker.household.paper.tools import CARD_TOOLS, PAPER_TOOLS
 
 RULE_CALENDAR = "paper:calendar"
 RULE_SHARE = "paper:share"
+RULE_SHARE_HOUSEHOLD = "paper:share_household"
 RULE_PAYMENT = "paper:payment"
 MAX_REASON_LINES = 40
 
@@ -83,6 +84,11 @@ class PaperGates:
             return _hitl(call, RULE_SHARE, f"partager « {doc.title} » ({doc.kind}) avec {email} : une copie va dans "
                                            "son espace Papiers, elle y reste même si tu supprimes la tienne",
                          "standard")
+        if call.name == "paper_share_household":
+            doc = svc.document(a.get("document_id"))
+            return _hitl(call, RULE_SHARE_HOUSEHOLD, f"partager « {doc.title} » ({doc.kind}) avec le foyer : visible de tous les "
+                                                     "adultes du foyer et de l'agent Courrier (lecture seule) ; tu retires le "
+                                                     "partage quand tu veux, sans carte", "standard")
         plan, export = svc.payment_card(a)
         if export is None:
             return _allow(call, f"{RULE_PAYMENT}:nothing", "paiement non préparable : " + "; ".join(plan.problems))
@@ -122,4 +128,4 @@ class PaperGates:
         return getattr(self.inner, name)
 
 
-__all__ = ["RULE_CALENDAR", "RULE_PAYMENT", "RULE_SHARE", "PaperGates"]
+__all__ = ["RULE_CALENDAR", "RULE_PAYMENT", "RULE_SHARE", "RULE_SHARE_HOUSEHOLD", "PaperGates"]

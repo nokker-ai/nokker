@@ -180,6 +180,11 @@ class ContextManager:
             return fn(thread_id, first)
         return [t for t in self.store.history(thread_id) if t.index >= first]
 
+    def episode_turns(self, ep: Episode) -> list[Turn]:
+        """Les tours qu'un épisode résume (classe de données d'un résumé : le max de ces tours, `core/data_class.py`)."""
+        return [t for t in self._history_from(ep.thread_id, ep.first_turn)
+                if ep.last_turn is None or t.index <= ep.last_turn]
+
     def _turn_tokens(self, turn: Turn, st: ViewState | None = None, shed: dict[str, str] | None = None) -> int:
         """Tokens estimés d'un tour tel que le modèle le VOIT (les résultats délestés comptent pour leur stub, l'en-tête
         figé pour sa longueur tant qu'il n'est pas délesté). `shed` : stubs supplémentaires à supposer (le report de
@@ -303,6 +308,18 @@ class ContextManager:
         with self._lock(thread_id):
             self.state(thread_id)
             return self._close(thread_id, reason)
+
+    def close_if_silent(self, thread_id: str, now: float | None = None) -> str | None:
+        """Clôt l'épisode ouvert du fil s'il est silencieux depuis `silence_gap_s` (balayage `nokker/context/silence.py`). Le seuil est
+        relu SOUS le verrou du fil : un tour arrivé entre-temps relance l'horloge et l'épisode reste ouvert. Rend la raison, ou None."""
+        with self._lock(thread_id):
+            st = self.state(thread_id)
+            ep = self.episodes.current(thread_id)
+            if ep is None or ep.last_turn is None or not st.last_turn_at:
+                return None
+            if (self.clock() if now is None else now) - st.last_turn_at < self.budgets.silence_gap_s:
+                return None
+            return "silence" if self._close(thread_id, "silence") else None
 
     def _finish_episode(self, ep: Episode, turns: list[Turn], reason: str, now: float) -> None:
         try:

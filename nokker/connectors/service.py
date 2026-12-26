@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from nokker.connectors import TestResult, test_connection
 from nokker.connectors.errors import ConnectorError
 from nokker.connectors.grants import LEVELS, RANK, Grant, GrantEvent, GrantStore, check_level
-from nokker.connectors.mail import PRESET_HELP, PRESETS, ZOHO_REGIONS, normalize_settings
+from nokker.connectors.mail import PRESET_HELP, PRESETS, ZOHO_REGIONS, clean_secret, normalize_settings
 from nokker.connectors.store import KINDS, ConnectorStore, Status, check_label, is_multi
 from nokker.tenancy.names import member_name
 
@@ -184,9 +184,11 @@ class Connectors:
     def _tested(self, kind: str, settings: dict[str, Any], secret: str) -> tuple[dict[str, Any], str, TestResult]:
         if kind not in KINDS:
             raise ConnectorError("bad_settings", f"nature inconnue : {kind}")
+        preset = None
         if kind == "mail":
             settings = normalize_settings(settings)
-        secret = str(secret or "").strip()
+            preset = settings.get("preset")
+        secret = clean_secret(secret, preset)  # espaces insécables d'un mot de passe d'application collé (cf mail.clean_secret)
         if (isinstance(settings, dict) and settings.get("auth") == "oauth") or secret.startswith("oauth:"):
             # un compte OAuth se relie par le flux du fournisseur (§3), jamais par la route des mots de passe
             raise ConnectorError("unsupported", "ce compte se relie par la connexion de son fournisseur (Microsoft, Google)")
@@ -299,6 +301,10 @@ class Connectors:
             out["state"] = "reconnect"
         if mine and hit:
             out["oauth_account"] = {"id": oa_id, "email": hit[0].email, "state": state, "connectors": n}
+            if state == "reconnect" and hit[0].provider == "google":  # dit POURQUOI (mode Test : jeton valable 7 jours)
+                from nokker.connectors.oauth import GOOGLE_WEEKLY
+
+                out["oauth_account"]["message"] = GOOGLE_WEEKLY
         return out
 
     def shared(self, account_id: str) -> list[Shared]:
@@ -412,7 +418,7 @@ class Connectors:
         hh = self._hh(account.account_id)
         return oauth.start(tenant_id=self._current_tenant(), account_id=account.account_id, provider=provider,
                            services=services, label=label, household_id=hh.household_id if hh else "",
-                           oauth_account=oa)
+                           oauth_account=oa, return_to=str(body.get("return") or ""))
 
     def oauth_reconnect(self, account: Any, oa_id: str) -> dict[str, Any]:
         oauth = self._oauth()
@@ -444,9 +450,10 @@ class Connectors:
                 continue
             base = {"auth": "oauth", "provider": acc.provider, "oauth_account": acc.id}
             if kind == "mail":
-                if acc.provider != "microsoft":
+                preset = {"microsoft": "outlook", "google": "gmail"}.get(acc.provider)
+                if preset is None:
                     continue
-                settings = normalize_settings({**base, "preset": "outlook", "address": acc.email})
+                settings = normalize_settings({**base, "preset": preset, "address": acc.email})
             elif kind == "calendar":
                 settings = {**base, "mode": "google" if acc.provider == "google" else "graph", "email": acc.email}
             else:

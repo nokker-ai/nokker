@@ -382,6 +382,7 @@ class ChannelCore:
     limiter: RateLimiter = field(default_factory=RateLimiter)
     transcriber: Transcriber | None = None
     default_lang: str = "fr"
+    class_gate: Any = None  # `voice/class_gate.VoiceClassGate` ; None (politique inerte) : comportement d'avant
     _locks: dict[str, threading.Lock] = field(default_factory=dict, repr=False)
     _guard: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
@@ -416,6 +417,11 @@ class ChannelCore:
             text = (msg.text or "").strip()
             if msg.voice is not None and not text:
                 if self.transcriber is None:
+                    self._say(msg, t["voice_off"])
+                    return
+                if self.class_gate is not None and not self.class_gate.dictation_ok(
+                        scoped_thread_id(account.tenant_id, msg.thread_key)):
+                    logger.info("dictée refusée (%s), canal %s", "dictation_class_refused", self.channel)  # jamais le contenu
                     self._say(msg, t["voice_off"])
                     return
                 try:

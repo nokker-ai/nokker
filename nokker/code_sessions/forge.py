@@ -22,6 +22,8 @@ import tempfile
 from collections.abc import Callable
 from urllib.parse import urlsplit
 
+from nokker.tools import git_safe
+
 _USERINFO = re.compile(r"(\b[a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s'\"]+@")
 _SEGMENT = re.compile(r"^[A-Za-z0-9._~][A-Za-z0-9._~-]*$")
 _HOST = re.compile(r"^[a-z0-9.-]+(:[0-9]{1,5})?$")
@@ -113,7 +115,8 @@ def clone(url: str, dest: str, token: str | None, *, ref: str | None = None, dep
             env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
         # Sortie par mandataire (Lokkal : core n'a ni DNS ni route, il sort par egress) : git lit ces variables lui-même.
         env.update({k: os.environ[k] for k in _PROXY_ENV if os.environ.get(k)})
-        argv = ["git", "clone", "--no-recurse-submodules", "--quiet"]
+        env = git_safe.protect(env, allow=("https",))  # https seul, par l'environnement (passe avant la config)
+        argv = [git_safe.GIT, "clone", "--no-recurse-submodules", "--quiet"]
         if ref:
             argv += ["--branch", ref, "--single-branch"]
         if depth:

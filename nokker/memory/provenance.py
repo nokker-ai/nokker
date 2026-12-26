@@ -418,6 +418,7 @@ def recall_line(r: Any, limit: int) -> str:
     from nokker.qa.untrusted import inline, neutralize_date, neutralize_env
 
     p = getattr(r, "provenance", "") or ""
+    limit = max(limit, int(getattr(r, "limit", 0) or 0))  # corps de note : sa propre borne, jamais rognée à celle de l'extrait
     if not is_third_party(p):
         return neutralize_date(neutralize_env(f"- [{r.note}] (score {r.score:.2f}) {r.text[:limit]}"))
 

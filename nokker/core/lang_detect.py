@@ -10,6 +10,7 @@ plus que la seconde. « ok », « oui », « merci » seuls ne basculent donc ri
 à deux langues (« la », « il », « a », « in », « was », « non », « come »…) ne figurent dans aucune liste."""
 from __future__ import annotations
 
+import json
 import re
 
 MAX_CHARS = 4000
@@ -85,6 +86,54 @@ def _drop_commands(text: str) -> str:
         out.append(" ".join(keep))
     return "\n".join(out)
 
+# JSON (un script collé, des données) : ses clés et ses valeurs d'un mot ne sont pas de la prose (« di », « per », « con »,
+# « che » en clés faisaient lire un script comme de l'italien). Un JSON lisible est remplacé par ses seules valeurs-texte
+# de `PROSE_WORDS` mots ou plus (une phrase dans un champ `message` compte encore) ; un JSON coupé ou mal formé perd ses
+# clés (`"x":`) et ses chaînes sans espace.
+PROSE_WORDS = 3
+_JSON_START = re.compile(r"[\[{]")
+_JSON_KEY = re.compile(r'"(?:[^"\\\n]|\\.)*"\s*:')
+_JSON_TOKEN = re.compile(r'"(?:[^"\\\s]|\\.)*"')
+_DECODER = json.JSONDecoder()
+
+
+def _prose_values(obj: object, out: list[str]) -> None:
+    if isinstance(obj, str):
+        if len(obj.split()) >= PROSE_WORDS:
+            out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _prose_values(v, out)
+    elif isinstance(obj, list):
+        for v in obj:
+            _prose_values(v, out)
+
+
+MAX_JSON_TRIES = 64  # essais de lecture par message (un texte fait de « [[[[ » ne coûte pas une lecture par crochet)
+
+
+def _drop_json(text: str) -> str:
+    out, pos, tries = [], 0, 0
+    for m in _JSON_START.finditer(text):
+        if m.start() < pos:
+            continue
+        tries += 1
+        if tries > MAX_JSON_TRIES:
+            break
+        try:
+            obj, end = _DECODER.raw_decode(text, m.start())
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(obj, (dict, list)) or not obj:
+            continue
+        prose: list[str] = []
+        _prose_values(obj, prose)
+        out += [text[pos:m.start()], " ", "\n".join(prose), " "]
+        pos = end
+    rest = "".join(out) + text[pos:]
+    return _JSON_TOKEN.sub(" ", _JSON_KEY.sub(" ", rest))
+
+
 _WORDS: dict[str, frozenset[str]] = {
     "fr": frozenset(
         "les des du est et je nous vous ils elles pas pour dans avec que qui sur ce cette ces mon mes au aux mais où donc "
@@ -113,8 +162,8 @@ _GERMAN_CHARS = re.compile(r"[ßäöü]")
 
 
 def scores(text: str) -> dict[str, int]:
-    """Nombre de mots-outils de chaque langue dans `text` (code, liens et adresses retirés)."""
-    body = _drop_commands(_URL.sub(" ", _CODE.sub(" ", (text or "")[:MAX_CHARS]))).lower()
+    """Nombre de mots-outils de chaque langue dans `text` (code, JSON, liens et adresses retirés)."""
+    body = _drop_commands(_URL.sub(" ", _drop_json(_CODE.sub(" ", (text or "")[:MAX_CHARS])))).lower()
     words = _WORD.findall(body)
     out = {lang: sum(1 for w in words if w in vocab) for lang, vocab in _WORDS.items()}
     if _GERMAN_CHARS.search(body):

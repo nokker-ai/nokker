@@ -22,7 +22,9 @@ La clé privée : lue au coffre (X4, référence `secret:NOM` de l'inventaire) a
 par l'entrée standard (jamais dans la ligne de commande), écrite dans un fichier 0600 d'un dossier temporaire du bac à
 sable, effacée à la fin de la commande. Elle n'entre jamais dans un argument d'outil, un résultat ou le contexte du
 modèle ; sa valeur est de toute façon caviardée (coffre → `redact_result`). Le client ssh tourne DANS le bac à sable
-du fil (comme `terminal`), avec un known_hosts réduit aux lignes des hôtes touchés.
+du fil (comme `terminal`), avec un known_hosts réduit aux lignes des hôtes touchés, dans un PROCESSUS NEUF à
+environnement fixe (`CodeToolSource.run_hook`), jamais par le shell de l'exécuteur ni son instantané ; une lecture sans
+carte passe aussi côté distant par `env -i` + bash sans démarrage (`remote_fresh`).
 
 Bac à sable docker de Lokkal (réseau interne) : le client sort par le proxy `egress` en CONNECT (`NOKKER_SSH_PROXY`,
 posé par dockerproxy ; `nc -X connect`). egress n'ouvre que les adresses ET ports déclarés : le noyau lui écrit la liste
@@ -33,7 +35,11 @@ la commande, sinon le client ssh refuse de tourner.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
+import logging
+import time
+import re
 import shlex
 import threading
 from collections.abc import Callable
@@ -42,10 +48,33 @@ from pathlib import Path
 from typing import Any
 
 from nokker.core import model_texts as mt
+from nokker.core import ssh_session_texts as st
 from nokker.core.ports import ToolContext, ToolSpec, call_effect
 from nokker.core.turn import Decision, Effect, Gate, ToolCall, ToolResult, Turn, Verdict
+from nokker.qa.permissions import OVER_USER_ASK
 from nokker.qa.untrusted import fenced_result as fenced
 from nokker.tools.code import classify_command, hardline_reason
+from nokker.tools.ssh_grammar import (
+    REFUSED_MARK,
+    REFUSED_RC,
+    Refused,
+    admitted_form,
+    compound_reads,
+    remote_command,
+    validate,
+)
+from nokker.tools.ssh_session import (
+    SESSION_RULE,
+    ActiveWindow,
+    DiagSessions,
+    MAX_HOSTS,
+    clean_reason,
+    commands_text,
+    card_fields,
+    iso,
+    scrub_output,
+    why_text,
+)
 from nokker.tools.hosts import (
     Host,
     Inventory,
@@ -57,7 +86,26 @@ from nokker.tools.hosts import (
     parse_scanned,
 )
 
+logger = logging.getLogger("nokker.tools.ssh.timing")
+
+
+@contextlib.contextmanager
+def _timed(step: str):
+    """Chronomètre d'une étape de `ssh_run` (journal DEBUG `nokker.tools.ssh.timing` : `ssh_run <étape> <ms>`), sans aucun contenu :
+    sert à situer les secondes d'avant et d'après le conteneur. Coût nul hors DEBUG."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        yield
+        return
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        logger.debug("ssh_run %s %.0f ms", step, (time.perf_counter() - t0) * 1000)
+
+
 SSH_TOOLS = ("ssh_hosts", "ssh_run", "ssh_copy", "ssh_trust")
+DIAG_TOOLS = ("ssh_session_open", "ssh_session_close")  # seulement avec `local.ops.diag_session.enabled` (docs/SSH-SESSION-CARD.md)
+SESSION_ALLOW_RULE = "ops:session"  # ALLOW du plancher : une commande admise par la grammaire, dans la fenêtre
 REMOTE_TOOLS = ("ssh_run", "ssh_copy")  # touchent un hôte : toujours au journal d'audit, même en lecture
 DEFAULT_TIMEOUT_S = 60
 MAX_TIMEOUT_S = 600
@@ -68,12 +116,16 @@ TRUST_RULE = "ops:trust_host"
 SUBAGENT_MARK = "/sa-"
 
 # (thread_id, commande, stdin, délai) -> (code de sortie ou None, sortie) : le bac à sable du fil
-# (`SessionCodeTools.run_hook` : docker exec dans le container de la session, ou l'hôte en backend local).
+# (`SessionCodeTools.run_hook` : processus neuf, docker exec dans le container de la session, ou l'hôte en local).
 Sandbox = Callable[[str, str, str, int], tuple[int | None, str]]
 
-# Options communes du client : aucune config de l'utilisateur (-F /dev/null), pas d'agent, pas de redirection, pas de
-# mot de passe, pas de multiplexage (la clé est effacée après CHAQUE commande), known_hosts fourni par nous seul.
-_BASE_OPTS = ("-F", "/dev/null", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+# Options communes du client : aucune config (-F /dev/null : ni ~/.ssh/config, ni /etc/ssh/ssh_config, donc ni Include,
+# ni Match exec, ni ProxyCommand/LocalCommand venus d'un fichier), TOUT en ligne de commande ; pas d'agent, pas de
+# redirection, pas de mot de passe, pas de commande locale, pas de multiplexage (connexion NEUVE à chaque appel :
+# ControlMaster=no, ControlPath=none ; la clé est effacée après CHAQUE commande), known_hosts fourni par nous seul.
+# ProxyCommand : posée par le script (`none`, egress ou le saut) ; ProxyJump=none ne l'empêche pas (vérifié, OpenSSH 9.6).
+_BASE_OPTS = ("-F", "/dev/null", "-o", "BatchMode=yes", "-o", "ProxyJump=none", "-o", "LocalCommand=none",
+              "-o", "CertificateFile=none", "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
               "-o", "GlobalKnownHostsFile=/dev/null", "-o", "UpdateHostKeys=no", "-o", "CheckHostIP=no",
               "-o", "HashKnownHosts=no", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
               "-o", "ServerAliveCountMax=2", "-o", "ControlMaster=no", "-o", "ControlPath=none",
@@ -85,8 +137,21 @@ _KH_MARK = "@@nokker-known-hosts@@"
 # ignorée (connexion directe, comme en backend local).
 _PROXY_LINES = (
     'PX=""; case "${NOKKER_SSH_PROXY:-}" in ""|*[!A-Za-z0-9.:_-]*) ;; *) PX=$NOKKER_SSH_PROXY;; esac',
-    'JPX=""; [ -z "$PX" ] || JPX="\'-oProxyCommand=nc -X connect -x $PX %%h %%p\'"',
+    'JPX="\'-oProxyCommand=none\'"; [ -z "$PX" ] || JPX="\'-oProxyCommand=nc -X connect -x $PX %%h %%p\'"',
+    'PC=none; [ -z "$PX" ] || PC="nc -X connect -x $PX %h %p"',
 )
+# Lecture distante SANS carte (et commande de la session de diagnostic) : le shell de login distant lit ses fichiers de
+# démarrage (qu'une commande approuvée a pu modifier) ; la commande y passe par `env -i` + bash sans démarrage, en
+# CHEMINS ABSOLUS (un alias ou une fonction ne détourne pas un mot qui contient un `/`).
+_REMOTE_ENV = ("/usr/bin/env", "-i", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/usr/local/sbin",
+               "LANG=C.UTF-8", "LC_ALL=C.UTF-8", "TERM=dumb", "/bin/bash", "--noprofile", "--norc", "-c")
+
+
+def remote_fresh(command: str) -> str:
+    """La commande distante d'une lecture : processus neuf à environnement fixe sur l'hôte (voir `_REMOTE_ENV`)."""
+    return shlex.join([*_REMOTE_ENV, command])
+
+
 # uid inconnu de l'image (le bac à sable tourne sous l'uid de l'utilisateur) : le client ssh refuse de tourner sans
 # entrée passwd ; nss_wrapper la fournit le temps de la commande, dans le dossier temporaire.
 _NSS_LINES = (
@@ -128,11 +193,33 @@ def _specs() -> list[tuple[str, str, Effect, dict[str, Any]]]:
     ]
 
 
+def _diag_specs(diag: DiagSessions) -> list[tuple[str, str, Effect, dict[str, Any]]]:
+    cfg = diag.cfg
+    return [
+        ("ssh_session_open", (f"Demande UNE session de diagnostic en LECTURE SEULE sur des hôtes de l'inventaire : une carte "
+                              f"forte, signée par l'utilisateur, puis {cfg.max_commands} commandes de lecture au plus pendant "
+                              f"{cfg.minutes_default} minutes (défaut ; {cfg.minutes_max} au plus) passent par ssh_run sans une "
+                              f"carte par commande. Commandes admises : {commands_text()}. Rien d'autre n'est dispensé ; la "
+                              "session ne se prolonge pas."), Effect.WRITE, {
+            "type": "object", "required": ["hosts", "reason"], "properties": {
+                "hosts": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_HOSTS,
+                          "description": "noms d'hôtes de l'inventaire (ssh_hosts)"},
+                "minutes": {"type": "integer", "description": f"durée (défaut {cfg.minutes_default}, max {cfg.minutes_max})"},
+                "reason": {"type": "string", "description": "pourquoi : montré à l'utilisateur sur la carte"}}}),
+        ("ssh_session_close", "Ferme tout de suite la session de diagnostic du fil (retour aux cartes par commande).",
+         Effect.READ, {"type": "object", "properties": {}}),
+    ]
+
+
 def _effect_of(name: str) -> Callable[[dict[str, Any]], Effect] | None:
     if name == "ssh_run":
-        return lambda a: classify_command(str(a.get("command", "")))
+        # Hôte DISTANT : le noyau ne voit pas ses fichiers ; une commande qui nomme un chemin n'est jamais une lecture.
+        return lambda a: classify_command(str(a.get("command", "")), remote=True)
     if name == "ssh_copy":
-        return lambda a: Effect.WRITE if str(a.get("local_path") or "").strip() else Effect.READ
+        # Rapatrier un fichier d'un hôte DISTANT le LIT (dans la réponse, ou dans le dossier de travail puis `read_file`) : comme
+        # `cat`, le noyau ne voit pas ce fichier (secret, .env, clé) : jamais une lecture sans carte (22.12.2026). Le sens
+        # local → distant n'existe pas dans cet outil. DESTRUCTIVE = la carte (forte) est GARANTIE quel que soit le mode.
+        return lambda a: Effect.DESTRUCTIVE
     if name == "ssh_trust":
         return lambda a: Effect.WRITE if str(a.get("fingerprint") or "").strip() else Effect.READ
     return None
@@ -155,8 +242,35 @@ class SshToolSource:
     workspace_path: Callable[[str, str], str] | None = None
     core: bool = False
     egress_allow_path: Path | None = None  # liste des hôtes ouverts par egress (Lokkal), écrite à l'ouverture de session
+    # Session de diagnostic en lecture seule (docs/SSH-SESSION-CARD.md) : None = éteinte, rien ne change (ni outil, ni
+    # plancher, ni chemin d'exécution). `known_secrets` : le coffre de valeurs connues (`KnownSecrets`), pour caviarder les sorties.
+    diag: DiagSessions | None = None
+    known_secrets: Callable[[], Any] | None = None
+    # Caviardage OBLIGATOIRE des lectures sans carte de `ssh_run` (`nokker/tools/read_output_guard.py`, 23.12.2026) :
+    # câblé par le serveur (`tool_scrubber(invariants.redact_result)`) ; None ou `scrub_enabled` faux = aucune commande
+    # distante n'est une lecture sans carte, et une sortie de lecture exécutée sans carte n'est pas rendue.
+    scrubber: Any = None
+    scrub_enabled: bool = True
+    _read_guard: Any = field(default=None, init=False, repr=False)
     _inventories: dict[str, Inventory] = field(default_factory=dict, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def guard(self) -> Any:
+        from nokker.tools.read_output_guard import ReadOutputGuard
+
+        if self._read_guard is None:
+            self._read_guard = ReadOutputGuard(provider=lambda: (self.scrubber, self.scrub_enabled))
+        return self._read_guard
+
+    def _run_effect(self, a: dict[str, Any]) -> Effect:
+        """`ssh_run` : classement distant ; une lecture dont la sortie ne peut pas être caviardée devient une carte."""
+        command = str(a.get("command", ""))
+        eff = classify_command(command, remote=True)
+        if eff is Effect.READ:
+            with _timed("needs_card"):
+                if self.guard().needs_card(command):
+                    return Effect.WRITE
+        return eff
 
     # ── session ──
     def open_session(self, thread_id: str) -> dict[str, Any]:
@@ -165,9 +279,13 @@ class SshToolSource:
         with self._lock:
             self._inventories[thread_id] = inv
             self._write_egress_allow(inv)
-        return {"enabled": True, "hosts": len(inv.hosts), "roles": {r: sum(h.role == r for h in inv.hosts.values())
-                                                                      for r in ("prod", "preprod", "dev")},
-                "notices": inv.notices}
+        block = {"enabled": True, "hosts": len(inv.hosts), "roles": {r: sum(h.role == r for h in inv.hosts.values())
+                                                                       for r in ("prod", "preprod", "dev")},
+                 "notices": inv.notices}
+        if self.diag is not None:  # session de diagnostic (docs/SSH-SESSION-CARD.md) : absent tant que le drapeau est éteint
+            block["diag_session"] = {"minutes_default": self.diag.cfg.minutes_default, "minutes_max": self.diag.cfg.minutes_max,
+                                     "max_commands": self.diag.cfg.max_commands}
+        return block
 
     def _write_egress_allow(self, inv: Inventory) -> None:
         """`ssh-hosts.json` pour egress : adresse et port des hôtes joints DEPUIS le bac à sable (sans saut ; un saut
@@ -194,21 +312,48 @@ class SshToolSource:
     def known(self, host: Host) -> bool:
         return bool(known_entries(self.known_hosts_path, host.known_key))
 
+    def _hosts_configured(self) -> bool:
+        """Au moins un hôte valide dans l'inventaire. Relu seulement quand le fichier change (mtime, taille) : `specs()` est
+        appelé à chaque tour. Fichier absent ou sans hôte : faux."""
+        try:
+            st = self.hosts_path.stat()
+            stamp = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return False
+        cached = self.__dict__.get("_hosts_stamp")
+        if cached is None or cached[0] != stamp:
+            cached = (stamp, bool(load_inventory(self.hosts_path).hosts))
+            self.__dict__["_hosts_stamp"] = cached
+        return cached[1]
+
     def specs(self) -> list[ToolSpec]:
+        # `ssh_run` est PRÉSENTÉ d'emblée (outil cœur, schéma dans le préfixe stable) dès qu'un hôte est configuré : sans cela le
+        # modèle passe d'abord par `tool_find` (un appel modèle de plus, ~3,5 s mesuré sur la Lokkal de relais). Sans hôte : outil
+        # trouvé à la demande, comme avant.
+        run_core = self.core or self._hosts_configured()
         # `fresh` : une lecture distante change sans qu'aucun outil d'ici n'écrive (état d'un service, journal) :
         # jamais resservie par le cache des lectures du tour.
-        return [ToolSpec(name=n, description=d, parameters=p, effect=e, core=self.core, source="builtin:ssh",
-                         effect_of=_effect_of(n), fresh=n != "ssh_hosts") for n, d, e, p in _specs()]
+        specs = [ToolSpec(name=n, description=d, parameters=p, effect=e, core=run_core if n == "ssh_run" else self.core,
+                          source="builtin:ssh",
+                          effect_of=self._run_effect if n == "ssh_run" else _effect_of(n), fresh=n != "ssh_hosts")
+                 for n, d, e, p in _specs()]
+        if self.diag is not None:
+            specs += [ToolSpec(name=n, description=d, parameters=p, effect=e, core=self.core, source="builtin:ssh",
+                               effect_of=None, fresh=True) for n, d, e, p in _diag_specs(self.diag)]
+        return specs
 
     # ── plancher (avant les permissions) ──
     def floor(self, call: ToolCall, spec: ToolSpec | None, turn: Turn) -> Verdict | None:
         """Verdict imposé quel que soit le mode et les règles (DENY ou HITL), ou None : les permissions décident."""
+        if self.diag is not None and call.name in DIAG_TOOLS:
+            return self._session_floor(call, turn)
         if call.name not in SSH_TOOLS or call.name == "ssh_hosts":
             return None
 
-        def verdict(decision: Decision, rule: str, reason: str, strength: str | None = None) -> Verdict:
+        def verdict(decision: Decision, rule: str, reason: str, strength: str | None = None,
+                    code: str | None = None) -> Verdict:
             return Verdict(gate=Gate.ACTION, decision=decision, layer=1, rule=rule, reason=reason, subject=call.id,
-                           strength=strength)
+                           strength=strength, code=code)
 
         inv = self.inventory(getattr(turn, "thread_id", "") or "")
         if inv is None:
@@ -235,11 +380,136 @@ class SshToolSource:
             why = hardline_reason(command)
             if why:
                 return verdict(Decision.DENY, "ops:hardline", why)
+            refused = self._window_refusal(getattr(turn, "thread_id", "") or "", host, command)
+            if refused:  # `over_user_ask` + fenêtre ouverte, 1er essai d'une famille connue ou d'une composée de lectures
+                return verdict(Decision.DENY, "ops:session_refused", refused)
+            if self.diag is not None and self._window_admits(getattr(turn, "thread_id", "") or "", host, command):
+                # Fenêtre de diagnostic : commande de LECTURE admise par la grammaire, sur un hôte de la carte. Le noyau
+                # la reconstruira lui-même à l'exécution ; toute autre commande suit le chemin normal ci-dessous.
+                return verdict(Decision.ALLOW, SESSION_ALLOW_RULE, st.pick(st.RULE_LABEL),
+                               code=OVER_USER_ASK if self.diag.cfg.over_user_ask else None)
             effect = call_effect(spec, call.arguments)
             if host.role == "prod" and effect is not Effect.READ:
                 return verdict(Decision.HITL, PROD_RULE, f"hôte de prod {host.name} : commande à effet "
                                                           f"{effect.value} ({command[:200]})", "strong")
         return None
+
+    # ── session de diagnostic ──
+    def _window_refusal(self, thread_id: str, host: Host, command: str) -> str | None:
+        """Texte de refus (vu du modèle) d'une commande qui sort de la grammaire de la fenêtre, SEULEMENT si l'option
+        `over_user_ask` est vraie, la fenêtre ouverte sur cet hôte et la commande d'une famille connue (`admitted_form`, avec
+        la forme admise) ou composée de lectures (`compound_read`). UNE fois par commande et par fenêtre : le second essai à
+        l'identique, option éteinte, fenêtre fermée ou autre hôte → None (le chemin normal, donc une carte). Ne compte pas
+        dans les commandes de la fenêtre."""
+        if self.diag is None or not self.diag.cfg.over_user_ask or self.diag.admits(thread_id, host.name) is None:
+            return None
+        policy = self.diag.cfg.policy
+        try:
+            validate(command.strip(), policy)
+            return None
+        except Refused as e:
+            why = st.pick(st.REFUSED).format(why=st.refusal(e.code, e.detail))
+            form = admitted_form(command, e.code)
+            if form:
+                text = why + " " + st.pick(st.ADMITTED_FORM).format(form=form)
+            elif compound_reads(command, policy):
+                text = why + " " + st.pick(st.COMPOUND_READ)
+            else:
+                return None
+        return text if self.diag.first_refusal(thread_id, host.name, command) else None
+
+    def _window_admits(self, thread_id: str, host: Host, command: str) -> bool:
+        assert self.diag is not None
+        if self.diag.admits(thread_id, host.name) is None:
+            return False
+        try:
+            validate(command.strip(), self.diag.cfg.policy)
+        except Refused:
+            return False
+        self.diag.grant(thread_id, host.name, command.strip())
+        return True
+
+    def _session_args(self, arguments: dict[str, Any], inv: Inventory) -> tuple[list[str], int, str]:
+        """(hôtes, minutes, raison) ou `_SessionArgError(règle, motif)`."""
+        assert self.diag is not None
+        raw = arguments.get("hosts")
+        if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_HOSTS or not all(isinstance(h, str) for h in raw):
+            raise _SessionArgError("ops:session_args", st.pick(st.BAD_ARGS).format(why="hosts"))
+        hosts = list(dict.fromkeys(h.strip() for h in raw))
+        for name in hosts:
+            if inv.get(name) is None:
+                known = ", ".join(inv.names()) or mt.pick(mt.TOOL_NONE)
+                raise _SessionArgError("ops:unknown_host",
+                                       mt.pick(mt.SSH_GATE_UNKNOWN_HOST).format(name=repr(name), known=known))
+        missing = [h.name for n in hosts for h in inv.chain(inv.get(n)) if not self.known(h)]  # type: ignore[arg-type]
+        if missing:
+            raise _SessionArgError("ops:first_contact", mt.pick(mt.SSH_GATE_FIRST_CONTACT).format(
+                hosts=", ".join(missing), first=repr(missing[0])))
+        try:
+            minutes = self.diag.cfg.minutes_for(arguments.get("minutes"))
+        except ValueError:
+            raise _SessionArgError("ops:session_args", st.pick(st.BAD_ARGS).format(why="minutes")) from None
+        reason = arguments.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise _SessionArgError("ops:session_args", st.pick(st.BAD_ARGS).format(why="reason"))
+        return hosts, minutes, reason
+
+    def _session_floor(self, call: ToolCall, turn: Turn) -> Verdict | None:
+        """Plancher des outils de session : `ssh_session_close` passe (c'est une révocation) ; `ssh_session_open` est UNE
+        carte FORTE (`ops:prod:session` : clé d'appareil, jamais « toujours », jamais relue), quel que soit le mode et
+        les règles ; refusée d'avance si la fenêtre existe déjà (elle ne se prolonge pas) ou si un hôte n'est pas valide."""
+        if call.name != "ssh_session_open":
+            return None
+        assert self.diag is not None
+
+        def verdict(decision: Decision, rule: str, reason: str, strength: str | None = None) -> Verdict:
+            return Verdict(gate=Gate.ACTION, decision=decision, layer=1, rule=rule, reason=reason, subject=call.id,
+                           strength=strength)
+
+        thread_id = getattr(turn, "thread_id", "") or ""
+        inv = self.inventory(thread_id)
+        if inv is None:
+            return verdict(Decision.DENY, "ops:no_session", mt.pick(mt.SSH_NO_INVENTORY_SESSION))
+        try:
+            self._session_args(call.arguments, inv)
+        except _SessionArgError as e:
+            return verdict(Decision.DENY, e.rule, e.why)
+        live = self.diag.get(thread_id)
+        if live is not None:
+            return verdict(Decision.DENY, "ops:session_active",
+                           st.pick(st.ALREADY_OPEN).format(until=iso(live.until)))
+        fields = card_fields(call.arguments, self.diag.cfg, self._known())
+        return verdict(Decision.HITL, SESSION_RULE, st.pick(st.CARD).format(**fields), "strong")
+
+    def _known(self) -> Any:
+        try:
+            return self.known_secrets() if self.known_secrets is not None else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _session_call(self, name: str, arguments: dict[str, Any], ctx: ToolContext, out: Any) -> ToolResult:
+        assert self.diag is not None
+        if name == "ssh_session_close":
+            w = self.diag.close(ctx.thread_id)
+            if w is None:
+                return out(st.pick(st.NOT_OPEN))
+            return out({"closed": True, "used": w.used, "message": st.pick(st.CLOSED).format(used=w.used)})
+        if not ctx.approval_id:  # défense en profondeur : le plancher impose la carte ; sans carte approuvée, rien
+            return out(st.pick(st.NEEDS_CARD), True)
+        inv = self.inventory(ctx.thread_id)
+        if inv is None:
+            return out(mt.pick(mt.SSH_NO_INVENTORY), True)
+        try:
+            hosts, minutes, reason = self._session_args(arguments, inv)
+        except _SessionArgError as e:
+            return out(e.why, True)
+        try:
+            w = self.diag.open(ctx.thread_id, hosts, minutes, clean_reason(reason, self._known()))
+        except ActiveWindow as e:
+            return out(st.pick(st.ALREADY_OPEN).format(until=iso(e.window.until)), True)
+        return out({"opened": True, **w.view(), "minutes": minutes, "commands": commands_text().split(", "),
+                    "message": st.pick(st.OPENED).format(hosts=", ".join(w.hosts), until=iso(w.until), max=w.max,
+                                                         commands=commands_text())})
 
     def describe(self, name: str, arguments: dict[str, Any], thread_id: str) -> dict[str, Any] | None:
         """Champs du journal d'audit pour un appel ssh (cible, rôle, adresse)."""
@@ -257,6 +527,8 @@ class SshToolSource:
             text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
             return ToolResult(call_id="", name=name, content=text, is_error=error)
 
+        if self.diag is not None and name in DIAG_TOOLS:
+            return self._session_call(name, arguments, ctx, out)
         if name not in SSH_TOOLS:
             return out(mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), True)
         inv = self.inventory(ctx.thread_id)
@@ -271,11 +543,13 @@ class SshToolSource:
         try:
             if name == "ssh_trust":
                 return self._trust(ctx.thread_id, inv, host, str(arguments.get("fingerprint") or "").strip(), out)
-            missing = [h.name for h in inv.chain(host) if not self.known(h)]
+            with _timed("known_hosts"):
+                missing = [h.name for h in inv.chain(host) if not self.known(h)]
             if missing:
                 return out(mt.pick(mt.SSH_KEY_MISSING).format(hosts=", ".join(missing)), True)
             if name == "ssh_run":
-                return self._run(ctx.thread_id, inv, host, arguments, out)
+                return self._run(ctx.thread_id, inv, host, arguments, out,
+                                 carded=bool(ctx.approval_id or ctx.auto_approval_id))
             return self._copy(ctx.thread_id, inv, host, arguments, out)
         except PermissionError as e:
             res = out(mt.pick(mt.REFUSED_WHY).format(why=e), True)
@@ -293,7 +567,7 @@ class SshToolSource:
 
     def _proxy(self, jump: Host) -> str:
         """`ProxyCommand` du saut : même client, clé du saut, known_hosts réduit (le saut doit y être)."""
-        # `$JPX` : la ProxyCommand du saut vers egress (bac à sable docker), vide ailleurs ; `%%h` pour que CETTE
+        # `$JPX` : la ProxyCommand du saut vers egress (bac à sable docker), `none` ailleurs ; `%%h` pour que CETTE
         # commande-ci (développée par le ssh extérieur) rende `%h` au ssh du saut.
         inner = ["ssh", *_BASE_OPTS, "-oIdentityFile=$d/j", "-oUserKnownHostsFile=$d/h",
                  "-oStrictHostKeyChecking=yes", "$JPX", "-p", str(jump.port), "-l", jump.user, "-W", "%h:%p",
@@ -311,7 +585,8 @@ class SshToolSource:
         if scan:  # premier contact : pas de clé pour l'hôte lui-même (aucune authentification n'est tentée)
             keys = [("j", jump)] if jump is not None else []
         for fname, h in keys:
-            value = self.secret(h.key)
+            with _timed("secret"):
+                value = self.secret(h.key)
             used.append((h.key, value))
             value = value if value.endswith("\n") else value + "\n"
             data = value.encode()
@@ -328,7 +603,7 @@ class SshToolSource:
         if jump is not None:
             opts.append(self._proxy(jump))
         else:
-            opts.append('${PX:+"-oProxyCommand=nc -X connect -x $PX %h %p"}')
+            opts.append('"-oProxyCommand=$PC"')
         ssh = " ".join(["$T", "ssh", *opts, "-n", "-T", _q(host.address), *([_q(remote)] if remote else [])])
         body = "\n".join([
             "umask 077",
@@ -353,7 +628,8 @@ class SshToolSource:
         valeur entière et chacune de ses lignes remplacées par `[secret:NOM]`, avant même le caviardage du noyau,
         qui ne la reconnaîtrait plus une fois le résultat encodé en JSON, retours à la ligne compris)."""
         script, stdin, used = prepared
-        rc, output = self.sandbox(thread_id.split(SUBAGENT_MARK, 1)[0], script, stdin, timeout + 20)
+        with _timed("sandbox"):
+            rc, output = self.sandbox(thread_id.split(SUBAGENT_MARK, 1)[0], script, stdin, timeout + 20)
         for name, value in used:
             for piece in sorted({value.strip(), *(ln.strip() for ln in value.splitlines() if len(ln.strip()) >= 16)},
                                 key=len, reverse=True):
@@ -378,20 +654,69 @@ class SshToolSource:
             return mt.pick(mt.SSH_HINT_UID)
         return None
 
-    def _run(self, thread_id: str, inv: Inventory, host: Host, a: dict[str, Any], out: Any) -> ToolResult:
+    def _run(self, thread_id: str, inv: Inventory, host: Host, a: dict[str, Any], out: Any,
+             carded: bool = False) -> ToolResult:
         command = str(a.get("command") or "").strip()
         if not command:
             return out(mt.pick(mt.EMPTY_COMMAND), True)
         why = hardline_reason(command)
         if why:
             return out(mt.pick(mt.HARDLINE_REFUSED).format(why=why), True)
+        if self.diag is not None:
+            state, window, ended = self.diag.take(thread_id, host.name, command)
+            if state == "ended":  # la fenêtre a pris fin entre le plancher et l'exécution : jamais lancée telle quelle
+                return out(st.pick(st.WINDOW_ENDED).format(why=why_text(ended)), True)
+            if state == "ok":
+                return self._run_diag(thread_id, inv, host, command, window, out)
         timeout = max(1, min(int(a.get("timeout") or DEFAULT_TIMEOUT_S), MAX_TIMEOUT_S))
-        rc, output = self._exec(thread_id, self._script(inv, host, remote=command, timeout=timeout, tail="2>&1"),
-                                timeout)
+        # Lecture SANS carte (classée lecture, aucune carte approuvée pour cet appel) : caviardage obligatoire ICI.
+        guarded = not carded and classify_command(command, remote=True) is Effect.READ
+        with _timed("script"):
+            prepared = self._script(inv, host, remote=remote_fresh(command) if guarded else command, timeout=timeout, tail="2>&1")
+        rc, output = self._exec(thread_id, prepared, timeout)
+        if guarded:
+            with _timed("scrub"):
+                clean = self.guard().scrub(command, output)
+            if clean is None:
+                return out(mt.pick(mt.OUTPUT_UNVERIFIED), True)
+            output = clean
         result: dict[str, Any] = {"host": host.name, "role": host.role, "returncode": rc}
         if (hint := self._hint(rc, output)) is not None:
             result["hint"] = hint
         return out(fenced(result, f"ssh:{host.name}:output", output))
+
+    def _run_diag(self, thread_id: str, inv: Inventory, host: Host, command: str, window: Any, out: Any) -> ToolResult:
+        """Une commande de la fenêtre : analysée, validée par la grammaire, RECONSTRUITE (jamais la chaîne du modèle),
+        lancée avec un délai distant ET local, sortie plafonnée en octets, puis caviardée AVANT le modèle."""
+        assert self.diag is not None
+        cfg = self.diag.cfg
+        try:
+            adm = validate(command, cfg.policy)
+        except Refused as e:
+            return out(st.pick(st.REFUSED).format(why=st.refusal(e.code, e.detail)), True)
+        remote = remote_fresh(remote_command(adm, cfg.policy, cfg.command_timeout_s))
+        limit = cfg.output_bytes
+        tail = f'> "$d/o" 2>&1; rc=$?; head -c {limit + 1} "$d/o"; (exit $rc)'
+        local_timeout = cfg.command_timeout_s + 5
+        rc, output = self._exec(thread_id, self._script(inv, host, remote=remote, timeout=local_timeout, tail=tail),
+                                local_timeout)
+        raw = output.encode("utf-8", "replace")
+        truncated = len(raw) > limit
+        text = raw[:limit].decode("utf-8", "replace")
+        if rc == REFUSED_RC and REFUSED_MARK in text:
+            return out(st.pick(st.PATH_REFUSED), True)
+        text, secret = scrub_output(text, self._known())
+        if truncated:
+            text += "\n" + st.pick(st.TRUNCATED).format(n=limit)
+        result: dict[str, Any] = {"host": host.name, "role": host.role, "returncode": rc, "command": adm.display(),
+                                  "session": window.view() if window is not None else None}
+        if secret:
+            result["redacted"] = True
+        if truncated:
+            result["truncated"] = True
+        if (hint := self._hint(rc, text)) is not None:
+            result["hint"] = hint
+        return out(fenced(result, f"ssh:{host.name}:output", text))
 
     def _copy(self, thread_id: str, inv: Inventory, host: Host, a: dict[str, Any], out: Any) -> ToolResult:
         remote = str(a.get("remote_path") or "").strip()
@@ -462,12 +787,20 @@ class SshToolSource:
         return out({"host": host.name, "trusted": True, "fingerprint": fp, "type": key_type})
 
 
+class _SessionArgError(Exception):
+    def __init__(self, rule: str, why: str) -> None:
+        super().__init__(why)
+        self.rule, self.why = rule, why
+
+
 def ssh_subject(call_name: str, arguments: dict[str, Any]) -> str | None:
     """Sujet d'une règle de permission pour un outil ssh : `hôte:commande` ou `hôte:chemin` (ex. `ssh_run(web1:git
     status*)`)."""
     host = str(arguments.get("host") or "").strip()
     if call_name == "ssh_run":
-        return f"{host}:{' '.join(str(arguments.get('command') or '').split())}"
+        # espaces et tabulations répétés → un espace ; les RETOURS À LA LIGNE sont gardés : ils séparent des commandes
+        # (nokker/qa/command_pieces.py) ; les écraser en espaces ferait passer `docker ps⏎rm x` pour `docker ps rm x`.
+        return f"{host}:{re.sub(r'[ \t]+', ' ', str(arguments.get('command') or '')).strip()}"
     if call_name == "ssh_copy":
         return f"{host}:{str(arguments.get('remote_path') or '').strip()}"
     if call_name == "ssh_trust":
@@ -480,4 +813,4 @@ def is_prod_card(rule: str | None) -> bool:
     return bool(rule) and (rule == PROD_RULE or rule.startswith(PROD_RULE + ":"))
 
 
-__all__ = ["PROD_RULE", "REMOTE_TOOLS", "SSH_TOOLS", "TRUST_RULE", "SshToolSource", "is_prod_card", "ssh_subject"]
+__all__ = ["DIAG_TOOLS", "PROD_RULE", "REMOTE_TOOLS", "SSH_TOOLS", "TRUST_RULE", "SshToolSource", "is_prod_card", "ssh_subject"]

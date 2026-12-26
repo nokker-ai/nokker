@@ -18,6 +18,10 @@ class FakeBot:
     def typing(self, chat_id):
         pass
 
+    def send_with_buttons(self, chat_id, text, buttons):
+        self.buttons = getattr(self, "buttons", [])
+        self.buttons.append((chat_id, text, buttons))
+
 
 def setup():
     tenancy, pairing, bot, turns = MemoryTenancy(), MemoryPairing(), FakeBot(), []
@@ -101,4 +105,31 @@ def test_tester_card_goes_to_the_tester_telegram_only():
                                  Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="effect:send_external",
                                          reason="hors allowlist"), None)
     assert approvals.notifier.sent == []  # jamais Alice ni Bruno
-    assert [c for c, _ in bot.sent] == ["111"] and card.id in bot.sent[0][1] and "mail_send" in bot.sent[0][1]
+    assert [c for c, _ in bot.sent] == ["111"] and card.id in bot.sent[0][1] and "mail_send" not in bot.sent[0][1]  # sans mini-app : lien web, jamais le nom de l'outil
+
+
+def test_tester_card_notification_opens_the_mini_app_in_the_account_language_without_internal_names():
+    """QA 06.12 : « Action awaiting your approval : lokkal_session action destructive/irréversible… » (anglais, nom d'outil, règle brute) et un bouton
+    `url` qui ouvrait Safari (appareil de connexion : 403). Un bouton `web_app` vers la Mini App, un texte dans la langue du compte, une seule
+    notification par carte."""
+    from nokker.approvals.memory import InMemoryApprovals
+    from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
+    from nokker.telegram.notify import TesterApprovalNotifier
+    from nokker.tenancy.context import scoped_thread_id, tenant_scope
+
+    tenancy, bot = MemoryTenancy(), FakeBot()
+    a = tenancy.create_account("a@x.ch")
+    tenancy.bind_identity(a.account_id, "telegram", "111")
+    approvals = InMemoryApprovals()
+    approvals.tester_notifier = TesterApprovalNotifier(tenancy=tenancy, bot=bot, app_url="https://app.nokker.ai",
+                                                       mini_app_url="https://app.nokker.ai/miniapp/approve.html")
+    with tenant_scope(a.tenant_id):
+        turn = Turn(thread_id=scoped_thread_id(a.tenant_id, "s"), index=0, input=InputCheck(text="x"), sender=a.account_id)
+        card = approvals.request(turn, ToolCall(id="c", name="lokkal_session", arguments={"cwd": "/x", "task": "lis"}),
+                                 Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="effect:destructive",
+                                         reason="action destructive/irréversible sans GO explicite", strength="strong"), None)
+    assert len(bot.buttons) == 1 and bot.sent == []  # UNE notification, par boutons
+    chat, text, buttons = bot.buttons[0]
+    assert chat == "111" and text.startswith("Nokker te demande ton accord") and "lokkal_session" not in text and "GO" not in text
+    assert buttons[0]["web_app"]["url"] == f"https://app.nokker.ai/miniapp/approve.html?startapp={card.id}"
+    assert buttons[1]["url"] == f"https://app.nokker.ai/approvals/{card.id}"

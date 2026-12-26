@@ -186,6 +186,15 @@ def _tool_call(svc: CodeSessions, h: Any, sid: str, body: dict[str, Any], user: 
         raise CodeError(400, "bad_arguments", "delegate_status hors tour : sans wait_s")
     if name == "todo" and arguments:  # lecture seule hors tour : écrire le plan reste au modèle
         raise CodeError(400, "bad_arguments", "todo hors tour : lecture seule, sans argument")
+    if name == "todo":
+        # LIRE le plan de travail (l'affichage de la page l'appelle) n'est ni une écriture ni une carte (QA 06.12 : une carte
+        # « accept_edits_write » à chaque affichage, car la VOIX d'une session cloud n'a pas `todo` — voice_read_only —, donc l'appel
+        # direct ne trouvait pas l'outil et le traitait en écriture). Lecture du plan de CETTE session, sous son propriétaire, sans porte.
+        from nokker.core.ports import ToolContext
+        from nokker.tools.checkpoints import direct_result_body
+
+        out = svc.tools().call("todo", {}, ToolContext(thread_id=s.thread_id, turn_index=0, channel="api", sender=user))
+        return 200, direct_result_body(name, out)
     out = h._code_tool_call(s.thread_id, name, arguments, user)
     if out is None:
         raise CodeError(409, "turn_running", "un tour est en cours sur ce fil")

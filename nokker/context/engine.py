@@ -151,6 +151,9 @@ class ContextEngineV0:
     # Drapeau `reply_language_tail` : ligne `reply_language.TAIL_LINE` en fin d'en-tête du tour (après la date, le rappel et
     # les pièces jointes, juste avant le message). Le préfixe ne change pas. False (défaut) : en-tête inchangé à l'octet.
     reply_language_tail: bool = False
+    # Consigne de brièveté de la réflexion en fin de préfixe (nokker/context/reasoning_brevity.py, texte gelé par HPC). ÉTEINT par défaut :
+    # préfixe identique à l'octet près ; retour arrière par ce seul réglage, sans redéploiement de code.
+    reasoning_brevity: bool = False
     # Drapeau `feature_notes` (`nokker/guide/notes.py::FeatureNotes`) : bloc `[Fonctions]` (0 à 3 notes choisies pour le
     # message, filtrées par drapeaux et profil mineur) dans l'en-tête du tour, après le rappel mémoire et avant le
     # contexte reçu. None (défaut) : en-tête inchangé à l'octet.
@@ -163,6 +166,9 @@ class ContextEngineV0:
     # Bloc `[Environnement]` (`core/self_context.py`) : où tourne le fil, canal, machines liées. Posé par `serve` ; None = pas
     # de bloc. Entre dans l'en-tête figé du tour (`Turn.head`), jamais dans le préfixe stable.
     self_context: Callable[[Turn], str] | None = None
+    # Consigne dédiée du fil « Premiers pas » (`nokker/first_steps/`, docs/GUIDE.md §10) : texte du message système de CE fil
+    # seulement ; "" partout ailleurs (le préfixe des autres fils ne change pas d'un octet). None : drapeau éteint.
+    first_steps_system: Callable[[Turn], str] | None = None
     # Suite de carte : le texte de fin du tour qui a posé la carte (écrit AVANT la décision) n'est plus rejoué devant le
     # bloc `[Approbation]` (`replayed_messages`). Vrai par défaut (le texte disait d'attendre une validation déjà donnée) ;
     # Faux : historique complet, identique à l'octet d'avant.
@@ -349,6 +355,10 @@ class ContextEngineV0:
             from nokker.context import reply_language
 
             text = reply_language.apply(text)
+        if self.reasoning_brevity:
+            from nokker.context import reasoning_brevity
+
+            text = reasoning_brevity.apply(text)
         return text
 
     @staticmethod
@@ -414,6 +424,16 @@ class ContextEngineV0:
             return self.plan.block_for_thread(turn.thread_id)
         except Exception:  # le plan ne casse jamais un assemblage
             logger.exception("plan : bloc indisponible")
+            return ""
+
+    def first_steps_text(self, turn: Turn) -> str:
+        """Consigne du fil « Premiers pas » pour ce tour, ou "" (drapeau éteint, autre fil, crochet en panne)."""
+        if self.first_steps_system is None:
+            return ""
+        try:
+            return self.first_steps_system(turn) or ""
+        except Exception:  # la consigne ne casse jamais un assemblage
+            logger.exception("Premiers pas : consigne indisponible")
             return ""
 
     def feature_notes_block(self, turn: Turn) -> str:
@@ -543,6 +563,9 @@ class ContextEngineV0:
             system_parts.append(project_text)
         if plan_text:
             system_parts.append(plan_text)
+        fs_text = self.first_steps_text(turn)
+        if fs_text:
+            system_parts.append(fs_text)
         messages.append({"role": "system", "content": "\n\n".join(system_parts)})
 
         # Couche 3 — épisodes clos : vide en v0 (aucune frontière d'épisode, cf. docstring). Budget 0.
@@ -553,8 +576,8 @@ class ContextEngineV0:
         for i, past in enumerate(history):
             messages.append(self.user_message(past, self.past_user(past, strip_recall=self.strip_past_recall), kept))
             following = history[i + 1] if i + 1 < len(history) else turn
-            messages.extend(m.to_openai(thinking=True) for m in (replayed_messages(past, following) if self.drop_card_end_text
-                                                    else past.messages))
+            messages.extend(m.to_openai(thinking=True) for m in heal_unanswered_calls(
+                replayed_messages(past, following) if self.drop_card_end_text else past.messages))
 
         # Couche 5 — en-tête du tour (date, rappel CortHeXis, contexte reçu) + message courant, REGROUPÉS DANS LE MÊME
         # message `user` (même raison que ci-dessus : un message `system` qui n'est pas en tête fait échouer l'appel
@@ -658,6 +681,27 @@ class ContextEngineV0:
                            is_error=result.is_error, reservoir_id=None, secret_handles=result.secret_handles)
 
 
+def heal_unanswered_calls(msgs: list) -> list:
+    """Messages d'un tour PASSÉ dont chaque appel d'outil a un résultat : un appel resté sans résultat (outil tombé, tour interrompu) reçoit
+    un résultat de remplacement juste après son message. Sans lui, l'amont refuse l'historique (« tool_call sans réponse ») et CHAQUE tour
+    suivant du fil échoue : le fil se répare seul, rien n'est réécrit dans le stockage."""
+    from nokker.core import model_texts as mt
+    from nokker.core import model_texts_tools as mtt
+    from nokker.core.turn import Message
+
+    if not any(m.role == "assistant" and m.tool_calls for m in msgs):
+        return msgs
+    answered = {m.tool_call_id for m in msgs if m.role == "tool" and m.tool_call_id}
+    out: list = []
+    for m in msgs:
+        out.append(m)
+        if m.role == "assistant" and m.tool_calls:
+            out.extend(Message("tool", mt.pick(mtt.TOOL_CALL_NO_RESULT), tool_call_id=tc.id, name=tc.name)
+                       for tc in m.tool_calls if tc.id not in answered)
+            answered.update(tc.id for tc in m.tool_calls)
+    return out
+
+
 def replayed_messages(past: Turn, following: Turn) -> list:
     """Messages d'un tour passé tels que le modèle les relit. Un tour qui s'est fini sur une carte (`approval_ids`) et
     que la décision relance (`following` est la suite de carte, origine `approval`) perd son texte de fin : écrit AVANT
@@ -685,4 +729,4 @@ def _compute_prefix_sha256(prefix_text: str, core_tools: list[ToolSpec]) -> str:
 
 
 __all__ = ["DEFAULT_PREFIX_PATH", "ZURICH", "ContextEngineV0", "date_block", "estimate_tokens", "format_now",
-           "format_now_fr", "render_injected", "replayed_messages"]
+           "format_now_fr", "heal_unanswered_calls", "render_injected", "replayed_messages"]

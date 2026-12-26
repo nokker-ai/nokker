@@ -32,6 +32,7 @@ from typing import Any
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSource, ToolSpec, call_effect
 from nokker.core.turn import Effect, ToolResult
+from nokker.tools import git_safe
 
 # Texte vu du modèle ET de la personne quand un fil n'a pas de dossier de travail : aucun nom d'outil ni de route.
 NO_WORKSPACE = mt.NO_WORKSPACE["fr"]  # figé ; langue du tour : `model_texts`
@@ -92,14 +93,26 @@ def _no_user_hooks(original: Callable[..., dict]) -> Callable[..., dict]:
         env[f"GIT_CONFIG_KEY_{n}"] = "core.hooksPath"
         env[f"GIT_CONFIG_VALUE_{n}"] = os.devnull
         env["GIT_CONFIG_COUNT"] = str(n + 1)
-        return env
+        return _protect(env)  # aussi sous Windows (selected_git_env de l'amont gardé)
 
     _git_env._nokker_hooks_off = True  # type: ignore[attr-defined]
     return _git_env
 
 
 def _system_git_env(base: Any = None) -> dict[str, str]:
-    return dict(base if base is not None else os.environ)
+    # Protections de `git_safe` sur tout git de l'amont (magasin des points de reprise) : aucun transport, aucune
+    # récupération implicite. Le magasin est celui du noyau, l'arbre de travail celui de la personne.
+    return _protect(base if base is not None else os.environ)
+
+
+# Variables de STRUCTURE que l'amont pose pour viser le dépôt fantôme : gardées (sans elles, « not a git directory »).
+_CHECKPOINT_KEEP = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY",
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                    "GIT_COMMITTER_EMAIL", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE")
+
+
+def _protect(env: Any) -> dict[str, str]:
+    return git_safe.protect(env, keep=_CHECKPOINT_KEEP, isolate_config=False)
 
 
 def _upstream_checkpoints(home: Path | None = None) -> Any | None:
@@ -448,6 +461,33 @@ def _clip_diff(text: str) -> str:
             + mt.pick(mt.CKPT_DIFF_CUT).format(n=len(raw) - MAX_DIFF_BYTES))
 
 
+_DIFF_HEAD = re.compile(r'^diff --git "?a/(.*?)"? "?b/(.*?)"?$')
+
+
+def _drop_secret_files(diff: str, stat: str) -> tuple[str, str]:
+    """`checkpoint_diff` : retire les sections de fichiers secrets (`tools/read_deny.py`, chemin relatif au dossier) du
+    diff et leurs lignes du résumé. Le dépôt fantôme de l'amont n'exclut que `.env*` : une clé ou un `.pem` y est copié
+    et son diff rendrait le contenu. Une section dont l'en-tête est illisible est retirée aussi."""
+    from nokker.tools import read_deny
+
+    if not read_deny.ENABLED:
+        return diff, stat
+    out: list[str] = []
+    keep, dropped = True, 0
+    for line in diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            m = _DIFF_HEAD.match(line.rstrip("\n"))
+            keep = bool(m) and not (read_deny.deny_reason(m.group(1)) or read_deny.deny_reason(m.group(2)))
+            dropped += 0 if keep else 1
+        if keep:
+            out.append(line)
+    lines = [ln for ln in stat.splitlines(keepends=True)
+             if "|" not in ln or not read_deny.deny_reason(ln.split("|", 1)[0].strip())]
+    if dropped:
+        read_deny.note_denied("checkpoint_diff", "fichiers", "")
+    return "".join(out), "".join(lines)
+
+
 class CheckpointToolSource:
     """`ToolSource` des quatre outils de points de retour, sur le dossier hôte que donne `root_of(thread_id)`."""
 
@@ -497,7 +537,8 @@ class CheckpointToolSource:
                     return out(str(r.get("error") or mt.pick(mt.CKPT_DIFF_FAILED)), True)
                 if r.get("empty"):
                     return out({"stat": "", "diff": "", "message": mt.pick(mt.CKPT_NO_CHANGE)})
-                return out({"stat": r.get("stat", ""), "diff": _clip_diff(str(r.get("diff", ""))),
+                diff, stat = _drop_secret_files(str(r.get("diff", "")), str(r.get("stat", "")))
+                return out({"stat": stat, "diff": _clip_diff(diff),
                             **({"baseline": r["baseline"]} if r.get("baseline") else {})})
             # checkpoint_restore
             if not a.get("hash"):

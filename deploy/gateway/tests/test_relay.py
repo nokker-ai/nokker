@@ -100,7 +100,7 @@ async def test_tunnel_refus(env):
 
 async def test_hors_ligne_et_hotes(env):
     _, c = env
-    assert (await c.get("/", headers=H())).status == 502
+    assert (await c.get("/", headers=H())).status == 503
     assert (await c.get("/", headers=H("evil.com"))).status == 404
     assert (await c.get("/", headers=H("a--b.nokker.app"))).status == 404
     assert (await c.get("/", headers=H("x.y.nokker.app"))).status == 404
@@ -214,7 +214,9 @@ async def test_machine_muette(env, monkeypatch):
     async def muet(req, body, ws):
         pass
     ws, task = await open_tunnel(c, handler=muet)
-    assert (await c.get("/", headers=H())).status == 504
+    r = await c.get("/", headers=H())
+    assert r.status == 503 and r.headers["Retry-After"] == "10"
+    assert "Ta machine met trop de temps à répondre" in await r.text()
     task.cancel(); await ws.close()
 
 
@@ -426,7 +428,7 @@ async def test_gw_garde_fous(gwenv):
     assert (await c.get("/_gw/token", headers=G())).status == 405
     assert (await c.post("/_gw/autre", json={}, headers=G())).status == 404
     assert (await c.post("/_gw/token", json=body, headers=H("jean--pages.nokker.app",
-                                                             Origin="https://jean--pages.nokker.app"))).status in (405, 502)
+                                                             Origin="https://jean--pages.nokker.app"))).status in (405, 503)
     assert (await c.post("/_gw/token", data=b"{" + b" " * (9 << 10) + b"}",
                          headers=G(**{"Content-Type": "application/json"}))).status == 413
     assert core.calls == []
@@ -492,7 +494,7 @@ async def test_presence_et_delai_de_delegation(monkeypatch):
             await asyncio.sleep(0.5)
             await default(req, body, ws)
         ws3, t3 = await open_tunnel(c, handler=lent)
-        assert (await c.post("/v1/chat/completions", headers=H(Authorization="Bearer a.jean.sig"))).status == 504
+        assert (await c.post("/v1/chat/completions", headers=H(Authorization="Bearer a.jean.sig"))).status == 503
         assert (await c.post("/v1/chat/completions", headers=H(Authorization="Bearer d.deleg2.sig"))).status == 200
         t3.cancel(); await ws3.close()
     finally:
@@ -539,20 +541,20 @@ async def test_pages_miroir_machine_eteinte(menv):
     P = "jean--pages.nokker.app"
     # sans preuve : rien n'est servi depuis le miroir, nokker.ai n'est même pas interrogé
     r = await c.get(f"/{PG}", headers=H(P))
-    assert r.status == 502 and "hors ligne" in await r.text() and mirror.calls == []
+    assert r.status == 503 and "hors ligne" in await r.text() and mirror.calls == []
     # même lien signé qu'en ligne : jeton de pages à usage unique, puis cookie d'onglet
     r = await c.get(f"/_auth?token=p.ok1.sig&to=/{PG}", headers=H(P), allow_redirects=False)
     assert r.status == 302 and "__Host-nk_pg" in r.cookies and r.headers["Location"] == f"/{PG}"
     assert mirror.calls[-1] == {"host": "jean.nokker.app", "tenant": "t_jean", "machine": "m1"}
     assert (await c.get(f"/_auth?token=p.ok1.sig&to=/{PG}", headers=H(P), allow_redirects=False)).status == 401
     for bad in ("p.m9.sig", "p.long.sig", "d.deleg.sig", "inconnu"):
-        assert (await c.get(f"/_auth?token={bad}&to=/{PG}", headers=H(P), allow_redirects=False)).status in (401, 502)
+        assert (await c.get(f"/_auth?token={bad}&to=/{PG}", headers=H(P), allow_redirects=False)).status in (401, 503)
     cookie = r.cookies["__Host-nk_pg"].value
     r = await c.get(f"/{PG}", headers=H(P, Cookie=f"__Host-nk_pg={cookie}"))
     body = await r.read()
     assert r.status == 200 and body == COPY and b"machine hors ligne" in body
     csp = r.headers["Content-Security-Policy"]
-    assert csp.startswith("sandbox allow-scripts") and "allow-same-origin" not in csp
+    assert csp.startswith("default-src 'none'") and "allow-" not in csp and csp.count("sandbox") == 1  # sans script (23.12.2026)
     assert "frame-ancestors https://jean.nokker.app https://nokker.ai https://app.nokker.ai" in csp
     assert r.headers["X-Content-Type-Options"] == "nosniff" and r.headers["Referrer-Policy"] == "no-referrer"
     assert r.headers["Cache-Control"] == "no-store" and r.headers["Content-Type"].startswith("text/html")
@@ -564,10 +566,10 @@ async def test_pages_miroir_machine_eteinte(menv):
     assert r.headers["Content-Disposition"].startswith('attachment; filename="Bilan.html"')
     # page sans copie (jamais demandée, ou `local`) : la machine est hors ligne, rien d'autre
     r = await c.get("/pg_ffffffffffffffff", headers=H(P, Cookie=f"__Host-nk_pg={cookie}"))
-    assert r.status == 502
+    assert r.status == 503
     # le cookie d'un autre compte sur ce nom : nokker.ai refuse, rien n'est servi
     other = R.sign_cookie(S.cookie_secret, "t_autre", "jean", 2 ** 31)
-    assert (await c.get(f"/{PG}", headers=H(P, Cookie=f"__Host-nk_pg={other}"))).status == 502
+    assert (await c.get(f"/{PG}", headers=H(P, Cookie=f"__Host-nk_pg={other}"))).status == 503
     # iframe : capacité d'URL, pas de cookie
     r = await c.get(f"/_auth?token=p.ok2.sig&to=/{PG}&embed=1", headers=H(P), allow_redirects=False)
     loc = r.headers["Location"]
@@ -581,7 +583,7 @@ async def test_pages_miroir_machine_eteinte(menv):
     assert (await c.get("/../etc", headers=H(P, Cookie=f"__Host-nk_pg={cookie}"))).status == 404
     assert (await c.post(f"/{PG}", headers=H(P, Cookie=f"__Host-nk_pg={cookie}"))).status == 405
     # l'interface de pilotage d'une machine éteinte ne passe jamais par le miroir
-    assert (await c.get("/", headers=H("jean.nokker.app"))).status == 502
+    assert (await c.get("/", headers=H("jean.nokker.app"))).status == 503
 
 
 async def test_pages_miroir_seulement_hors_ligne(menv):
@@ -656,3 +658,145 @@ def test_cadre_cast_chemin_brut():
                "?exp=" + EXP + ";sig=" + SIG, "?exp=+" + EXP + "&sig=" + SIG, "?"):
         assert not R.is_cast_frame(make_mocked_request("GET", CAST + qs)), qs
     assert not R.is_cast_frame(make_mocked_request("HEAD", CAST + q))
+
+
+async def test_hors_ligne_lisible_503_retry_after(env):
+    """Machine sans tunnel : 503 + Retry-After et un texte pour l'humain (le bord Cloudflare remplace tout corps de 502)."""
+    _, c = env
+    r = await c.get("/", headers=H())
+    assert r.status == 503
+    assert r.headers["Retry-After"] == "10" and r.headers["Cache-Control"] == "no-store"
+    assert "Ta machine est hors ligne : lance Lokkal sur elle." in await r.text()
+
+
+async def test_machine_injoignable_503(env):
+    """Tunnel ouvert, réponse qui n'est pas une `res` : 503 + Retry-After et un texte pour l'humain (jamais 502, que le bord
+    Cloudflare remplace par « error code: 502 »)."""
+    _, c = env
+
+    async def bizarre(req, body, ws):
+        await ws.send_str(json.dumps({"t": "cancel", "id": req["id"]}))
+    ws, task = await open_tunnel(c, handler=bizarre)
+    r = await c.get("/", headers=H())
+    assert r.status == 503 and r.headers["Retry-After"] == "10" and r.headers["Cache-Control"] == "no-store"
+    assert "Ta machine ne répond pas" in await r.text()
+    task.cancel(); await ws.close()
+
+
+# ------------------------------------------------------------------------------- revalidation des tunnels (GATEWAY.md §4.1)
+@pytest.fixture
+async def renv(monkeypatch):
+    """Relais dont la revalidation (toutes les 60 s en vrai) est ramenée à ~0 ; le verdict se pilote par `V`."""
+    V = {"verdict": "ok", "machine": R.Machine("m1", "jean", "t_jean", True), "calls": 0}
+
+    async def verify(tok):
+        V["calls"] += 1
+        return V["verdict"], (V["machine"] if V["verdict"] == "ok" else None)
+    monkeypatch.setattr(R, "RECHECK_EVERY", 0)
+    monkeypatch.setattr(R, "TICK", 0.02)
+    relay = R.Relay(S, check_machine, check_token, verify_machine=verify)
+    client = TestClient(TestServer(R.make_app(relay)))
+    await client.start_server()
+    yield relay, client, V
+    await client.close()
+
+
+async def _until(pred, timeout=3.0):
+    end = asyncio.get_event_loop().time() + timeout
+    while asyncio.get_event_loop().time() < end:
+        if pred():
+            return True
+        await asyncio.sleep(0.02)
+    return pred()
+
+
+async def test_revalidation_machine_revoquee_ferme_le_tunnel_et_nom_inconnu(renv):
+    relay, c, V = renv
+    ws, task = await open_tunnel(c)
+    assert (await c.get("/", headers=H())).status == 200
+    V["verdict"] = "refused"                                   # jeton de machine refusé : révocation
+    assert await _until(lambda: "jean" not in relay.reg.by_name)
+    r = await c.get("/", headers=H())
+    assert r.status == 404 and (await r.text()) == "inconnu\n"   # jamais « hors ligne » : le nom ne dit pas qu'il a existé
+    assert (await c.get("/", headers=H("jean--pages.nokker.app"))).status == 404
+    task.cancel(); await ws.close()
+
+
+async def test_revalidation_renommage_ferme_l_ancien_nom(renv):
+    relay, c, V = renv
+    ws, task = await open_tunnel(c)
+    V["machine"] = R.Machine("m1", "jeanne", "t_jean", True)    # nokker.ai répond maintenant avec le nouveau nom
+    assert await _until(lambda: "jean" not in relay.reg.by_name)
+    assert (await c.get("/", headers=H())).status == 404          # ancien nom : inconnu
+    assert (await c.get("/", headers=H("jeanne.nokker.app"))).status == 503   # nouveau nom : pas encore de tunnel = hors ligne
+    task.cancel(); await ws.close()
+
+
+async def test_revalidation_noyau_en_panne_ne_ferme_rien(renv):
+    relay, c, V = renv
+    ws, task = await open_tunnel(c)
+    V["verdict"] = "unavailable"                               # 5xx / injoignable : on GARDE le tunnel
+    n = V["calls"]
+    assert await _until(lambda: V["calls"] >= n + 3)
+    assert "jean" in relay.reg.by_name and (await c.get("/", headers=H())).status == 200
+    task.cancel(); await ws.close()
+
+
+async def test_nom_retire_puis_reporte_par_un_nouveau_tunnel(renv):
+    relay, c, V = renv
+    ws, task = await open_tunnel(c)
+    V["verdict"] = "refused"
+    assert await _until(lambda: "jean" not in relay.reg.by_name)
+    assert (await c.get("/", headers=H())).status == 404
+    V["verdict"] = "ok"                                        # la machine se relie de nouveau sous ce nom
+    ws2, task2 = await open_tunnel(c)
+    assert (await c.get("/", headers=H())).status == 200 and not relay.is_gone("jean")
+    task.cancel(); task2.cancel(); await ws.close(); await ws2.close()
+
+
+async def test_nom_retire_oublie_apres_le_delai(renv, monkeypatch):
+    relay, _, _ = renv
+    relay._forget("vieux")
+    assert relay.is_gone("vieux")
+    relay.gone["vieux"] = 0.0                                   # échu (horloge monotonic)
+    assert not relay.is_gone("vieux") and "vieux" not in relay.gone
+
+
+async def test_verdict_du_client_noyau_distingue_refus_et_panne():
+    """CoreClient.machine_verdict : 401/403/404 = refus (le tunnel tombe) ; 5xx ou noyau injoignable = indisponible."""
+    from aiohttp import web
+    answers = {"st": 200}
+
+    async def machine(req):
+        if answers["st"] != 200:
+            return web.Response(status=answers["st"])
+        return web.json_response({"machine_id": "m1", "name": "jean", "tenant": "t_jean", "inference": True})
+    app = web.Application(); app.router.add_get("/v1/gateway/machine", machine)
+    async with TestServer(app) as srv, aiohttp.ClientSession() as http:
+        s = R.Settings(cookie_secret=b"x" * 32, core_url=str(srv.make_url("")).rstrip("/"))
+        core = R.CoreClient(s, http)
+        v, m = await core.machine_verdict("t")
+        assert v == "ok" and m.name == "jean"
+        for st, want in ((401, "refused"), (403, "refused"), (404, "refused"), (500, "unavailable"), (503, "unavailable")):
+            answers["st"] = st
+            assert (await core.machine_verdict("t"))[0] == want, st
+    s2 = R.Settings(cookie_secret=b"x" * 32, core_url="http://127.0.0.1:9")
+    async with aiohttp.ClientSession() as http:
+        assert (await R.CoreClient(s2, http).machine_verdict("t")) == ("unavailable", None)
+
+
+@pytest.mark.parametrize("nom", ["admin", "www", "api", "login", "relay", "google", "nokker", "nokker-beta", "nokkerx1"])
+async def test_nom_reserve_repond_404_inconnu_jamais_hors_ligne(env, nom):
+    """Un nom réservé (même liste que le noyau) n'est jamais attribué : 404 « inconnu », pas « ta machine est hors ligne »."""
+    _, c = env
+    for host in (f"{nom}.nokker.app", f"{nom}--pages.nokker.app", f"{nom}--pub.nokker.app"):
+        r = await c.get("/", headers=H(host))
+        assert r.status == 404, (host, r.status)
+        assert "hors ligne" not in (await r.text())
+
+
+async def test_nom_valide_non_reserve_reste_hors_ligne_503(env):
+    _, c = env
+    r = await c.get("/", headers=H("jean-dupont.nokker.app"))
+    assert r.status == 503 and "hors ligne" in (await r.text())
+    assert R.valid_name("jean-dupont") and not R.valid_name("admin") and not R.valid_name("nokker-x") and not R.valid_name("Ab")

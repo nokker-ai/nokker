@@ -113,3 +113,56 @@ def test_without_fallback_model_transport_unchanged(tmp_path):
     cfg = load_config(str(p))
     assert cfg.judge_config().fallback_model == ""
     assert type(judge_transport(cfg)) is HttpJudgeTransport
+
+
+# ── le repli a répondu : le primaire est abandonné et n'émet plus aucune requête vers le Router ──
+class _Resp:
+    def __init__(self, status, data=None):
+        self.status_code, self._data, self.text = status, data or {}, ""
+
+    def json(self):
+        return self._data
+
+
+class _SlowClient:
+    """Client HTTP scripté du primaire : sa 1re requête traîne puis rend 503 (ce qui déclencherait une reprise)."""
+
+    def __init__(self):
+        self.calls, self.release = 0, threading.Event()
+
+    def post(self, url, json=None, headers=None):
+        self.calls += 1
+        if self.calls == 1:
+            self.release.wait(5)
+            return _Resp(503)
+        return _Resp(200, {"choices": [{"message": {"content": "Oui"}}], "model": FLASH})
+
+    def close(self):
+        pass
+
+
+def test_fallback_answered_primary_sends_no_further_request():
+    from nokker.qa.judge import HttpJudgeTransport
+
+    primary = HttpJudgeTransport(base_url="http://router.invalid/v1", model=FLASH, retry_wait_s=0.01)
+    primary._client.close()  # noqa: SLF001
+    slow = primary._client = _SlowClient()  # noqa: SLF001
+    f = Fake(BIG)
+    t = hedged(primary, f, after=0.2)
+    ans = OpenAICompatJudge(transport=t, model_name=FLASH, verdict_max_tokens=4).ask("q", "p", ["Oui", "Non"])
+    assert ans.model == BIG and f.calls == 1  # le premier verdict valable (le repli) gagne
+    slow.release.set()  # le primaire reçoit enfin son 503 : sans abandon, il relancerait une requête
+    for th in [th for th in threading.enumerate() if th.name == "hedged-judge"]:
+        th.join(5)
+    assert slow.calls == 1
+
+
+def test_primary_that_answers_in_time_is_not_abandoned():
+    from nokker.qa.judge import HttpJudgeTransport
+
+    primary = HttpJudgeTransport(base_url="http://router.invalid/v1", model=FLASH, retry_wait_s=0.01)
+    primary._client.close()  # noqa: SLF001
+    client = primary._client = _SlowClient()  # noqa: SLF001
+    client.calls = 1  # la 1re requête répond tout de suite
+    f = Fake(BIG)
+    assert hedged(primary, f, after=2.0).post({"messages": []})["model"] == FLASH and f.calls == 0

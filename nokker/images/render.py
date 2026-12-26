@@ -16,9 +16,20 @@ from __future__ import annotations
 import base64
 from typing import Any, Protocol
 
+from nokker.images.probe import MIN_SIDE, image_size
+
 IMAGE_PART = "nokker_image"
 NO_VISION_NOTE = "[image jointe non lue : modèle sans vision]"
 MISSING_NOTE = "[image jointe indisponible : effacée ou absente de cette machine]"
+
+
+# Notes vues du MODÈLE, gelées par HPC (23.12.2026, français seulement comme leurs voisines ; empreinte = sha256 du JSON compact trié de
+# {"fr": [tête, queue]}) : assemblage TÊTE + _label(p) + QUEUE. Une image trop petite (les DEUX côtés < 32 px : une capture d'une ligne de
+# texte, 600 × 24, reste lisible) ou dont l'en-tête est illisible n'est pas envoyée : un modèle qui ne voit que quelques pixels invente.
+_TAIL = " ; dis à la personne que tu ne peux pas la lire, sans la décrire ni deviner son contenu]"
+TOO_SMALL_NOTE = ("[image jointe non lue : trop petite (moins de 32 pixels de large et de haut)", _TAIL)
+UNREADABLE_NOTE = ("[image jointe non lue : fichier illisible ou abîmé", _TAIL)
+REASON_NO_VISION, REASON_TOO_SMALL, REASON_UNREADABLE = "no_vision", "too_small", "unreadable"
 
 
 class _Blobs(Protocol):
@@ -44,11 +55,14 @@ def has_images(messages: list[dict[str, Any]]) -> bool:
 
 
 def materialize(messages: list[dict[str, Any]], *, vision: bool, blobs: _Blobs | None,
-                thread_id: str, current_turn: int | None = None) -> tuple[list[dict[str, Any]], int]:
+                thread_id: str, current_turn: int | None = None,
+                unread: dict[str, int] | None = None) -> tuple[list[dict[str, Any]], int]:
     """Messages prêts pour l'amont + nombre d'images du tour courant NON envoyées faute de vision. Les messages sans
     image sont rendus tels quels (mêmes objets) ; ceux qui en portent sont copiés, jamais modifiés en place.
     `current_turn` : index du tour en cours ; une image d'un autre tour (`turn` de la partie) sans vision est délestée
-    en une ligne, sans être comptée. None (inconnu) : toute image non lue est comptée, comme avant."""
+    en une ligne, sans être comptée. None (inconnu) : toute image non lue est comptée, comme avant.
+    `unread` (sortie, optionnelle) : images du tour NON lues par raison (`no_vision`, `too_small`, `unreadable`) ; le nombre rendu
+    reste celui des images sans vision, comme avant."""
     out: list[dict[str, Any]] = []
     skipped = 0
     for m in messages:
@@ -70,11 +84,21 @@ def materialize(messages: list[dict[str, Any]], *, vision: bool, blobs: _Blobs |
                 continue
             if not vision:
                 skipped += 1
+                if unread is not None:
+                    unread[REASON_NO_VISION] = unread.get(REASON_NO_VISION, 0) + 1
                 parts.append({"type": "text", "text": NO_VISION_NOTE[:-1] + _label(p) + "]"})
                 continue
             data = blobs.get(thread_id, str(p.get("sha256", ""))) if blobs is not None else None
             if data is None:
                 parts.append({"type": "text", "text": MISSING_NOTE[:-1] + _label(p) + "]"})
+                continue
+            size = image_size(data)
+            reason = REASON_UNREADABLE if size is None else REASON_TOO_SMALL if max(size) < MIN_SIDE else None
+            if reason is not None:
+                head, tail = UNREADABLE_NOTE if reason == REASON_UNREADABLE else TOO_SMALL_NOTE
+                if unread is not None:
+                    unread[reason] = unread.get(reason, 0) + 1
+                parts.append({"type": "text", "text": head + _label(p) + tail})
                 continue
             url = f"data:{p.get('media_type') or 'image/png'};base64,{base64.b64encode(data).decode('ascii')}"
             parts.append({"type": "image_url", "image_url": {"url": url}})
@@ -85,4 +109,5 @@ def materialize(messages: list[dict[str, Any]], *, vision: bool, blobs: _Blobs |
     return out, skipped
 
 
-__all__ = ["IMAGE_PART", "MISSING_NOTE", "NO_VISION_NOTE", "materialize", "shed_line"]
+__all__ = ["IMAGE_PART", "MISSING_NOTE", "NO_VISION_NOTE", "REASON_NO_VISION", "REASON_TOO_SMALL", "REASON_UNREADABLE",
+           "TOO_SMALL_NOTE", "UNREADABLE_NOTE", "materialize", "shed_line"]

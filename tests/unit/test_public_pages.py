@@ -16,7 +16,7 @@ import pytest
 
 from nokker.cloud import http as cloud_http
 from nokker.cloud import mirror_pages as mp
-from nokker.pages.store import PageError, PageStore, is_public_id
+from nokker.pages.store import PASSWORD_FIELD_TEXTS, PageError, PageStore, is_public_id
 from tests.unit.bubbles.conftest import clock, hub, rec  # noqa: F401 — fixtures du hub
 from tests.unit.test_mirror_pages import PAGE, _body, _call, _worker, cloud  # noqa: F401 — fixture
 
@@ -212,8 +212,11 @@ def test_publish_route_card_phone_decision_public_url_and_unpublish(lokkal):
     # servie par son id public seulement, en-têtes stricts ; jamais par le page_id sans preuve
     st, h, body = _http(port, "GET", f"/v1/pages/public/{pub.public_id}")
     assert st == 200 and body == HTML
-    assert "connect-src 'none'" in h["Content-Security-Policy"] and "form-action 'none'" in h["Content-Security-Policy"]
-    assert "allow-popups-to-escape-sandbox" in h["Content-Security-Policy"]  # « Signaler » ouvre nokker.ai hors du sandbox
+    assert "form-action 'none'" in h["Content-Security-Policy"]
+    assert h["Content-Security-Policy"] == (
+        "default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; font-src data:; form-action 'none'; "
+        "base-uri 'none'; frame-src 'none'; frame-ancestors 'none'; sandbox")  # sans script, sans fenêtre : le lien « Signaler » navigue la page
+    assert "allow-" not in h["Content-Security-Policy"]
     assert "allow-same-origin" not in h["Content-Security-Policy"]
     assert h["X-Robots-Tag"] == "noindex, nofollow" and h["X-Nokker-Index"] == "0" and "Set-Cookie" not in h
     assert h["Referrer-Policy"] == "no-referrer" and h["X-Content-Type-Options"] == "nosniff"
@@ -408,3 +411,107 @@ def test_used_jti_registry_route(cloud):  # noqa: F811
     assert mp.use_jti(reg, {"jti": "j", "exp": 10 ** 12}, now=1500.0)[0] == 409
     assert mp.use_jti(reg, {"jti": "j", "exp": 10 ** 12}, now=1601.0)[0] == 200
     assert "j" not in reg.seen                               # empreintes seulement
+
+
+# ─────────────────── champ de mot de passe : jamais publié en public (hameçonnage) ───────────────────
+
+PASSWORD_FORMS = [
+    b'<input type="password" name="p">',
+    b"<INPUT TYPE=PASSWORD>",
+    b'<input  type = "PassWord" >',
+    b"<input type='password'/>",
+    b'<input type="&#112;assword">',
+    b'<input type="pass&#x77;ord">',
+    b'<input type=" password ">',
+    b'<input name="p" autocomplete="current-password">',
+    b'<input autocomplete="username NEW-PASSWORD">',
+    b'<form><div><input\ntype="password"></div></form>',
+    "<p>été</p><input type=password>".encode("utf-16"),
+]
+
+
+@pytest.mark.parametrize("snippet", PASSWORD_FORMS)
+def test_password_field_is_detected_in_every_spelling(snippet):
+    from nokker.pages.store import has_password_field
+
+    assert has_password_field(snippet)
+
+
+@pytest.mark.parametrize("snippet", [HTML, b'<input type="text" name="password">', b"<p>type=password</p>",
+                                     b'<input type="passwords">', b'<input autocomplete="password">',
+                                     b"<!-- <input type=password> -->", b'<label>Mot de passe</label>'])
+def test_ordinary_page_has_no_password_field(snippet):
+    from nokker.pages.store import has_password_field
+
+    assert not has_password_field(snippet)
+
+
+def test_page_with_password_field_is_never_made_public(tmp_path):
+    """Carte refusée à la demande, publication refusée à l'exécution (carte d'avant) ; la page PRIVÉE reste créée et
+    lisible, et une page ordinaire se publie comme avant."""
+    from nokker.approvals.memory import InMemoryApprovals
+    from nokker.pages.public import request_publish
+
+    s = PageStore(tmp_path / "pages")
+    form = b'<!doctype html><title>Connexion</title><form><input type="password" name="p"></form>'
+    m = s.create("th_a", "login.html", "Connexion", form)
+    assert s.read(m.page_id, raw=True)[1] == form  # privée : le fichier est inchangé
+    assert b"<input" not in s.read(m.page_id)[1]  # variante B : servie sans champ
+    approvals = InMemoryApprovals()
+    from nokker.approvals import rule_labels
+
+    for lang, text in (("fr", PASSWORD_FIELD_TEXTS["fr"]), ("en", PASSWORD_FIELD_TEXTS["en"]),
+                       ("it", PASSWORD_FIELD_TEXTS["en"])):
+        with rule_labels.lang_scope(lang):  # même texte et même choix de langue : demande de carte ET exécution
+            with pytest.raises(PageError) as e1:
+                request_publish(approvals, s, m, index=False, by="local-owner")
+            with pytest.raises(PageError) as e2:
+                s.publish(m.page_id, 1, hashlib.sha256(form).hexdigest())
+        assert str(e1.value) == str(e2.value) == text
+        assert e1.value.code == e2.value.code == "page_password_field"
+    assert not s.get(m.page_id).public and approvals.pending() == []
+    ok = s.create("th_a", "r.html", "Rapport", HTML)
+    assert request_publish(approvals, s, ok, index=False, by="local-owner").strength == "strong"
+    assert s.publish(ok.page_id, 1, hashlib.sha256(HTML).hexdigest()).public
+
+
+def test_publish_route_refuses_a_page_with_a_password_field(lokkal):
+    port, api, approvals, _ = lokkal
+    meta = api.pages.create("th_a", "login.html", "Connexion", b'<form><input type=PASSWORD></form>')
+    st, _, raw = _http(port, "POST", f"/v1/pages/{meta.page_id}/publish", api.token, {})
+    err = json.loads(raw)["error"]
+    assert st == 409 and err["code"] == "page_password_field"
+    assert err["message"] in PASSWORD_FIELD_TEXTS.values()  # le texte gelé, jamais l'identifiant brut
+    assert approvals.pending() == []
+    plain = api.pages.create("th_a", "r.html", "Rapport", HTML)
+    assert _http(port, "POST", f"/v1/pages/{plain.page_id}/publish", api.token, {})[0] == 202
+
+
+def test_cloud_mirror_keeps_a_password_page_private():
+    """Seconde barrière : une machine modifiée qui copie une page à mot de passe avec `public` → rangée sans
+    publication (`public: false`), comme sans le droit ; la copie privée reste."""
+    s = mp.MemoryMirrorPages()
+    sha = hashlib.sha256(b"AbCdEfGhIjKlMnOpQrStUv_-").hexdigest()
+    page = b'<!doctype html><form><input autocomplete="current-password"></form>'
+    pub = {"id_sha256": sha, "index": False, "version": 1}
+    st, out = mp.push_page(s, "tn", "mc", "pg_0123456789abcdef", _body(page, public=pub), 10 ** 6, 1.0,
+                           public_allowed=True)
+    assert st == 200 and out["public"] is False and s.get_public("tn", "mc", sha) is None
+    assert s.get("tn", "mc", "pg_0123456789abcdef")["html"] == page
+
+
+def test_password_field_texts_are_the_frozen_ones():
+    """Empreinte gelée par la relecture des textes vus par la personne : {fr, en}, JSON compact trié."""
+    import hashlib
+
+    from nokker.pages.store import password_field_message
+
+    assert set(PASSWORD_FIELD_TEXTS) == {"fr", "en"}
+    assert PASSWORD_FIELD_TEXTS["fr"] == ("Publication publique refusée : la page contient un champ de mot de passe "
+                                          "(risque d'hameçonnage). Elle reste disponible en privé ; retire ce champ pour la publier.")
+    assert PASSWORD_FIELD_TEXTS["en"] == ("Public publishing refused: the page contains a password field (phishing risk). "
+                                          "It stays available privately; remove this field to publish it.")
+    blob = json.dumps(PASSWORD_FIELD_TEXTS, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    assert hashlib.sha256(blob.encode()).hexdigest() == "fece14935be1ec12d4d7f792a83ae227949ff5ca5b607e47096084350e9d3018"
+    assert password_field_message("fr-CH") == PASSWORD_FIELD_TEXTS["fr"]
+    assert password_field_message("de") == password_field_message(None) == PASSWORD_FIELD_TEXTS["en"]

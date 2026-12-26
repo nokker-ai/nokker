@@ -82,6 +82,7 @@ All routes need an account session; errors are `{"error": {"code", "message"}}`.
 GET    /v1/household                         household view (members, turns per member, caps; never content)
 POST   /v1/household {name?}                 create (you become the payer)          DELETE /v1/household (payer)
 POST   /v1/household/invitations {email, profile?, attestation?}                  (payer)
+POST   /v1/household/invitations/{id}/resend                                    (payer; 3 resends at most, 409 mail_limit)
 GET    /v1/household/invitations/received    POST /v1/household/invitations/{id}/accept | /decline
 PUT    /v1/household/members/{account}/cap {turns_per_day: n | null}               (payer; DELETE = default)
 PUT    /v1/household/members/{account}/profile {profile, attestation?}             (payer, minors flag)
@@ -92,6 +93,12 @@ GET    /v1/household/approvals               POST …/approvals/{id}/challenge |
 ```
 
 `GET /v1/account/usage` of a member also carries a `household` block: the shared quota and the member's own cap.
+
+## The invitation mail
+
+Inviting someone sends one mail (first name of the inviter, household name, one button) through the beta front end
+(`POST /internal/household/invite`). A failed mail never cancels the invitation: each invitation carries
+`mail: {state: "" | "sent" | "failed", at, error}` and the payer can resend it. Nothing else about the payer leaves the core.
 
 ## Example
 

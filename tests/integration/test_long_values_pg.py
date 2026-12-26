@@ -142,18 +142,40 @@ def test_every_search_is_journaled_even_without_result(world):
 
 
 @requires_pg
-def test_erasing_the_account_erases_values_archive_and_journal(world):
+def test_erasing_the_account_erases_values_archive_and_journal(pg):  # noqa: F811
+    """Autonome (22.12.2026) : ce test crée SES PROPRES valeurs, sous un locataire UNIQUE. Avant, il comptait les 2 lignes laissées
+    par `test_capture_then_replacement…` (dépendance d'ordre, locataire `tn_aaaa…` partagé avec 8 autres modules) : exécuté seul,
+    en parallèle ou dans un autre ordre, sa PRÉCONDITION échouait (0 ligne au lieu de 2) sans que l'effacement ait tourné."""
+    import uuid
+
     import psycopg
 
     from nokker.admin.erase import erase_account
+    from nokker.memory.tenant_long import HashEmbedder, LongMemory, PgLongMemoryStore
+    from nokker.memory.values import ValueCapture
 
-    su, app = world["pg"]["su"], world["pg"]["app"]
+    uid = uuid.uuid4().hex[:12]
+    C = Acc("tn_" + uid, "us_" + uid, f"c-{uid}@example.com")
+    su, app = pg["su"], pg["app"]
+    with psycopg.connect(su, autocommit=True) as conn:
+        conn.execute("INSERT INTO tenants (id) VALUES (%s)", (C.tenant_id,))
+        conn.execute("INSERT INTO accounts (id, tenant_id, email) VALUES (%s, %s, %s)", (C.account_id, C.tenant_id, C.email))
+    store = PgLongMemoryStore(app, migrate_now=False)
+    svc = LongMemory(store=store, embedder=HashEmbedder(), account_for_tenant=Accounts(C).account_for_tenant)
+    answer = {"v": ""}
+    cap = ValueCapture(long=svc, complete=lambda _m: answer["v"], enabled=True)
 
-    def count(table, tenant):
+    def count(table):
         with psycopg.connect(su) as conn:
-            return conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id = %s", (tenant,)).fetchone()[0]
+            return conn.execute(f"SELECT count(*) FROM {table} WHERE tenant_id = %s", (C.tenant_id,)).fetchone()[0]
 
-    assert count("nokker_long_memory", TA) == 2 and count("nokker_long_recall_log", TA) >= 1
-    r = erase_account(app, account_id=A.account_id, apply=True, confirm=A.account_id)
+    answer["v"] = _vals("budget marketing", "5000 francs", 1)
+    assert _in(C, cap.capture, C.account_id, "th_1", _turns((1, "Le budget marketing est fixé à 5000 francs.")), "silence") == 1
+    answer["v"] = _vals("budget marketing", "8000 francs", 3)
+    assert _in(C, cap.capture, C.account_id, "th_1", _turns((3, "Finalement le budget marketing passe à 8000 francs.")),
+               "silence") == 1
+    _in(C, svc.recall, C.account_id, "quel est le budget marketing ?")  # une ligne au journal des rappels
+    assert count("nokker_long_memory") == 2 and count("nokker_long_recall_log") >= 1  # valeur vivante + archive, journal
+    r = erase_account(app, account_id=C.account_id, apply=True, confirm=C.account_id)
     assert r.applied and not r.unscoped
-    assert count("nokker_long_memory", TA) == 0 and count("nokker_long_recall_log", TA) == 0
+    assert count("nokker_long_memory") == 0 and count("nokker_long_recall_log") == 0

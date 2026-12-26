@@ -1,0 +1,5 @@
+# Images TIERCES du paquet Lokkal, épinglées par INDEX (lues dans le registre : `skopeo inspect --raw docker://… | sha256sum`,
+# recoupées avec `skopeo inspect --format '{{.Digest}}'`). Fusionnées avec les index de NOS images par le workflow lokkal-images (images.lock).
+# Changer une ligne = relire l'image, pas suivre une étiquette qui bouge.
+openbao/openbao  sha256:597f62847dd382382056a1d6704d50465908c2040038c4611832a23269a67112   # openbao/openbao:2.4.1
+python           sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc   # python:3.12-alpine (testshop, profil pay)

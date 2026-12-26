@@ -35,6 +35,7 @@ from nokker.approvals.rule_labels import lang_scope
 from nokker.core import model_texts as mt
 from nokker.account.delete import ACCOUNT_CHANNEL
 from nokker.core.loop import DIRECT_CHANNEL, Kernel
+from nokker.core.stops import card_generation
 from nokker.tools.mcp_apps import APP_CHANNEL
 from nokker.tenancy.context import tenant_of_thread, tenant_scope
 from nokker.core.ports import Approval, ToolContext
@@ -45,6 +46,8 @@ logger = logging.getLogger("nokker.approvals.executor")
 SUBAGENT_MARK = "/sa-"  # fil d'un sous-agent : `<fil parent>/sa-<id>` (nokker/tools/delegate.py)
 CHILD_GONE = ("sous-agent introuvable (terminé, annulé ou redémarré) : carte refusée, jamais exécutée avec les outils "
               "du parent")
+# Carte d'un fil arrêté après sa création : même texte que les cartes retirées par l'annulation (`cancel_thread`).
+CANCELLED = mt.CALL_CANCELLED["fr"]
 RESULT_CHAR_LIMIT = 6000  # un résultat très long n'a pas sa place entière dans le bloc du tour (A-1 réservoir à part)
 
 
@@ -55,7 +58,7 @@ FAILED_INSTRUCTION = mt.CARD_FAILED_INSTRUCTION["fr"]
 
 
 def _approbation_block(approval: Approval, *, outcome: str, exit_code: int | None = None,
-                       lang: str | None = None) -> str:
+                       lang: str | None = None, too_long: bool = False) -> str:
     # Code de sortie ≠ 0 (champ structuré du résultat d'outil, jamais deviné dans le texte) : l'échec est dit. 0 ou
     # absent : bloc identique octet pour octet à l'ancien (cache de préfixe des cas réussis). `lang` : langue du tour
     # (le texte que lit le modèle suit la langue de la personne) ; sans elle, celle du contexte, sinon le français.
@@ -74,7 +77,7 @@ def _approbation_block(approval: Approval, *, outcome: str, exit_code: int | Non
         *([p(mt.CARD_FAILED_ISSUE).format(code=exit_code)] if failed else []),
         p(mt.CARD_RESULT).format(outcome=outcome),
         # Banc CLI de Lokkal (23.10) : sans cette ligne, le modèle redemandait la même commande après l'avoir obtenue.
-        p(mt.CARD_FAILED_INSTRUCTION) if failed else p(mt.CARD_INSTRUCTION),
+        p(mt.CARD_FAILED_INSTRUCTION) if failed else p(mt.CARD_INSTRUCTION_TOO_LONG if too_long else mt.CARD_INSTRUCTION),
         p(mt.APPROVAL_CLOSE),
     ]
     return "\n".join(lines)
@@ -207,7 +210,8 @@ class ApprovalExecutor:
                 if not self._claim(approval):
                     return None  # même refus ordonnancé deux fois : un seul tour de suite
                 return self._continue_with(approval, _approbation_block(
-                    approval, outcome=self._rejected_outcome(approval)), "refusé", True, declined=True)
+                    approval, outcome=self._rejected_outcome(approval), too_long=self._refused_unreadable(approval)),
+                    "refusé", True, declined=True)
             if approval.status in ("executing", "interrupted"):  # `interrupted` : résultat inconnu, JAMAIS relancée
                 logger.warning("carte %s déjà %s : pas de 2e exécution", approval.id, approval.status)
                 return None
@@ -216,7 +220,51 @@ class ApprovalExecutor:
             if self._already_settled(approval) or not self._claim(approval):
                 logger.warning("carte %s déjà exécutée ou en cours : pas de 2e exécution", approval.id)
                 return None
+            if self._stopped(approval):
+                return self._refuse_stopped(approval)
             return self._execute_approved(approval)
+
+    def _stopped(self, approval: Approval) -> bool:
+        """Le fil de la carte (ou un de ses parents) a été arrêté APRÈS la création de la carte (générations d'arrêt,
+        nokker/core/stops.py, jamais l'horloge) : approuvée ensuite, elle ne s'exécute pas. Une carte déjà en cours
+        d'exécution au moment de l'arrêt n'est pas concernée (elle va à son terme)."""
+        created = card_generation(approval.id)
+        stopped = getattr(self._k(approval.thread_id) or self.kernel, "stopped_since", None)
+        if created is None or not callable(stopped):
+            return False
+        try:
+            return bool(stopped(approval.thread_id, created))
+        except Exception:  # noqa: BLE001 — contrôle illisible : on n'exécute pas
+            logger.exception("arrêt du fil de la carte %s illisible", approval.id)
+            return True
+
+    def _refuse_stopped(self, approval: Approval) -> None:
+        """Carte approuvée d'un fil arrêté : `failed` « annulé par l'utilisateur », sans rien exécuter ni tour de suite
+        (comme une suite abandonnée par l'annulation, `schedule_decision`)."""
+        logger.warning("carte %s approuvée après l'arrêt de son fil : pas d'exécution", approval.id)
+        approval = self.approvals.mark_failed(approval.id, CANCELLED)
+        try:
+            if approval.channel == DIRECT_CHANNEL and self.on_direct is not None:
+                self.on_direct(approval, CANCELLED, True)
+            elif self.on_result is not None:
+                self.on_result(approval, CANCELLED, True, None)
+        except Exception:  # noqa: BLE001
+            logger.exception("publication du refus de l'approbation %s impossible", approval.id)
+        return None
+
+    def _refused_unreadable(self, approval: Approval) -> bool:
+        """Refus d'une carte forte dont le titre DÉPOSÉ atteignait la limite (commande non lisible en entier à distance) : même
+        critère que nokker.ai (`target.title_reaches_limit` sur `deposited_title`). Le refus ordinaire garde sa consigne."""
+        if approval.status != "rejected" or approval.strength != "strong":
+            return False
+        from nokker.approvals.target import title_reaches_limit
+        from nokker.local.remote_approvals import deposited_title
+
+        scrub = getattr(getattr(self._k(approval.thread_id), "invariants", None), "scrub_output", None)
+        try:
+            return title_reaches_limit(deposited_title(approval, scrub if callable(scrub) else (lambda t: t)))
+        except Exception:  # noqa: BLE001 — un titre illisible ne casse pas le refus : consigne ordinaire
+            return False
 
     def _rejected_outcome(self, approval: Approval) -> str:
         """« refusé par X. » ; avec le motif donné par la personne (donnée de l'hôte, nettoyée, encadrée) s'il y en a un."""
@@ -420,10 +468,12 @@ class ApprovalExecutor:
                 return None
             self._track_repeat(approval, "refusé", False)
             return InlineOutcome("rejected", approval, _approbation_block(
-                approval, outcome=self._rejected_outcome(approval)), "refusé")
+                approval, outcome=self._rejected_outcome(approval), too_long=self._refused_unreadable(approval)), "refusé")
         if self._already_settled(approval) or not self._claim(approval):
             logger.warning("carte %s déjà exécutée ou en cours : pas de 2e exécution", approval.id)
             return None
+        if self._stopped(approval):
+            return self._refuse_stopped(approval)
         from nokker.tools.scope import thread_scope
 
         with thread_scope(approval.thread_id):

@@ -29,8 +29,8 @@ from nokker.core.ports import TurnStream
 
 DEFAULT_HOLDBACK = 80
 _WS = re.compile(r"\s")
-# Blancs que la variante « espacée » du scrubber insère entre les caractères (`qa/secrets.py::redact`, étape 1c).
-_SPACING = str.maketrans("", "", " \t")
+# Séparateurs que les variantes « espacée » et « séparée » du scrubber admettent entre les caractères (`qa/secrets.py::redact`,
+# étapes 1c et 1c bis) : tout ce qui n'est pas alphanumérique. On compare donc les seuls caractères alphanumériques.
 _VARIANTS: dict[str, list[tuple[str, list[int]]]] = {}  # valeur connue → [(variante sans blancs, table KMP)]
 _VARIANTS_MAX = 4096
 
@@ -48,15 +48,15 @@ def _failure(p: str) -> list[int]:
 
 
 def _variants(value: str) -> list[tuple[str, list[int]]]:
-    """Variantes d'une valeur connue que le scrubber caviarde (exacte, base64), blancs `[ \t]` retirés : comparer sans
+    """Variantes d'une valeur connue que le scrubber caviarde (exacte, base64), séparateurs non alphanumériques retirés : comparer sans
     blancs couvre aussi la variante espacée, et retient plutôt plus que moins (sur-ensemble, jamais l'inverse)."""
     got = _VARIANTS.get(value)
     if got is None:
-        from nokker.qa.secrets import _b64_variants
+        from nokker.qa.secrets import _b64_variants, fold_alnum
 
         seen: list[str] = []
         for w in (value, *_b64_variants(value)):
-            w = w.translate(_SPACING)
+            w = fold_alnum(w)
             if w and w not in seen:
                 seen.append(w)
         got = [(w, _failure(w)) for w in seen]
@@ -81,7 +81,7 @@ def _longest_tail_prefix(tail: str, pat: str, fail: list[int]) -> int:
 
 def secret_tail(text: str, known: object) -> int:
     """Caractères à retenir en fin de `text` (déjà caviardé) : depuis le début de la plus longue fin qui est un DÉBUT
-    propre d'une valeur connue ou d'une de ses variantes, blancs `[ \t]` ignorés. 0 si aucune, ou pas de coffre."""
+    propre d'une valeur connue ou d'une de ses variantes, séparateurs non alphanumériques ignorés. 0 si aucune, ou pas de coffre."""
     if not text or known is None:
         return 0
     try:
@@ -95,10 +95,10 @@ def secret_tail(text: str, known: object) -> int:
     if not variants:
         return 0
     span = max(len(w) for w, _f in variants) - 1
-    pos: list[int] = []  # positions des derniers caractères hors blancs `[ \t]`, de la fin vers le début
+    pos: list[int] = []  # positions des derniers caractères alphanumériques, de la fin vers le début
     i = len(text) - 1
     while i >= 0 and len(pos) < span:
-        if text[i] not in " \t":
+        if text[i].isalnum():
             pos.append(i)
         i -= 1
     if not pos:

@@ -51,6 +51,7 @@ import httpx
 from nokker.core.ports import Completion, StreamInterrupted
 from nokker.core.model_served import clean_served
 from nokker.core.turn import Message, ToolCall, Usage, new_call_id
+from nokker.providers.sse import report_dropped, sse_lines
 from nokker.providers.gate import headers_for as gate_headers
 from nokker.providers.sokkan import CALL_ID_HEADER, SokkanProvider, _StreamError
 
@@ -308,13 +309,16 @@ class AnthropicProvider(SokkanProvider):
             if resp.status_code >= 400:
                 resp.read()
                 raise _upstream_error(resp)
-            for line in resp.iter_lines():
+            dropped = dropped_bytes = 0
+            for line in sse_lines(resp):  # coupe sur `\n` seulement (providers/sse.py : pas U+2028/2029/0085)
                 line = line.strip()
                 if not line.startswith("data:"):
                     continue  # `event:` (le type est répété dans `data`), commentaires, lignes vides
                 try:
                     event = json.loads(line[5:].strip())
                 except json.JSONDecodeError:
+                    dropped += 1  # jamais en silence : compté et journalisé
+                    dropped_bytes += len(line.encode("utf-8", "replace"))
                     continue
                 if not isinstance(event, dict):
                     continue
@@ -325,6 +329,7 @@ class AnthropicProvider(SokkanProvider):
                 acc.add(event, on_delta, on_tool_delta)
                 if acc.done:
                     break
+        report_dropped(f"anthropic provider ({self.model})", dropped, dropped_bytes)
         if not acc.done:
             raise _StreamError("flux amont terminé sans message_stop")
         return acc.as_message()

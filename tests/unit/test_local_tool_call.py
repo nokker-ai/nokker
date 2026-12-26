@@ -153,3 +153,18 @@ def test_direct_result_reaches_the_owner_on_a_thread_without_turns():
     kind, payload = events[-1]
     assert kind == "tool.result" and payload["_audience"] == [LOCAL_OWNER]
     assert payload["approval_id"] == "ap1" and payload["content"] == '{"success": true}' and payload["ok"]
+
+
+def test_reading_the_plan_of_a_local_session_never_raises_a_card(tmp_path):
+    """Front 06.12 : la session LOCALE lit son plan par `POST /v1/local/tools/call {name: todo}`. Sur Lokkal le jeu du fil porte `todo`
+    (Effect.READ) : la porte des permissions rend ALLOW pour toute lecture, aucune carte ; un outil absent du jeu serait refusé (outil
+    inconnu), jamais une carte (core/loop.py::_direct_call)."""
+    httpd, port, api, kernel, approvals, _, l3, _, thread = _server(tmp_path)
+    try:
+        call = "/v1/local/tools/call"
+        for _ in range(3):  # chaque affichage de la page
+            status, body = _req(port, call, token=api.token, body={"thread_id": thread, "name": "todo", "arguments": {}})
+            assert status == 200 and body["is_error"] is False and "approval_id" not in body
+        assert approvals.pending() == [] and [c[0] for c in l3.calls] == ["todo", "todo", "todo"]
+    finally:
+        httpd.shutdown()

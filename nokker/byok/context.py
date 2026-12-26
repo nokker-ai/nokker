@@ -5,7 +5,7 @@ par `submit_in_context` dans le même tour l'emporte avec lui."""
 from __future__ import annotations
 
 import contextvars
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -45,4 +45,31 @@ def turn_scope(route: ByokRoute | None) -> Iterator[ByokRoute | None]:
         _active.reset(token)
 
 
-__all__ = ["ByokRoute", "active", "turn_scope"]
+# Garde de départ sur la clé de la personne : un contrôle par tour qui a causé l'appel (posé par
+# `Kernel._run_turn_serial` : arrêt du fil depuis la génération retenue par le tour, effacement du compte). Les contrôles
+# s'ajoutent (un sous-agent garde ceux de son parent) et suivent les tâches de fond qui copient le contexte (titre,
+# capture, juge, délégation). Lu par `ByokProvider.complete` avant tout appel réseau.
+_halts: contextvars.ContextVar[tuple[Callable[[], bool], ...]] = contextvars.ContextVar("nokker_byok_halts", default=())
+
+
+def halted() -> bool:
+    """Vrai : un tour qui a causé l'appel a été arrêté (ou son compte effacé) depuis. Un contrôle illisible refuse."""
+    for check in _halts.get():
+        try:
+            if check():
+                return True
+        except Exception:  # noqa: BLE001 — contrôle en panne : rien ne part sur la clé de la personne
+            return True
+    return False
+
+
+@contextmanager
+def halt_scope(check: Callable[[], bool]) -> Iterator[None]:
+    token = _halts.set(_halts.get() + (check,))
+    try:
+        yield
+    finally:
+        _halts.reset(token)
+
+
+__all__ = ["ByokRoute", "active", "halt_scope", "halted", "turn_scope"]

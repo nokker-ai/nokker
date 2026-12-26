@@ -77,6 +77,6 @@ def test_require_explicit_ignores_graders_on_a_named_tier_and_off_features():
 def test_delivered_configs_require_an_explicit_judge(path):
     c = load_config(ROOT / path)
     assert c.judge_require_explicit is True and c.judge_explicit is True
-    assert c.judge_config().model in ("qwen/qwen3.5-397b-a17b", "deepseek/deepseek-v4.1-flash")
+    assert c.judge_config().model in ("mistral/mistral5-nano-95b-a7b", "deepseek/deepseek-v4.1-flash")
     assert c.judge_config().base_url == c.tiers["ship"].base_url
     c.check_judge_explicit()

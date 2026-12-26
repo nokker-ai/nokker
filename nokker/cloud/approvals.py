@@ -260,7 +260,7 @@ class RelayService:
         doit porter sur cette carte et sur un outil, et l'empreinte des arguments REÇUS doit être la sienne, sinon 400 ;
         le résumé est alors rendu ici. Sans eux (carte locale) : l'empreinte du défi seule, décrite par la machine."""
         from nokker.approvals.crypto import args_sha256, canonical_json
-        from nokker.cloud.summary import machine_summary, summarize
+        from nokker.cloud.summary import machine_summary, masked_view, summarize
 
         ch = _challenge(challenge) or {}
         digest = ch.get("args_sha256") if isinstance(ch.get("args_sha256"), str) else None
@@ -277,7 +277,9 @@ class RelayService:
                                   "l'empreinte des arguments")
         if args_sha256(arguments) != digest:
             raise RelayError(400, "arguments refusés : leur empreinte n'est pas celle du défi (args_sha256)")
-        return digest, dict(arguments), summarize(tool, arguments, self.known), "nokker.ai"
+        # Vue masquée par la machine (valeurs de SON coffre, inconnues ici) : retenue seulement si elle ne fait que masquer.
+        shown = masked_view(arguments, body.get("display_arguments")) if "display_arguments" in body else None
+        return digest, dict(arguments), summarize(tool, arguments, self.known, shown=shown), "nokker.ai"
 
     def _purge(self, tenant: str, now: float) -> None:
         purge = getattr(self.store, "purge", None)

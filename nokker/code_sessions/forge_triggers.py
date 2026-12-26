@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from nokker.tools import git_safe
 from nokker.code_sessions import forge
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSpec
@@ -343,7 +344,7 @@ def _pr_fields(pr: dict) -> dict[str, Any]:
 
 def push_argv(bare: str, url: str, head_ref: str) -> list[str]:
     """La SEULE commande de poussée : la branche de la PR, sans `+`, sans `--force`, sans suppression."""
-    return ["git", "--git-dir", bare, "push", "--quiet", "--porcelain", "--no-verify", "--", url,
+    return [git_safe.GIT, "--git-dir", bare, "push", "--quiet", "--porcelain", "--no-verify", "--", url,
             f"refs/heads/nokker-push:refs/heads/{head_ref}"]
 
 
@@ -364,22 +365,25 @@ def push(root: str, url: str, token: str | None, head_ref: str, *, timeout: int 
         home, bare = os.path.join(tmp, "home"), os.path.join(tmp, "bare.git")
         os.makedirs(home)
 
-        def env_for(extra: list[tuple[str, str]]) -> dict[str, str]:
+        def env_for(extra: list[tuple[str, str]], allow: tuple[str, ...] = ()) -> dict[str, str]:
             cfg = base + extra
             env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home, "GIT_TERMINAL_PROMPT": "0",
                    "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ASKPASS": "", "SSH_ASKPASS": "",
                    "LC_ALL": "C", "GIT_CONFIG_COUNT": str(len(cfg))}
             for i, (k, v) in enumerate(cfg):
                 env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = k, v
-            return env
+            # Protocoles permis par l'environnement (passe avant toute config, y compris celle du dépôt de travail lu
+            # par chemin), aucune récupération implicite.
+            return git_safe.protect(env, allow=allow)
 
+        remote_allow = ("https", "file") if allow_file_remote else ("https",)
         steps = [
-            (["git", "init", "--bare", "--quiet", bare], env_for([])),
+            ([git_safe.GIT, "init", "--bare", "--quiet", bare], env_for([])),
             # Lecture du dépôt de travail par chemin : seul le dépôt nu (config propre) recevra l'identifiant.
-            (["git", "--git-dir", bare, "fetch", "--no-tags", "--quiet", "--", root,
-              "+HEAD:refs/heads/nokker-push"], env_for([])),
+            ([git_safe.GIT, "--git-dir", bare, "fetch", "--no-tags", "--quiet", "--", root,
+              "+HEAD:refs/heads/nokker-push"], env_for([], ("file",))),
             (push_argv(bare, url, head_ref),
-             env_for([("http.extraHeader", forge._header(token))] if token else [])),
+             env_for([("http.extraHeader", forge._header(token))] if token else [], remote_allow)),
         ]
         out = ""
         for argv, env in steps:
@@ -708,7 +712,7 @@ class ForgePushTools:
 
     def specs(self) -> list[ToolSpec]:
         return [ToolSpec(PUSH_TOOL, PUSH_DESCRIPTION, {"type": "object", "properties": {}, "additionalProperties": False},
-                         Effect.WRITE)]
+                         Effect.DESTRUCTIVE)]  # 24.12.2026 : pousse le contenu de l'espace de travail vers un dépôt distant : carte forte dans tous les modes
 
     def call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if name != PUSH_TOOL:

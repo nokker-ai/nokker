@@ -37,9 +37,11 @@ de sûreté, seulement de coût/latence).
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import logging
 import math
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -48,6 +50,20 @@ from nokker.core.ports import JudgeAnswer
 from nokker.qa.questions import norm_token, parse_choice
 
 logger = logging.getLogger("nokker.qa.judge")
+
+# Primaire ABANDONNÉ par `HedgedJudgeTransport` (le repli a répondu) : posé dans le contexte du fil du primaire, lu par
+# `HttpJudgeTransport.post` avant chaque requête (reprise sans `extra_body`, reprise sur 429/5xx) : plus aucun appel.
+_ABANDONED: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar("nokker_judge_abandoned", default=None)
+
+
+class JudgeAbandoned(RuntimeError):
+    """Le primaire d'un juge avec repli a été abandonné : sa requête suivante ne part pas."""
+
+
+def _check_abandoned() -> None:
+    ev = _ABANDONED.get()
+    if ev is not None and ev.is_set():
+        raise JudgeAbandoned("juge : primaire abandonné (le repli a répondu), aucun nouvel appel")
 
 
 class JudgeTransport(Protocol):
@@ -75,6 +91,9 @@ class HttpJudgeTransport:
     retry_wait_s: float = 2.0  # une reprise sur 429/502/503/504 ; 0 = aucune
     # Coffre de valeurs connues (`DeterministicInvariants.known`) pour le filet du fil ; None : motifs seuls.
     known: Any = field(default=None, repr=False)
+    # Garde de classe (core/judge_class.py) : `gate(body) -> bool`, faux = charge utile confidentielle ou incalculable, AUCUN appel
+    # (`JudgeClassRefused`) ; armée, la classe `standard` part en `X-Gate-Class`, comme pour les paliers. None : inerte.
+    class_gate: Any = field(default=None, repr=False)
     _plain: bool = field(default=False, init=False, repr=False)  # amont qui a refusé `extra_body`/`top_logprobs`
 
     def __post_init__(self) -> None:
@@ -93,9 +112,17 @@ class HttpJudgeTransport:
 
             body = {**body, "messages": redact_messages(body["messages"], self.known)}
         headers = {"Content-Type": "application/json"}
+        if self.class_gate is not None:
+            from nokker.core.judge_class import JudgeClassRefused
+            from nokker.providers.sokkan import GATE_CLASS_HEADER
+
+            if not self.class_gate(body):  # après le caviardage : ce qui PARTIRAIT est ce qui est noté
+                raise JudgeClassRefused("juge : charge utile confidentielle ou de classe incalculable, aucun appel")
+            headers[GATE_CLASS_HEADER] = "standard"
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         t0 = _time.monotonic()
+        _check_abandoned()
         resp = self._client.post(f"{self.base_url.rstrip('/')}/chat/completions", json=self._body(body, self._plain),
                                  headers=headers)
         if resp.status_code == 400 and not self._plain and (self.extra_body or body.get("logprobs")):
@@ -103,12 +130,14 @@ class HttpJudgeTransport:
             # « Harmony does not support reasoning_effort='none' », mesuré le 25.10) ou `top_logprobs` : une seule
             # reprise sans eux, gardée pour la suite (verdict sans probabilité, D13), au lieu d'un juge muet.
             self._plain = True
+            _check_abandoned()
             resp = self._client.post(f"{self.base_url.rstrip('/')}/chat/completions", json=self._body(body, True),
                                      headers=headers)
         if resp.status_code in (429, 502, 503, 504) and self.retry_wait_s > 0:
             # X8 : clé saturée (le Router plafonne les requêtes par clé) ou amont qui hoquette : une reprise courte,
             # sinon une relecture ou un avis se perdent en silence.
             _time.sleep(self.retry_wait_s)
+            _check_abandoned()
             resp = self._client.post(f"{self.base_url.rstrip('/')}/chat/completions",
                                      json=self._body(body, self._plain), headers=headers)
         if resp.status_code >= 400:
@@ -140,7 +169,8 @@ class HedgedJudgeTransport:
     `providers/hedged.py` : le primaire tourne dans un thread, abandonné à l'échéance, sans réessai ici). Si le repli
     échoue aussi, son erreur remonte : les appelants gardent leur comportement d'échec actuel. Le champ `model` de la
     réponse porte TOUJOURS le modèle qui a réellement répondu (les appelants lisent `data["model"]`), jamais le nom
-    configuré quand c'est le repli."""
+    configuré quand c'est le repli. Dès que le repli prend la main, le primaire est ABANDONNÉ : sa réponse tardive est
+    ignorée (le premier verdict valable gagne, comme avant) et il n'émet plus aucune requête (`_ABANDONED`)."""
 
     def __init__(self, primary: Any, fallback: Any, hedge_after_s: float = 5.0) -> None:
         self.primary, self.fallback, self.hedge_after_s = primary, fallback, float(hedge_after_s)
@@ -194,13 +224,12 @@ class HedgedJudgeTransport:
         return data
 
     def post(self, body: dict[str, Any]) -> dict[str, Any]:
-        import contextvars
-        import threading
-
         box: dict[str, Any] = {}
         finished = threading.Event()
+        abandoned = threading.Event()
 
         def run() -> None:
+            _ABANDONED.set(abandoned)  # contexte copié : ne vaut que pour le fil du primaire
             try:
                 box["data"] = self.primary.post(body)
             except Exception as e:  # noqa: BLE001
@@ -211,6 +240,7 @@ class HedgedJudgeTransport:
         threading.Thread(target=contextvars.copy_context().run, args=(run,), daemon=True, name="hedged-judge").start()
         if finished.wait(self.hedge_after_s) and "data" in box:
             return self._stamp(box["data"], self.primary)
+        abandoned.set()  # le repli prend la main : le primaire n'émet plus aucune requête
         why = box["error"] if "error" in box else f"sans réponse après {self.hedge_after_s:g}s"
         self.hedged_calls += 1
         logger.warning("juge %s : %s, repli sur %s", self.primary.model, why, self.fallback.model)
@@ -356,5 +386,5 @@ class OpenAICompatJudge:
 
 
 __all__ = [
-    "HedgedJudgeTransport", "HttpJudgeTransport", "JudgeTransport", "OpenAICompatJudge", "probability_from_top_logprobs",
+    "HedgedJudgeTransport", "HttpJudgeTransport", "JudgeAbandoned", "JudgeTransport", "OpenAICompatJudge", "probability_from_top_logprobs",
 ]

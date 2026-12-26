@@ -121,8 +121,8 @@ async def test_at_most_two_screens_per_machine(env):
     task.cancel()
 
 
-async def test_offline_machine_is_502(env):
+async def test_offline_machine_is_503(env):
     _, c = env
     with pytest.raises(aiohttp.WSServerHandshakeError) as e:
         await c.ws_connect(f"{PATH}?ticket={GOOD}", headers=H())
-    assert e.value.status == 502
+    assert e.value.status == 503

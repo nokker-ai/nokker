@@ -25,6 +25,7 @@ from nokker.approvals.rule_labels import norm_lang
 from nokker.core.turn import Turn, TurnInput
 from nokker.tenancy.context import scoped_thread_id, tenant_scope
 from nokker.tenancy.store import IdentityTaken, Tenancy
+from nokker.voice import class_gate as class_gate_mod
 from nokker.telegram.pairing import PairingStore
 
 logger = logging.getLogger("nokker.telegram")
@@ -103,6 +104,16 @@ TEXTS = {
 }
 
 
+# rc.9.47 : aucun aperçu de lien dans un message du noyau (un aperçu fait ouvrir l'URL par les serveurs de Telegram : une
+# adresse piégée dans une réponse y partirait sans geste de personne). Les deux formes de l'API : Telegram ignore l'inconnue.
+_NO_PREVIEW_METHODS = frozenset({"sendMessage", "editMessageText"})
+
+
+def no_link_preview(payload: dict[str, Any]) -> dict[str, Any]:
+    """Charge utile `sendMessage`/`editMessageText` sans aperçu de lien (`link_preview_options` ET `disable_web_page_preview`)."""
+    return {**payload, "link_preview_options": {"is_disabled": True}, "disable_web_page_preview": True}
+
+
 @dataclass
 class BotApi:
     """`sendMessage` / `sendChatAction` / `sendVoice` seulement."""
@@ -111,6 +122,8 @@ class BotApi:
     timeout_s: float = 15.0
 
     def _call(self, method: str, payload: dict[str, Any]) -> None:
+        if method in _NO_PREVIEW_METHODS:
+            payload = no_link_preview(payload)
         req = urllib_request.Request(f"https://api.telegram.org/bot{self.token}/{method}",
                                      data=json.dumps(payload).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
@@ -123,6 +136,12 @@ class BotApi:
 
     def send_with_button(self, chat_id: int | str, text: str, label: str, url: str) -> None:
         self._call("sendMessage", {"chat_id": chat_id, "text": text[:MAX_LEN], "disable_web_page_preview": True,
+                                   "reply_markup": {"inline_keyboard": [[{"text": label, "url": url}]]}})
+
+    def send_private_link(self, chat_id: int | str, text: str, label: str, url: str) -> None:
+        """Message court avec UN bouton à URL, sans aperçu de lien (`link_preview_options.is_disabled`) : l'URL est un identifiant
+        (« Prendre la main », docs/BROWSER-POOL.md), elle n'est ni dans le texte ni journalisée."""
+        self._call("sendMessage", {"chat_id": chat_id, "text": text[:MAX_LEN], "link_preview_options": {"is_disabled": True},
                                    "reply_markup": {"inline_keyboard": [[{"text": label, "url": url}]]}})
 
     def send_with_buttons(self, chat_id: int | str, text: str, buttons: list[dict[str, Any]]) -> None:
@@ -183,6 +202,9 @@ class TelegramAdapter:
     feedback: Any = None  # nokker/feedback.py::Feedback ; None = /retour indisponible
     # Réponses vocales (docs/VOICE.md, `nokker.voice.tts.VoiceReplies`) ; None = texte seul, comme avant.
     voice: Any = None
+    # Garde de classe de la voix (`nokker/voice/class_gate.py`) : None (politique inerte) = comportement d'avant. Armée : pas de
+    # synthèse ni de dictée pour un fil non `standard` ; la personne lit `UNAVAILABLE` (lecture) ou `voice_off` (dictée).
+    class_gate: Any = None
     # Foyer du compte pour le lexique de prononciation (docs/VOICE.md §6) : `(compte) -> SpeakScope | None`. None
     # (défaut) : rien n'est passé au fournisseur de voix, comme avant.
     speak_scope: Callable[[Any], Any] | None = None
@@ -239,6 +261,11 @@ class TelegramAdapter:
                 return
             voice_in = False
             if not text and (msg.get("voice") or msg.get("audio")) and self.transcribe is not None:
+                if self.class_gate is not None and not self.class_gate.dictation_ok(
+                        scoped_thread_id(account.tenant_id, f"tg-{chat_id}")):
+                    logger.info("dictée refusée (%s), chat %s", class_gate_mod.DICTATION_REFUSED, chat_id)  # jamais le contenu
+                    self.bot.send(chat_id, t["voice_off"])
+                    return
                 text = (self.transcribe(msg) or "").strip()
                 voice_in = bool(text)
             if not text:
@@ -256,9 +283,9 @@ class TelegramAdapter:
             with self._lock(str(chat_id)), tenant_scope(account.tenant_id):
                 self.bot.typing(chat_id)
                 tg_lang = norm_lang(msg["from"].get("language_code"))  # langue du client Telegram, quand il en annonce une
+                # `language_code` n'est qu'un indice : le message écrit (détecté), le compte et le fil passent avant.
                 inp = TurnInput(thread_id=scoped_thread_id(account.tenant_id, f"tg-{chat_id}"), user_text=text,
-                                channel="telegram", sender=account.account_id, lang=tg_lang,
-                                lang_recognized=tg_lang is not None)
+                                channel="telegram", sender=account.account_id, lang_hint=tg_lang)
                 turn = self.run_turn(inp)
                 self._send_reply(chat_id, turn)
                 self._maybe_voice(chat_id, turn.reply, lang, voice_in, account)
@@ -360,7 +387,14 @@ class TelegramAdapter:
                 scope = self.speak_scope(account)
             except Exception:  # noqa: BLE001 — pas de foyer lisible : voix sans lexique
                 logger.warning("foyer du lexique illisible (chat %s)", chat_id, exc_info=True)
-        audio = self.voice.render(reply, lang) if scope is None else self.voice.render(reply, lang, scope=scope)
+        kw: dict[str, Any] = {} if scope is None else {"scope": scope}
+        if self.class_gate is not None:
+            tid = scoped_thread_id(account.tenant_id, f"tg-{chat_id}") if account is not None else None
+            if not self.class_gate.speech_ok(tid, reply or ""):  # le texte ne part pas chez le fournisseur de voix
+                self.bot.send(chat_id, class_gate_mod.UNAVAILABLE.get(lang, class_gate_mod.UNAVAILABLE["fr"]))
+                return
+            kw["thread_id"] = tid
+        audio = self.voice.render(reply, lang, **kw)
         if not audio:
             return
         try:

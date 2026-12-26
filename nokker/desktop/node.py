@@ -20,7 +20,6 @@ import re
 import secrets
 import shutil
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -28,16 +27,27 @@ from pathlib import Path
 from typing import Any, Callable
 
 from nokker.desktop import policy as P
+from nokker.desktop.hostos import HostOS, current
 from nokker.desktop.snapshot import Rendered, one_line, render, short_ref
 
 logger = logging.getLogger("nokker.desktop.node")
 
 OPS = ("desktop.status", "desktop.list_windows", "desktop.launch", "desktop.focus", "desktop.snapshot",
        "desktop.find", "desktop.get", "desktop.click", "desktop.type", "desktop.set_value", "desktop.select",
-       "desktop.check", "desktop.press", "desktop.wait", "desktop.observe")
+       "desktop.check", "desktop.press", "desktop.wait", "desktop.observe", "desktop.do")
 ACT_OPS = ("desktop.click", "desktop.type", "desktop.set_value", "desktop.select", "desktop.check", "desktop.press")
 WAIT_EVENTS = ("window-opened", "window-closed", "focus-changed")
+DO_MAX_STEPS = 8
+DO_ACTIONS = ("click", "type", "set_value", "select", "check", "press")
+DO_OPS = ("launch", "focus", "wait", *DO_ACTIONS)
+DO_STATE_CAP = 6 * 1024     # l'état rendu au modèle en fin de séquence
+DO_FIND_WAIT_S = 4.0        # une cible pas encore là (fenêtre qui vient d'apparaître) : on la guette jusque-là
 JOB_IDLE_S = 600.0          # une tâche sans opération pendant 10 min est purgée
+IDLE_MIN_S = 2.0            # session : le geste physique attend 2 s sans activité de la personne (B2b, §12.1)
+IDLE_WAIT_S = 10.0          # …pendant 10 s au plus, puis `physical_busy`
+SHELLS = frozenset({"bash", "zsh", "fish", "sh", "dash"})   # seuls shells connus : le terminal doit attendre une commande
+_SHELL_BIN = re.compile(r"^(?:bash|zsh|fish|sh|dash)(?:-[0-9.]+)?$")   # binaire RÉEL (basename de realpath(exe)) : prctl ne le falsifie pas
+_PROGRAM_OK = re.compile(r"[^A-Za-z0-9._+-]")
 CMD_TIMEOUT_S = 30.0
 LAUNCH_TIMEOUT_MS = 20_000
 TEXT_MAX = 4096             # type / set_value
@@ -71,18 +81,22 @@ def sha256_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
-def check_pin(binary: str | Path, lock: dict[str, Any]) -> None:
+def check_pin(binary: str | Path, lock: dict[str, Any], host: HostOS | None = None) -> None:
     """Le binaire doit porter le sha256 épinglé de sa plateforme ; sinon `binary_mismatch` (le nœud ne démarre pas)."""
     import platform
 
     arch = platform.machine().lower()
-    want = (lock.get("binaries") or {}).get(f"linux-{'x86_64' if arch in ('x86_64', 'amd64') else arch}", {}) \
-        .get("agent-desktop")
+    want = (lock.get("binaries") or {}).get((host or current()).pin_key(arch), {}).get("agent-desktop")
     if not want:
         raise NodeError("unsupported_arch", arch=arch)
     got = sha256_file(binary)
     if got != want:
         raise NodeError("binary_mismatch", want=want, got=got)
+    # Les autres fichiers épinglés pour ce système (assistant du presse-papiers) : présents à côté du binaire, ils portent leur sha256.
+    for name, sha in ((lock.get("binaries") or {}).get((host or current()).pin_key(arch)) or {}).items():
+        sib = Path(binary).with_name(name)
+        if name != "agent-desktop" and sib.is_file() and sha256_file(sib) != sha:
+            raise NodeError("binary_mismatch", want=sha, got=sha256_file(sib), file=name)
 
 
 @dataclass
@@ -93,12 +107,11 @@ class AgentDesktop:
     binary: str = "agent-desktop"
     env: dict[str, str] = field(default_factory=dict)
     runner: Callable[..., Any] = subprocess.run
+    host: HostOS = field(default_factory=lambda: current())
 
     def __call__(self, args: list[str], *, home: str | None = None, headed: bool = False, stdin: str | None = None,
                  timeout_s: float = CMD_TIMEOUT_S) -> dict[str, Any]:
-        env = {k: v for k, v in os.environ.items() if k in ("PATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
-                                                             "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
-                                                             "HOME", "LANG", "LC_ALL", "AT_SPI_BUS_ADDRESS")}
+        env = {k: v for k, v in os.environ.items() if k in self.host.env_keys}
         env.update(self.env)
         env.pop("AGENT_DESKTOP_SESSION", None)
         if home:
@@ -127,6 +140,8 @@ def health(ad: AgentDesktop) -> dict[str, Any]:
     state = a11y.get("state") if isinstance(a11y, dict) else a11y
     if not st.get("ok") or state != "granted":
         sugg = str((a11y or {}).get("suggestion") or "") if isinstance(a11y, dict) else ""
+        if ad.host.name == "macos":  # le texte dit où l'accorder et que l'autorisation peut être périmée après une mise à jour
+            return {"desktop": "degraded", "reason": "a11y_denied_macos"}
         return {"desktop": "degraded", "reason": "no_dbus" if "D-Bus" in sugg else "a11y_denied"}
     if not data.get("supported_surfaces"):
         return {"desktop": "degraded", "reason": "no_surfaces"}
@@ -192,16 +207,17 @@ class Job:
     snaps: dict[str, Rendered] = field(default_factory=dict)          # snap_id → rendu (refs et éléments)
     snap_window: dict[str, tuple[str, str]] = field(default_factory=dict)  # snap_id → (fenêtre, appli)
     windows: dict[str, str] = field(default_factory=dict)             # fenêtre → appli
+    pids: dict[str, int] = field(default_factory=dict)                # fenêtre → pid du processus qui la tient
     # Alias courts des fenêtres (w1, w2…) montrés au modèle à la place des id amont : un id amont porte un UUID que le
     # caviardage du noyau prend pour un secret (entropie) dans le tour de suite d'une carte (relevé à la répétition du
     # 06.11 : « fenêtre w-1.11-org-gnome-TextEditor-a11y-[secret:entropy-…] »). Stables pour la tâche.
     alias_of: dict[str, str] = field(default_factory=dict)            # id amont → alias
     real_of: dict[str, str] = field(default_factory=dict)             # alias → id amont
+    names: dict[str, str] = field(default_factory=dict)               # fenêtre → nom affiché par l'amont (macOS : l'identité est le bundle id)
 
 
 def runtime_root() -> Path:
-    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
-    return Path(base) / "nokker-desktop"
+    return current().runtime_dir()
 
 
 @dataclass
@@ -287,12 +303,77 @@ class Executor:
     mode: str = "virtual"
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    # Secondes depuis la dernière activité clavier/souris de la personne (None : illisible). Mode session seulement.
+    idle_probe: Callable[[], float | None] | None = None
+    host: HostOS = field(default_factory=lambda: current())
+
+    def _physical_gate(self, job: Job) -> None:
+        """On ne prend pas le clavier ni la souris des mains de la personne (docs/DESKTOP.md §3.3, §12.1) : en session,
+        un geste physique attend que la machine soit inactive depuis IDLE_MIN_S (10 s d'attente au plus)."""
+        if self.mode != "session":
+            return
+        if self.host.locked is not None:  # écran verrouillé (macOS) : on n'agit pas ; illisible = refus
+            locked = self.host.locked()
+            if locked is None:
+                raise NodeError("idle_unknown")
+            if locked:
+                raise NodeError("screen_locked")
+        probe = self.idle_probe or self.host.idle
+        deadline = self.clock() + IDLE_WAIT_S
+        while True:
+            idle = probe()
+            if idle is None:
+                raise NodeError("idle_unknown")
+            if idle >= IDLE_MIN_S:
+                return
+            if self.clock() >= deadline:
+                raise NodeError("physical_busy")
+            self.sleep(0.25)
+
+    proc_root: Path = Path("/proc")   # lisible par le nœud (conteneur en `--pid host`) ; remplaçable pour les tests
+
+    @staticmethod
+    def _real_shell(exe: str | None) -> bool:
+        """Le binaire réel du processus est un shell connu (illisible, ex. un processus root après `sudo -s` : non)."""
+        return exe is not None and bool(_SHELL_BIN.match(os.path.basename(exe)))
+
+    def _terminal_ready(self, job: Job, window: str) -> None:
+        """Niveau 2 STRICT (dev, 16.12 ; mesuré sur la VM de test) : avant de taper, le terminal doit attendre une commande.
+        Tous les processus à terminal fils du processus de la fenêtre sont des shells connus (bash, zsh, fish, sh) ET le groupe de
+        premier plan de leur pty est le leur (`tpgid` = `pgrp`) : ni éditeur, ni ssh, ni sudo (invite de mot de passe), ni REPL, ni
+        shell imbriqué. Plusieurs onglets : TOUS doivent attendre (conservateur). Illisible : refus, jamais à l'aveugle.
+        La lecture des processus dépend du système (`HostOS.children`) ; la règle, non."""
+        pid = job.pids.get(window) or 0
+        if pid <= 0:
+            raise NodeError("terminal_foreground_unknown")
+        try:
+            kids = self.host.children(pid, self.proc_root)
+            for k in kids:
+                if k.comm in SHELLS and k.tpgid == k.pgrp and not self._real_shell(k.exe):
+                    # `comm` est fixé par le programme lui-même (prctl PR_SET_NAME, exec -a) : un programme qui se nomme « bash »
+                    # n'est pas pour autant un shell qui attend ; on contrôle le binaire réel
+                    raise NodeError("terminal_foreground", program=_PROGRAM_OK.sub("?", one_line(k.comm, 40)))
+                if k.comm not in SHELLS or k.tpgid != k.pgrp:
+                    program = k.comm
+                    if k.tpgid > 0 and k.tpgid != k.pgrp:  # le NOM du programme au premier plan (python3, vim, ssh, sudo…)
+                        program = self.host.proc_name(k.tpgid, self.proc_root) or program
+                    raise NodeError("terminal_foreground", program=_PROGRAM_OK.sub("?", one_line(program, 40)))
+        except (OSError, ValueError, IndexError):
+            raise NodeError("terminal_foreground_unknown") from None
+        if not kids:
+            raise NodeError("terminal_foreground_unknown")
+
+    _terminal_on: bool = False   # `local.desktop.terminal` (politique de la tâche en cours) : éteint = terminaux refusés
+
+    def _verdict(self, app: object, apps: tuple) -> str | None:
+        return P.app_verdict(app, apps, terminal=self._terminal_on)
 
     def handle(self, op: str, args: dict[str, Any], pol: dict[str, Any]) -> dict[str, Any]:
         if op not in OPS:
             raise NodeError("bad_args", detail=f"opération inconnue {op}")
         if op == "desktop.status":
             return {**health(self.ad), "mode": self.mode}
+        self._terminal_on = pol.get("terminal") is True
         self.jobs.expire()
         job = self.jobs.get(str(args.get("job") or ""), args.get("marks_floor"))
         apps = tuple(pol.get("apps") or ())
@@ -335,9 +416,20 @@ class Executor:
 
     # ── lecture ──
     def _list_windows(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
-        env = self.ad(["list-windows", *(["--app", str(args["app"])] if args.get("app") else [])], home=job.home)
+        # macOS : `--app` de l'amont filtre par NOM ; nos listes sont par bundle id : on filtre ici, après l'identité vérifiée
+        by_name = args.get("app") and self.host.identify is None
+        env = self.ad(["list-windows", *(["--app", str(args["app"])] if by_name else [])], home=job.home)
         if not env.get("ok"):
             raise NodeError("failed", code=_err(env))
+        apps_cache: list[list[dict]] = []
+
+        def list_apps() -> list[dict]:
+            if not apps_cache:
+                r = self.ad(["list-apps"], home=job.home)
+                d = r.get("data")
+                got = d.get("apps") if isinstance(d, dict) else d
+                apps_cache.append([a for a in got or () if isinstance(a, dict)] if r.get("ok") else [])
+            return apps_cache[0]
         rows = []
         data = env.get("data")
         items = data.get("windows") if isinstance(data, dict) else data
@@ -346,9 +438,20 @@ class Executor:
                 continue
             app = str(w.get("app") or w.get("app_name") or w.get("application") or "")
             wid = str(w.get("id") or w.get("window_id") or "")
-            if not wid or P.app_verdict(app, apps) is not None:
-                continue  # fenêtres d'applis non permises : invisibles
+            try:
+                pid = int(w.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
+            shown = app
+            if self.host.identify is not None:  # macOS : bundle id prouvé par le chemin de l'exécutable, jamais le nom
+                app = self.host.identify(list_apps, pid, app)
+                if args.get("app") and P.norm_app(app) != P.norm_app(args["app"]):
+                    continue
+            if not wid or self._verdict(app, apps) is not None:
+                continue  # fenêtres d'applis non permises (ou d'identité non prouvée) : invisibles
             job.windows[wid] = app
+            job.names[wid] = shown
+            job.pids[wid] = pid
             rows.append({"window": wid, "app": P.norm_app(app),
                          "title": job.masker.mask(one_line(w.get("title"), 120))})
         return {"windows": rows[:50]}
@@ -362,7 +465,7 @@ class Executor:
             app = job.windows.get(window)
         if app is None:
             raise NodeError("unknown_window")
-        v = P.app_verdict(app, apps)
+        v = self._verdict(app, apps)
         if v is not None:
             raise NodeError(v, app=P.norm_app(app))
         return app
@@ -375,9 +478,9 @@ class Executor:
         root = args.get("root")
         if root:
             base += ["--root", self._qualified(job, str(args.get("snap_id") or ""), str(root))]
-        r = self._snap(job, base, cap, apps, skeleton=False)
+        r = self._snap(job, base, cap, apps, skeleton=False, window=window)
         if r.cut and not root:
-            r = self._snap(job, [*base, "--skeleton"], cap, apps, skeleton=True)
+            r = self._snap(job, [*base, "--skeleton"], cap, apps, skeleton=True, window=window)
         if r.cut:
             raise NodeError("snapshot_too_large", total=r.total)
         job.snaps[r.snap_id] = r
@@ -385,13 +488,19 @@ class Executor:
         return {"snap_id": r.snap_id, "window": window, "app": P.norm_app(app), "shown": r.shown, "total": r.total,
                 "skeleton": r.skeleton, "text": job.masker.mask(r.text)}
 
-    def _snap(self, job: Job, argv: list[str], cap: int, apps: tuple, *, skeleton: bool) -> Rendered:
+    def _snap(self, job: Job, argv: list[str], cap: int, apps: tuple, *, skeleton: bool, window: str = "") -> Rendered:
         env = self.ad(argv, home=job.home)
         if not env.get("ok"):
             raise NodeError(_code_of(env), code=_err(env))
         data = env.get("data") or {}
-        if data.get("app"):  # l'appli que l'amont a VRAIMENT lue fait foi, pas celle de la liste des fenêtres
-            v = P.app_verdict(data["app"], apps)
+        if data.get("app") and self.host.identify is not None:
+            # macOS : l'amont rend un NOM ; l'identité est le bundle id déjà prouvé pour cette fenêtre. Le nom lu doit être celui vu
+            # à la liste (sinon la fenêtre a changé de main entre-temps : refus).
+            known = job.names.get(window)
+            if known is not None and str(data["app"]).casefold() != known.casefold():
+                raise NodeError("wrong_app", window=window, app=P.norm_app(job.windows.get(window)))
+        elif data.get("app"):  # l'appli que l'amont a VRAIMENT lue fait foi, pas celle de la liste des fenêtres
+            v = self._verdict(data["app"], apps)
             if v is not None:
                 raise NodeError(v, app=P.norm_app(data["app"]))
         return render(env, cap, skeleton=skeleton)
@@ -451,10 +560,11 @@ class Executor:
         timeout_s = max(1, min(30, int(args.get("timeout_s") or 10)))
         argv = ["wait", "--event", event, "--timeout", str(timeout_s * 1000)]
         if args.get("app"):
-            v = P.app_verdict(args["app"], apps)
+            v = self._verdict(args["app"], apps)
             if v is not None:
                 raise NodeError(v, app=P.norm_app(args["app"]))
-            argv += ["--app", str(args["app"])]
+            if self.host.identify is None:  # macOS : l'amont attend par NOM, nos clés sont des bundle ids (le tri se fait à la liste)
+                argv += ["--app", str(args["app"])]
         env = self.ad(argv, home=job.home, timeout_s=timeout_s + 5)
         if not env.get("ok"):
             if _err(env) in ("TIMEOUT", "WAIT_TIMEOUT"):
@@ -506,7 +616,7 @@ class Executor:
     # ── fenêtres ──
     def _launch(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
         app = str(args.get("app") or "")
-        v = P.app_verdict(app, apps)
+        v = self._verdict(app, apps)
         if v is not None:
             raise NodeError(v, app=P.norm_app(app))
         env = self.ad(["launch", app, "--activate", "--timeout", str(LAUNCH_TIMEOUT_MS)], home=job.home,
@@ -519,6 +629,136 @@ class Executor:
         if wid:
             job.windows[wid] = app
         return {"app": P.norm_app(app), "window": wid}
+
+    # ── suite d'actions (desktop_do) ──
+    def _do(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
+        """UNE courte séquence (≤ 8 pas, UNE appli) exécutée d'un coup, AVEC les contrôles de chaque action isolée (cible relue en
+        vrai, champ secret, application permise, touche sensible, premier plan, inactivité) ; elle S'ARRÊTE au premier écart et rend
+        l'état. Les cibles se donnent par rôle et nom (le modèle n'a pas vu la fenêtre d'un dialogue qui n'existe pas encore).
+        Un pas qui exige SA carte (envoi, suppression, paiement, terminal) COUPE la séquence : jamais exécuté ici."""
+        steps = args.get("steps")
+        if not isinstance(steps, list) or not 1 <= len(steps) <= DO_MAX_STEPS or not all(isinstance(s, dict) for s in steps):
+            raise NodeError("bad_args", detail="steps")
+        _, code = P.do_steps(steps)  # même classement qu'au noyau, relu ICI : le nœud ne s'y fie pas (Entrée, saut de ligne…)
+        if code:
+            raise NodeError(code)
+        app_name = P.norm_app(steps[0].get("app"))
+        if not app_name or any(P.norm_app(s.get("app")) != app_name for s in steps):
+            raise NodeError("do_mixed_apps")
+        cur = ""            # fenêtre COURANTE (id amont)
+        done: list[dict[str, Any]] = []
+        try:
+            lw = self._list_windows(job, {}, apps, False, {})
+            known = {w["window"] for w in lw["windows"]}
+        except NodeError:
+            known = set()
+        for i, st in enumerate(steps, 1):
+            op = str(st.get("op") or "")
+            t0 = time.perf_counter()
+            try:
+                if op not in DO_OPS:
+                    raise NodeError("bad_args", detail=f"op du pas {i}")
+                cur, known, out = self._do_step(job, st, op, cur, known, apps, physical, pol)
+                done.append({"i": i, "op": op, "ok": True, "ms": int((time.perf_counter() - t0) * 1000),
+                             **{k: v for k, v in out.items() if k in ("mode", "delivery")}})
+            except NodeError as e:
+                done.append({"i": i, "op": op, "ok": False, "code": e.code, "ms": int((time.perf_counter() - t0) * 1000)})
+                return {"done": i - 1, "total": len(steps), "steps": done, "stopped": {"step": i, "op": op, "code": e.code,
+                        "detail": {k: str(v)[:120] for k, v in dict(e.detail).items()}}, "state": self._do_state(job, cur, apps, pol)}
+        return {"done": len(steps), "total": len(steps), "steps": done, "state": self._do_state(job, cur, apps, pol)}
+
+    def _do_state(self, job: Job, cur: str, apps: tuple, pol: dict) -> dict[str, Any] | None:
+        """L'état à rendre au modèle : le snapshot compact de la fenêtre courante (bornée) ; illisible : rien."""
+        if not cur:
+            return None
+        try:
+            r = self._snapshot(job, {"window": cur}, apps, False, {**pol, "snapshot_max": DO_STATE_CAP})
+            return {"window": self._alias(job, r["window"]), "snap_id": r["snap_id"], "text": r["text"]}
+        except NodeError:
+            return None
+
+    def _do_step(self, job: Job, st: dict, op: str, cur: str, known: set, apps: tuple, physical: bool, pol: dict):
+        app = str(st.get("app") or "")
+        if P.is_terminal(app):
+            raise NodeError("do_needs_own_card")  # un terminal : sa carte, sa commande, son contrôle : jamais dans une suite
+        if op == "launch":
+            res = self._launch(job, {"app": app}, apps, physical, pol)
+            wid = res.get("window") or ""
+            if not wid:
+                wid = self._new_window(job, known, app, apps, 8.0)
+            return wid, known | {wid}, res
+        if op == "wait":
+            # Relève de la liste des fenêtres (0,2 s par tour), PAS l'attente d'événement de l'amont : une fenêtre déjà apparue
+            # entre-temps (le dialogue ouvert par la touche du pas précédent) ne produirait plus d'événement et on attendrait
+            # tout le délai (mesuré : 5,0 s pour un dialogue présent en 0,3 s).
+            wid = self._new_window(job, known, app, apps, float(min(10, max(1, int(st.get("timeout_s") or 5)))))
+            return wid, known | {wid}, {}
+        win = self._do_window(job, st, cur, known, apps)
+        if op == "focus":
+            self._focus(job, {"window": win}, apps, physical, pol)
+            return win, known, {}
+        try:
+            cls = P.act_class({"action": op, "app": app, "expect_role": st.get("role"), "expect_name": st.get("name"),
+                               "keys": st.get("keys")}, terminal=False)
+        except ValueError:
+            raise NodeError("bad_keys", keys=one_line(st.get("keys"), 40)) from None
+        if cls is not P.Effect.WRITE:
+            raise NodeError("do_needs_own_card")  # envoi, suppression, paiement : sa carte, sa décision : pas dans une suite
+        if op == "press":
+            out = self._press(job, {"window": win, "app": app, "keys": st.get("keys")}, apps, physical, pol)
+            return win, known, out
+        role, name = one_line(st.get("role"), 40), one_line(st.get("name"), 120)
+        if not role:
+            raise NodeError("bad_args", detail="role")
+        end = self.clock() + DO_FIND_WAIT_S
+        while True:  # l'arbre d'une fenêtre qui vient d'apparaître se remplit après elle : on le laisse un instant
+            try:
+                found = self._find(job, {"window": win, "role": role, **({"name": name} if name else {})}, apps, False, pol)
+                snap_id = found["snap_id"]
+            except NodeError as e:
+                if e.code not in ("stale_target", "not_found") or self.clock() >= end:
+                    raise NodeError("target_not_found", role=role, name=name) from None
+                self.sleep(0.3)
+                continue
+            cands = [r for r, e in job.snaps.get(snap_id, Rendered(snap_id, "", 0, 0, False, False)).refs.items()
+                     if e.role.lower() == role.lower() and (not name or e.name.casefold() == name.casefold())]
+            if cands or self.clock() >= end:
+                break
+            self.sleep(0.3)
+        if not cands:
+            raise NodeError("target_not_found", role=role, name=name)
+        if len(cands) > 1:
+            raise NodeError("ambiguous_target")
+        base = {"window": win, "app": app, "snap_id": snap_id, "ref": cands[0], "expect_role": role, "expect_name": name}
+        fn = getattr(self, "_" + op)
+        if op in ("type", "set_value", "select"):
+            base["text"] = st.get("text")
+        if op == "check":
+            base["checked"] = st.get("checked")
+        return win, known, fn(job, base, apps, physical, pol)
+
+    def _do_window(self, job: Job, st: dict, cur: str, known: set, apps: tuple) -> str:
+        w = str(st.get("window") or "current")
+        if w in ("current", "new"):
+            if not cur:
+                raise NodeError("no_current_window")
+            return cur
+        return self._real_window(job, w, apps)
+
+    def _new_window(self, job: Job, known: set, app: str, apps: tuple, timeout_s: float) -> str:
+        """La fenêtre de `app` apparue depuis le début de la suite (relève la liste jusqu'à `timeout_s`)."""
+        end = self.clock() + timeout_s
+        while True:
+            try:
+                rows = self._list_windows(job, {"app": app}, apps, False, {})["windows"]
+            except NodeError:  # l'amont a parfois un raté ponctuel (TIMEOUT mesuré une fois sur six) : on réessaie jusqu'au délai
+                rows = []
+            for w in rows:
+                if w["window"] not in known:
+                    return w["window"]
+            if self.clock() >= end:
+                raise NodeError("no_new_window")
+            self.sleep(0.25)
 
     def _focus(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
         window = str(args.get("window") or "")
@@ -535,7 +775,7 @@ class Executor:
         if not _EREF.match(ref):
             raise NodeError("bad_args", detail="ref")
         window, app = job.snap_window[snap_id]
-        v = P.app_verdict(app, apps)
+        v = self._verdict(app, apps)
         if v is not None:
             raise NodeError(v, app=P.norm_app(app))
         el = job.snaps[snap_id].refs.get(ref)
@@ -556,7 +796,7 @@ class Executor:
             raise NodeError("bad_args", detail="ref")
         return f"@{snap_id}:{ref}"
 
-    def _resolve(self, job: Job, args: dict, apps: tuple) -> tuple[str, Any, str]:
+    def _resolve(self, job: Job, args: dict, apps: tuple, terminal_ok: bool = False) -> tuple[str, Any, str]:
         """La cible VIVANTE de l'action : la ref du snapshot doit encore porter le rôle et le nom attendus, puis la
         recherche exacte (rôle, nom) dans la fenêtre doit rendre UN élément (ref fraîche). Nom vide : la ref du
         snapshot telle quelle (l'amont refuse lui-même une identité changée)."""
@@ -568,6 +808,8 @@ class Executor:
             raise NodeError("stale_target")
         window, app = job.snap_window[snap_id]
         self._same_app(window, app, args)
+        if P.is_terminal(app) and not terminal_ok:
+            raise NodeError("terminal_input")  # dans un terminal : une commande complète (`type`) ou ctrl+c, rien d'autre
         if window != str(args.get("window") or window):
             raise NodeError("stale_target")
         if not el.name:
@@ -595,13 +837,14 @@ class Executor:
             return env, "headless"
         if not physical:
             raise NodeError("physical_denied")
+        self._physical_gate(job)
         env = self.ad(argv, home=job.home, stdin=stdin, headed=True)
         if env.get("ok") or fallback_clip is None:
             return env, "physical"
         clip = self.ad(["clipboard-set", "--stdin"], home=job.home, stdin=fallback_clip)
         if not clip.get("ok"):
             return env, "physical"
-        env = self.ad(["press", "ctrl+v", "--window-id", window], home=job.home, headed=True)
+        env = self.ad(["press", self.host.paste_combo, "--window-id", window], home=job.home, headed=True)
         self.ad(["clipboard-clear"], home=job.home)
         return env, "physical"
 
@@ -633,11 +876,51 @@ class Executor:
             raise NodeError("bad_args", detail="text")
         return text
 
+    def _terminal_run(self, job: Job, args: dict, window: str, ref: str, physical: bool) -> dict[str, Any]:
+        """UNE commande, un seul geste : la ligne est vidée (ctrl+u : un reste déjà tapé par la personne ou une page ne
+        se colle pas devant la commande approuvée), tapée telle qu'elle est sur la carte, puis Entrée. Physique seulement."""
+        if not physical:
+            raise NodeError("physical_denied")
+        text = args["text"]
+        self._terminal_ready(job, window)  # le terminal attend une commande (sinon la ligne partirait ailleurs que sur la carte)
+        self._physical_gate(job)
+        self._ensure_focus(job, window)
+        for i, (argv, stdin) in enumerate(((["press", "ctrl+u", "--window-id", window], None),
+                                           (["type", ref, "--stdin"], text),
+                                           (["press", "return", "--window-id", window], None))):
+            if i:  # le terminal peut changer d'état entre deux gestes (ssh, sudo lancés par la personne ou un programme) : on relit
+                self._terminal_ready(job, window)
+            env = self.ad(argv, home=job.home, stdin=stdin, headed=True)
+            if not env.get("ok"):
+                raise NodeError(_code_of(env), code=_err(env))
+        return self._done(job, env, "physical", "type", None)
+
+    def _window_title(self, job: Job, window: str) -> str:
+        env = self.ad(["list-windows"], home=job.home)
+        data = env.get("data")
+        items = data.get("windows") if isinstance(data, dict) else data
+        return next((str(w.get("title") or "") for w in items or () if isinstance(w, dict) and str(w.get("id")) == window), "")
+
+    def _enter_gate(self, job: Job, args: dict, window: str, app: str, role: object, name: object, path: object) -> None:
+        """Entrée ou saut de ligne dans un champ : ENVOI (carte) sauf les 4 contextes fermés, relus ICI d'après la vraie fenêtre
+        et le vrai élément. `send: true` (le modèle a demandé la carte d'envoi, déjà validée) lève la garde."""
+        if args.get("send") is True:
+            return
+        if not P.enter_context_ok(app, self._window_title(job, window), role, name, path):
+            raise NodeError("enter_needs_send")
+
     def _type(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
         text = self._text_value(args)
-        ref, el, window = self._resolve(job, args, apps)
+        ref, el, window = self._resolve(job, args, apps, terminal_ok=True)
+        if P.is_terminal(job.snap_window[str(args.get("snap_id") or "")][1]):
+            problem = P.terminal_input_problem({**args, "action": "type"})
+            if problem is not None:
+                raise NodeError(problem)
+            return self._terminal_run(job, args, window, ref, physical)
         if el.secret:
             raise NodeError("secure_field")
+        if P.line_break_in(text):
+            self._enter_gate(job, args, window, job.snap_window[str(args.get("snap_id") or "")][1], el.role, el.name, None)
         env, mode = self._act(job, ["type", ref, "--stdin"], stdin=text, physical=physical,
                               fallback_clip=text, window=window)
         return self._done(job, env, mode, "type", el)
@@ -647,6 +930,8 @@ class Executor:
         ref, el, window = self._resolve(job, args, apps)
         if el.secret:
             raise NodeError("secure_field")
+        if P.line_break_in(text):
+            self._enter_gate(job, args, window, job.snap_window[str(args.get("snap_id") or "")][1], el.role, el.name, None)
         env, mode = self._act(job, ["set-value", ref, "--stdin"], stdin=text, physical=physical,
                               fallback_clip=None, window=window)
         return self._done(job, env, mode, "set_value", el)
@@ -668,17 +953,25 @@ class Executor:
 
     def _press(self, job: Job, args: dict, apps: tuple, physical: bool, pol: dict) -> dict[str, Any]:
         combo = P.parse_keys(args.get("keys"))
-        if combo is None:
+        if combo is None or self.host.key_refused(combo):  # `cmd` n'existe pas sous Linux ; macOS a ses interdits dans la grammaire
             raise NodeError("bad_keys", keys=one_line(args.get("keys"), 40))
         window = str(args.get("window") or "")
-        self._same_app(window, self._window_app(job, window, apps), args)
+        app = self._window_app(job, window, apps)
+        self._same_app(window, app, args)
+        if P.is_terminal(app) and combo != "ctrl+c":
+            raise NodeError("terminal_input")  # une touche seule (Entrée…) n'exécute rien sans sa commande approuvée
         # Sous X11, `press` passe par XTEST (`physical_synthetic`, relevé en B1b) même sans --headed : les touches vont
         # à la fenêtre qui a le focus. Donc : mode physique permis, fenêtre cible mise au premier plan et VÉRIFIÉE.
         if not physical:
             raise NodeError("physical_denied")
-        self.ad(["focus-window", "--window-id", window], home=job.home)
-        if not self._focused(job, window):
-            raise NodeError("failed", code="focus_lost")
+        self._physical_gate(job)
+        self._ensure_focus(job, window)
+        if P.is_enter_key(combo) and P.keys_class(combo) is not P.Effect.SEND_EXTERNAL and args.get("send") is not True:
+            focused = self.ad(["find", "--window-id", window, "--state", "focused", "--limit", "1"], home=job.home)
+            m = next(iter((focused.get("data") or {}).get("matches") or ()), None) if focused.get("ok") else None
+            if m is None:
+                raise NodeError("enter_needs_send")  # rôle introuvable : dans le doute, envoi
+            self._enter_gate(job, args, window, app, m.get("role"), m.get("name"), m.get("path"))
         if combo.split("+")[-1] in ("return", "space") and set(combo.split("+")[:-1]) <= {"shift"}:
             # Entrée ou Espace sur l'élément qui a le focus : s'il envoie ou détruit, on exige le clic (sa carte).
             focused = self.ad(["find", "--window-id", window, "--state", "focused", "--limit", "1"], home=job.home)
@@ -691,6 +984,15 @@ class Executor:
                                     target=job.masker.mask(one_line(f"{m.get('role')} « {m.get('name')} »", 120)))
         env, mode = self._act(job, ["press", combo, "--window-id", window], stdin=None, physical=physical)
         return self._done(job, env, "physical", "press", None)
+
+    def _ensure_focus(self, job: Job, window: str) -> None:
+        """Fenêtre cible au premier plan, VÉRIFIÉE. Déjà au premier plan : un seul appel (mesuré sur la VM de test : chaque appel du
+        binaire coûte 0,3 à 0,5 s) ; sinon on la met au premier plan puis on relit."""
+        if self._focused(job, window):
+            return
+        self.ad(["focus-window", "--window-id", window], home=job.home)
+        if not self._focused(job, window):
+            raise NodeError("failed", code="focus_lost")
 
     def _focused(self, job: Job, window: str) -> bool:
         env = self.ad(["list-windows"], home=job.home)
@@ -822,7 +1124,8 @@ class NodeClient:
             if tok_path.is_file():
                 return key, tok_path.read_text().strip()
             status, out = self._request("POST", "/v1/desktop/node/enroll", {
-                "name": self.name, "mode": self.executor.mode, "public_key_spki": NodeKey.spki(key)})
+                "name": self.name, "mode": self.executor.mode, "public_key_spki": NodeKey.spki(key),
+                "platform": self.executor.host.name})
             if status != 202:
                 logger.warning("inscription du bureau : réponse %s, nouvelle tentative dans %d s", status,
                                ENROLL_RETRY_S)

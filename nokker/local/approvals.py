@@ -29,6 +29,8 @@ def suggested_rules(tool: str, arguments: dict[str, Any], strength: str | None, 
 
     if strength == "strong" or rule == RELAY_CARD_RULE:
         return []
+    if (rule or "").startswith("provenance:"):  # adresse ou valeur COMPOSÉE : « web_fetch » pour la session couvrirait toutes les adresses ; une carte par appel
+        return []
     if rule == UNASKED_CARD_RULE:  # action que PERSONNE n'a demandée : une règle durable annulerait le juge
         return []
     if tool == "ssh_trust":  # premier contact (lot X11) : une carte par clé d'hôte, jamais de règle
@@ -54,7 +56,7 @@ def suggested_rules(tool: str, arguments: dict[str, Any], strength: str | None, 
         if len(words) > 2:
             out.append(f"{tool}({' '.join(words[:2])}*)")
         return out
-    if tool in ("desktop_act", "desktop_open"):
+    if tool in ("desktop_act", "desktop_open", "desktop_do"):
         # Bureau (docs/DESKTOP.md §3.1) : « pour cette tâche dans <appli> » = une règle par appli, ÉCRITURES
         # seulement ; envoyer et supprimer n'ont jamais de règle (une carte par action).
         from nokker.desktop.policy import desktop_subject

@@ -114,6 +114,8 @@ class Producers:
     cast_state: Callable[[str], dict[str, Any] | None] | None = None
     # Écrans du mur (docs/SCREENS.md, lot V7) : screen_id → état de la bulle `screen` ; None = écrans éteints.
     screen_state: Callable[[str], dict[str, Any] | None] | None = None
+    # Fichiers à télécharger (docs/FILE-OFFER.md §3) : la bulle `file` n'est émise que si `files.bubbles` est vrai (front sait l'afficher).
+    file_bubbles: bool = False
 
     def produce(self, call: ToolCall, spec: ToolSpec | None, result: ToolResult,
                 took_ms: int | None = None) -> ProducedBubble | None:
@@ -152,6 +154,13 @@ class Producers:
                 return None
             return ProducedBubble(kind="screen", title=str(st.get("title") or "")[:200], state=st,
                                   status=st.get("bubble_status") or "idle")
+        if call.name == "file_offer" and self.file_bubbles:
+            from nokker.files.tool import file_state
+
+            st = file_state(result.content)
+            if st is None:
+                return None
+            return ProducedBubble(kind="file", title=str(st.get("name") or "")[:200], state=st, status="done")
         if call.name == "lokkal_handoff":
             from nokker.cloud.handoff import bubble_state, handoff_state
 

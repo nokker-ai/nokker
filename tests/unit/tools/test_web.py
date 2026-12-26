@@ -341,7 +341,10 @@ def test_web_search_real_engines_return_something():
     assert payload["engines_queried"], "aucun moteur n'a répondu dans le budget — vérifier les 4 endpoints"
 
 
-def test_web_fetch_accepts_a_json_encoded_list_of_urls(monkeypatch):
+def test_web_fetch_sends_exactly_the_string_it_was_given_and_never_splits_or_extracts(monkeypatch):
+    """26.12.2026 (MASTER, « la garde juge EXACTEMENT ce qui partira ») : l'argument EST l'adresse (nokker/core/addresses.py, même fonction que la garde).
+    Une liste en chaîne JSON, une chaîne à virgules ou une adresse lue dans un autre champ ne sont plus découpées ni extraites : la chaîne part telle quelle
+    (donc jugée telle quelle), ou rien ne part."""
     seen = []
 
     def fake_extract(client, url, timeout_s):
@@ -351,26 +354,15 @@ def test_web_fetch_accepts_a_json_encoded_list_of_urls(monkeypatch):
     monkeypatch.setitem(web._ENGINE_EXTRACTORS, "exa", fake_extract)
     src = WebToolSource(engines=["exa"])
     try:
-        res = src.call("web_fetch", {"urls": '["https://a.example/1", "https://b.example/2"]'}, CTX)
-    finally:
-        src.close()
-    assert sorted(seen) == ["https://a.example/1", "https://b.example/2"] and not res.is_error
-
-
-def test_web_fetch_takes_urls_from_any_argument_name(monkeypatch):
-    seen = []
-
-    def fake_extract(client, url, timeout_s):
-        seen.append(url)
-        return {"title": url, "content": "texte"}
-
-    monkeypatch.setitem(web._ENGINE_EXTRACTORS, "exa", fake_extract)
-    src = WebToolSource(engines=["exa"])
-    try:
+        src.call("web_fetch", {"urls": '["https://a.example/1", "https://b.example/2"]'}, CTX)
+        assert "https://a.example/1" not in seen and "https://b.example/2" not in seen  # pas de découpe de la liste encodée
+        seen.clear()
         res = src.call("web_fetch", {"query": "https://meteo.example/geneve?day=2026-10-20"}, CTX)
+        assert seen == [] and res.is_error  # aucun autre champ que `urls` / `url` n'est lu
+        res = src.call("web_fetch", {"url": "https://meteo.example/geneve?day=2026-10-20"}, CTX)
+        assert seen == ["https://meteo.example/geneve?day=2026-10-20"] and not res.is_error
     finally:
         src.close()
-    assert seen == ["https://meteo.example/geneve?day=2026-10-20"] and not res.is_error
 
 
 def test_web_fetch_reads_the_page_directly_before_any_engine(monkeypatch):

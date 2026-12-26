@@ -57,6 +57,15 @@ def test_flag_on_with_household_adds_routes_and_ask_house(tmp_path):
             view = room.view(w.adult.account_id)
         assert {a["slug"]: a["available"] for a in view["agents"]} == {
             "intendant": True, "maison": False, "courrier": False, "veille": False, "agenda": False, "memoire": True}
+        # « indisponible » sans raison n'est pas acceptable : chaque agent éteint dit POURQUOI et quoi faire (06.12)
+        reasons = {a["slug"]: a.get("unavailable_reason") for a in view["agents"]}
+        assert reasons == {"intendant": None, "memoire": None, "maison": "needs_machine", "veille": "needs_machine",
+                           "courrier": "not_yet", "agenda": "needs_family_calendar"}
+        hints = {a["slug"]: a.get("unavailable_hint") for a in view["agents"]}
+        assert hints["intendant"] is None and hints["memoire"] is None
+        assert hints["maison"]["fr"] == "relie une machine Lokkal avec Home Assistant"
+        assert hints["courrier"]["fr"] == "le courrier du foyer arrive, partage d'abord des papiers"  # sans date promise
+        assert all(h["fr"] and h["en"] for h in hints.values() if h)
     finally:
         household_http.configure(None)
         house_http.configure(None)
@@ -70,10 +79,17 @@ def test_train_registers_the_merged_house_providers_only():
     from nokker.api.server import house_room_on, register_house_providers
     from nokker.house import providers
 
-    home, watch = object(), object()
+    home, watch, agenda = object(), object(), object()
     try:
         register_house_providers(home=home, home_watch=watch)
         assert providers.providers_for(None, None) == {"maison": home, "veille": watch}
+        # Agenda = le calendrier familial (family_calendar) : fournisseur seulement quand sa source existe
+        register_house_providers(home=home, home_watch=watch, family_calendar=agenda)
+        assert providers.providers_for(None, None) == {"maison": home, "veille": watch, "agenda": agenda}
+        # Courrier = les papiers partagés au foyer (lecture seule) : fournisseur seulement quand les papiers sont allumés
+        courrier = object()
+        register_house_providers(home=home, home_watch=watch, family_calendar=agenda, paper_room=courrier)
+        assert providers.providers_for(None, None) == {"maison": home, "veille": watch, "agenda": agenda, "courrier": courrier}
         register_house_providers()
         assert providers.providers_for(None, None) == {}
     finally:
@@ -81,3 +97,28 @@ def test_train_registers_the_merged_house_providers_only():
     assert not house_room_on(SimpleNamespace(house_room=True, household=False))
     assert not house_room_on(SimpleNamespace(house_room=False, household=True))
     assert house_room_on(SimpleNamespace(house_room=True, household=True))
+
+
+def test_agenda_becomes_available_when_the_family_calendar_source_exists(tmp_path):
+    from nokker.api.server import register_house_providers
+    from nokker.house import providers
+
+    w = make_world(tmp_path)
+    kernel = SimpleNamespace(tools=SimpleNamespace(tester_sources=[], refresh=lambda: None), invariants=w.kernel.invariants)
+    household_http.configure(w.hh)
+    try:
+        register_house_providers(family_calendar=lambda: object())  # la source existe (family_calendar allumé)
+        room = server.configure_house_room(NokkerConfig(house_room=True), kernel, None)
+        with tenant_scope(w.adult.tenant_id):
+            view = room.view(w.adult.account_id)
+        agenda = next(a for a in view["agents"] if a["slug"] == "agenda")
+        assert agenda["available"] is True and agenda["unavailable_reason"] is None and agenda["unavailable_hint"] is None
+        register_house_providers(family_calendar=lambda: None)  # drapeau éteint : la source est absente
+        room = server.configure_house_room(NokkerConfig(house_room=True), kernel, None)
+        with tenant_scope(w.adult.tenant_id):
+            agenda = next(a for a in room.view(w.adult.account_id)["agents"] if a["slug"] == "agenda")
+        assert agenda["available"] is False and agenda["unavailable_reason"] == "needs_family_calendar"
+    finally:
+        providers.clear()
+        household_http.configure(None)
+        house_http.configure(None)

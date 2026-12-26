@@ -9,6 +9,8 @@ file d'opérations relevée par le nœud (le noyau ne se connecte jamais au bure
 """
 from __future__ import annotations
 
+import unicodedata
+
 import hashlib
 import hmac
 import json
@@ -27,6 +29,7 @@ from nokker.core.ports import ToolContext, ToolSpec
 from nokker.core.turn import Effect, ToolResult
 from nokker.desktop import policy as P
 from nokker.desktop import texts as T
+from nokker.desktop import texts_macos as TM
 from nokker.desktop.proof import NONCE_TTL_S, PROOF_SKEW_S, parse_proof, proof_message, verify_signature
 from nokker.qa.untrusted import fence_checked, inline, suspect_header
 
@@ -55,6 +58,9 @@ _TOKEN = re.compile(r"^dn_[A-Za-z0-9_-]{32,64}$")
 _TASK = re.compile(r"^dt_[0-9a-f]{16}$")
 _NAME = re.compile(r"^[^\x00-\x1f\x7f]{1,40}$")
 
+
+_WHY = {**T.WHY, **TM.WHY}  # refus : ceux de texts.py (relus) et ceux de macOS (texts_macos.py)
+_REASON_WORDS = {**T.REASON_WORDS, **TM.REASON_WORDS}
 
 class DesktopError(Exception):
     def __init__(self, status: int, code: str, message: str = "") -> None:
@@ -117,6 +123,8 @@ class DesktopService:
     mode: str = "virtual"
     on_change: Callable[[], Any] | None = None  # nœud inscrit ou retiré : la surface d'outils change (registre)
     steps: Any = None  # nokker.desktop.steps.DesktopSteps en mode session (B2) ; None en virtual
+    terminal: bool = False  # `local.desktop.terminal` : éteint par défaut (terminaux refusés, comme avant le 16.12)
+    flow: Any = None   # nokker.desktop.flow.TaskFlow : la bulle `task` (flux des étapes, Arrête et Guide)
     apps: dict[str, tuple[str, ...]] = field(default_factory=lambda: {"virtual": (), "session": ()})
     physical: dict[str, str] = field(default_factory=lambda: dict(P.PHYSICAL_DEFAULT))
     snapshot_kib: int = SNAPSHOT_KIB_DEFAULT
@@ -199,8 +207,9 @@ class DesktopService:
             raise DesktopError(400, "bad_body")
         name, mode, spki = str(body.get("name") or ""), str(body.get("mode") or ""), str(body.get("public_key_spki")
                                                                                           or "")
-        if not _NAME.match(name) or mode not in P.MODES:
-            raise DesktopError(400, "bad_body", "name (1-40) et mode virtual | session")
+        platform = str(body.get("platform") or "linux")
+        if not _NAME.match(name) or mode not in P.MODES or platform not in ("linux", "macos"):
+            raise DesktopError(400, "bad_body", "name (1-40), mode virtual | session, platform linux | macos")
         if mode != self.mode:
             raise DesktopError(409, "mode_not_allowed", f"cette machine n'accepte qu'un bureau {self.mode} "
                                                         "(local.desktop.mode)")
@@ -228,16 +237,17 @@ class DesktopService:
         from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
 
         turn = Turn(thread_id="desktop-enroll", index=0, input=InputCheck(text=""), channel="kernel", sender="local")
-        call = ToolCall(id=f"desktop-{secrets.token_hex(6)}", name=ENROLL_TOOL,
-                        arguments={"name": name, "mode": mode, "key_fingerprint": fp})
+        # `card` (posé par le noyau, jamais par le modèle) : la phrase d'en-tête en anglais, et sous macOS le consentement en anglais
+        args = {"name": name, "mode": mode, "key_fingerprint": fp, **({"platform": platform} if platform != "linux" else {}),
+                "card": {"note_en": TM.ENROLL_NOTE_EN, **({"notice_en": TM.CONSENT_EN} if platform == "macos" else {})}}
+        call = ToolCall(id=f"desktop-{secrets.token_hex(6)}", name=ENROLL_TOOL, arguments=args)
         reason = f"Relier le bureau « {name} » ({mode}) à Nokker (clé {fp})."
         verdict = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=ENROLL_RULE, reason=reason,
                           subject=call.id, strength="strong")
         from nokker.tenancy.context import INTERNAL_TENANT, tenant_scope
 
         with tenant_scope(INTERNAL_TENANT):  # cartes locales : locataire interne, comme /v1/local/approvals
-            card = self.approvals.request(turn, call, verdict,
-                                          "Nokker pourra piloter les applis permises de ce bureau.")
+            card = self.approvals.request(turn, call, verdict, TM.ENROLL_NOTE + (f" {TM.CONSENT}" if platform == "macos" else ""))
         with self._cond:
             now = self.clock()
             for k in [k for k, r in self._regs.items() if now > r["expires_at"]]:
@@ -455,22 +465,45 @@ class DesktopService:
             n = next((x for x in self._nodes.values() if x.mode == self.mode), None)
         return n if n is not None and n.ready(now) else None
 
-    def policy_for(self, mode: str) -> dict[str, Any]:
-        return {"apps": list(self.apps.get(mode, ())), "physical": P.physical_mode(self.physical.get(mode), mode),
+    def policy_for(self, mode: str, step_ok: bool = False) -> dict[str, Any]:
+        """`physical: ask` devient `allow` pour un pas validé (`step_ok`), `never` sinon : le nœud ne voit que allow/never."""
+        phys = P.physical_mode(self.physical.get(mode), mode)
+        if phys == "ask":
+            phys = "allow" if step_ok else "never"
+        return {"apps": list(self.apps.get(mode, ())), "physical": phys, "terminal": self.terminal,
                 "snapshot_max": min(self.snapshot_kib, SNAPSHOT_KIB_MAX) * 1024}
+
+    def cancel_thread(self, thread_id: str) -> dict[str, int]:
+        """Arrête (docs/DESKTOP-DIRECT.md §2.2) : la bulle `task` passe à « arrêtée », le pas qui attend la personne est
+        abandonné, les opérations en file de CE fil sont retirées. Une opération déjà prise par le nœud (moins d'une
+        seconde) n'est pas interrompue à mi-geste ; plus rien ne part après."""
+        out = {"flow": 0, "steps": 0, "tasks": 0}
+        if self.flow is not None:
+            out["flow"] = int(self.flow.stop(thread_id))
+        if self.steps is not None:
+            out["steps"] = self.steps.cancel_thread(thread_id)
+        job = self.job_of(thread_id)
+        with self._cond:
+            for t in self._tasks.values():
+                if t.status == "queued" and str(t.args.get("job") or "") == job:
+                    t.status = "cancelled"
+                    t.done.set()
+                    out["tasks"] += 1
+        return out
 
     def job_of(self, thread_id: str) -> str:
         return hmac.new(self.secret, thread_id.encode(), hashlib.sha256).hexdigest()[:32]
 
-    def submit(self, node: DesktopNode, op: str, args: dict[str, Any], wait_s: float | None = None) -> DesktopTask:
+    def submit(self, node: DesktopNode, op: str, args: dict[str, Any], wait_s: float | None = None,
+               step_ok: bool = False) -> DesktopTask:
         """Dépose et attend. Rend la tâche terminée (done | failed) ; au-delà du délai, elle est annulée
-        (`cancelled`)."""
+        (`cancelled`). `step_ok` : la personne a répondu « Vas-y » à CE pas (seul cas où `physical: ask` permet le physique)."""
         now = self.clock()
         wait = self.wait_s if wait_s is None else wait_s
         with self._cond:
             self._rate(f"ops:{node.node_id}", RATE_OPS_PER_H, 3600)
             t = DesktopTask(task_id="dt_" + secrets.token_hex(8), node_id=node.node_id, op=op, args=args,
-                            policy=self.policy_for(node.mode), created_at=now, deadline=now + wait + 5)
+                            policy=self.policy_for(node.mode, step_ok), created_at=now, deadline=now + wait + 5)
             self._tasks[t.task_id] = t
             self._log.append({"task_id": t.task_id, "op": op, "node": node.mode, "at": int(now)})
             del self._log[:-200]
@@ -519,14 +552,15 @@ class _Blank(dict):
 
 def build_desktop(conf: dict[str, Any], state_dir: str | Path) -> DesktopService:
     """`local.desktop` : `{enabled, mode: virtual|session, apps: {virtual: [...], session: [...]},
-    physical: {virtual, session}, snapshot_max_kib, wait_s}`. Une appli de la liste refusée en permanence est ignorée
+    physical: {virtual, session}, terminal (éteint par défaut), snapshot_max_kib, wait_s}`. Une appli de la liste refusée en permanence est ignorée
     (et journalisée). Un mode inconnu vaut `virtual` : `session` ne s'obtient qu'écrit tel quel."""
+    terminal_on = conf.get("terminal") is True  # éteint par défaut : un terminal n'est pilotable que sur choix explicite
     apps_conf = conf.get("apps") if isinstance(conf.get("apps"), dict) else {}
     apps: dict[str, tuple[str, ...]] = {}
     for mode in P.MODES:
         kept = []
         for a in apps_conf.get(mode) or ():
-            if P.app_verdict(a, (a,)) == "app_denied":
+            if P.app_verdict(a, (a,), terminal=terminal_on) == "app_denied" or (not terminal_on and P.is_terminal(a)):
                 logger.warning("bureau : appli %s refusée en permanence, ignorée", a)
                 continue
             kept.append(P.norm_app(a))
@@ -541,11 +575,14 @@ def build_desktop(conf: dict[str, Any], state_dir: str | Path) -> DesktopService
         else WAIT_DEFAULT_S
     mode = conf.get("mode") if conf.get("mode") in P.MODES else "virtual"
     svc = DesktopService(state_dir=Path(state_dir), mode=mode, apps=apps, physical=physical, snapshot_kib=kib,
-                         wait_s=wait)
+                         wait_s=wait, terminal=terminal_on)
     if mode == "session":  # B2 : chaque action attend la personne à l'écran (docs/DESKTOP.md §12)
         from nokker.desktop.steps import DesktopSteps
 
         svc.steps = DesktopSteps(svc)
+    from nokker.desktop.flow import TaskFlow
+
+    svc.flow = TaskFlow()
     return svc
 
 
@@ -566,9 +603,22 @@ def _act_params() -> dict[str, Any]:
                    "description": p["action"]},
         "checked": {"type": "boolean", "description": p["checked"]},
     }
+    props["send"] = {"type": "boolean", "description": p["send"]}
     for k in ("window", "app", "snap_id", "ref", "expect_role", "expect_name", "text", "keys"):
         props[k] = {"type": "string", "description": p[k]}
     return {"type": "object", "properties": props, "required": ["action", "window", "app"]}
+
+
+def _do_params() -> dict[str, Any]:
+    p = T.DO_PARAMS
+    item: dict[str, Any] = {k: {"type": "string", "description": p[k]} for k in ("window", "app", "role", "name", "text", "keys")}
+    item["op"] = {"type": "string", "enum": list(P.DO_OPS), "description": p["op"]}
+    item["checked"] = {"type": "boolean", "description": p["checked"]}
+    item["timeout_s"] = {"type": "integer", "description": p["timeout_s"]}
+    return {"type": "object", "properties": {"steps": {"type": "array", "minItems": 1, "maxItems": P.DO_MAX_STEPS,
+                                                        "description": p["steps"],
+                                                        "items": {"type": "object", "properties": item,
+                                                                  "required": ["op", "app"]}}}, "required": ["steps"]}
 
 
 def _open_params() -> dict[str, Any]:
@@ -616,7 +666,7 @@ def marks_floor(ctx: ToolContext, limit: int = 200) -> dict[str, int]:
 
 _SNAP_LINE = re.compile(r"^\s*(e[0-9]{1,6}) (?P<role>[^«]+?)(?: « (?P<name>.*?) »)?"
                         r"(?: \[[a-z ]*\])?(?: \(\+[0-9]+\))?(?: = .*)?$")
-_RANK = {Effect.WRITE: 0, Effect.SEND_EXTERNAL: 1, Effect.DESTRUCTIVE: 2}
+_RANK = {Effect.WRITE: 0, Effect.SEND_EXTERNAL: 1, Effect.DESTRUCTIVE: 2, Effect.SPEND: 3}
 _ROW_CAP = 64  # snapshots gardés côté noyau, par source
 
 
@@ -642,6 +692,8 @@ class DesktopToolSource:
     source_name: str = "builtin:desktop"
     # (job, snap_id) → ref → (rôle, nom), tels que le modèle les a lus : sert à remplir `expect_name` avant la carte
     _seen: dict = field(default_factory=dict, compare=False, repr=False)
+    _sids: dict = field(default_factory=dict, compare=False, repr=False)
+    _titles: dict = field(default_factory=dict, compare=False, repr=False)  # (job, fenêtre) → titre réel de la fenêtre  # fil → id de l'étape du flux en cours
 
     def _remember(self, job: str, result: dict[str, Any]) -> None:
         snap_id = str(result.get("snap_id") or "")
@@ -689,8 +741,36 @@ class DesktopToolSource:
     def normalize_act(self, thread_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Crochet de normalisation de `desktop_act` (`ToolSpec.normalize_args`) : avant la carte générique, le nom que
         la personne voit est le VRAI nom lu dans le snapshot (même logique que l'exécution). Rien d'autre n'est touché."""
-        self._fill_expect_name(self.svc.job_of(thread_id), args)
+        job = self.svc.job_of(thread_id)
+        self._fill_expect_name(job, args)
+        args.pop("window_title", None)  # jamais celui du modèle : seul le titre LU sur la machine va sur la carte
+        if P.is_terminal(args.get("app")) or self._is_send(args):
+            title = self._titles.get((job, str(args.get("window") or "")))
+            if title:
+                args["window_title"] = title
         return args
+
+    @staticmethod
+    def _is_send(args: dict[str, Any]) -> bool:
+        """Demande d'ENVOI : `send: true` avec Entrée ou un texte sur plusieurs lignes (la carte d'envoi montre alors tout)."""
+        return args.get("send") is True and (P.is_enter_key(str(args.get("keys") or "")) or P.line_break_in(args.get("text")))
+
+    def turn_done(self, thread_id: str) -> None:
+        """Fin du tour : les consignes de Guide que le tour n'a pas pu prendre sont rendues à la personne (`guides_dropped`)."""
+        flow = self.svc.flow
+        if flow is not None:
+            flow.turn_ended(thread_id)
+
+    @staticmethod
+    def do_effect(args: dict[str, Any]) -> Effect:
+        """Une suite est une ÉCRITURE ordinaire ; si un pas exigerait sa propre carte (ou si la forme est illisible), `call` la
+        refuse avant tout envoi : aucune carte n'est posée pour une suite qui ne partira pas."""
+        _, code = P.do_steps((args or {}).get("steps"))
+        return Effect.READ if code else Effect.WRITE
+
+    def _terminal_listed(self) -> bool:
+        """Un terminal est dans la liste de la personne (sinon la surface d'outils reste identique à l'octet)."""
+        return self.svc.terminal and any(P.is_terminal(a) for a in self.svc.apps.get(self.svc.mode, ()))
 
     def specs(self) -> list[ToolSpec]:
         """Rien tant qu'aucun nœud du mode de la machine n'est inscrit (pas d'outil qui ne mène nulle part)."""
@@ -699,10 +779,13 @@ class DesktopToolSource:
         return [
             ToolSpec(name=T.LOOK_TOOL, description=T.LOOK_DESCRIPTION, parameters=_look_params(), effect=Effect.READ,
                      source=self.source_name, fresh=True, locality="local"),
-            ToolSpec(name=T.ACT_TOOL, description=T.ACT_DESCRIPTION + (T.ACT_SESSION_SUFFIX if self.svc.steps else ""),
+            ToolSpec(name=T.ACT_TOOL, description=T.ACT_DESCRIPTION + (T.ACT_SESSION_SUFFIX if self.svc.steps else "")
+                     + (T.ACT_TERMINAL_SUFFIX if self._terminal_listed() else ""),
                      parameters=_act_params(),
-                     effect=Effect.DESTRUCTIVE, effect_of=P.act_class, source=self.source_name, locality="local",
+                     effect=Effect.DESTRUCTIVE, effect_of=lambda a: P.act_class(a, terminal=self.svc.terminal), source=self.source_name, locality="local",
                      normalize_args=self.normalize_act),
+            ToolSpec(name=T.DO_TOOL, description=T.DO_DESCRIPTION, parameters=_do_params(), effect=Effect.WRITE,
+                     effect_of=self.do_effect, source=self.source_name, locality="local"),
             ToolSpec(name=T.OPEN_TOOL, description=T.OPEN_DESCRIPTION, parameters=_open_params(), effect=Effect.WRITE,
                      source=self.source_name, locality="local"),
             ToolSpec(name=T.WAIT_TOOL, description=T.WAIT_DESCRIPTION, parameters=_wait_params(), effect=Effect.READ,
@@ -711,6 +794,32 @@ class DesktopToolSource:
 
     # ── appel ──
     def call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        """Chaque appel est une ÉTAPE du flux `task` (visible en direct) ; Arrête coupe, Guide s'ajoute au résultat."""
+        flow = self.svc.flow
+        if flow is None or name not in T.TOOLS or (name == T.LOOK_TOOL and (arguments or {}).get("what") == "status"):
+            return self._call(name, arguments, ctx)
+        if flow.stopped(ctx.thread_id, ctx.turn_index):
+            return self._refused(name, "stopped_by_person")
+        op, op_args, _ = self._op(name, dict(arguments or {}))
+        hint = ""
+        if op is not None:
+            a = arguments or {}
+            hint = inline(a.get("expect_name") or a.get("app") or a.get("window") or "", 80)
+        sid = flow.begin_step(ctx.thread_id, ctx.sender or "", op or name, hint, turn=ctx.turn_index,
+                               app=(arguments or {}).get("app") if isinstance((arguments or {}).get("app"), str) else "")
+        if sid is None:
+            return self._refused(name, "stopped_by_person")
+        self._sids[ctx.thread_id] = sid
+        try:
+            res = self._call(name, arguments, ctx)
+        except Exception:
+            flow.end_step(ctx.thread_id, self._sids.pop(ctx.thread_id, None), "failed")
+            raise
+        if ctx.thread_id in self._sids:  # pas un pas validé à l'écran : l'étape se clôt ici (sinon, par le pas)
+            flow.end_step(ctx.thread_id, self._sids.pop(ctx.thread_id), "failed" if res.is_error else "done")
+        return res  # les consignes de la personne (Guide) n'entrent JAMAIS ici : message `user` du tour (core/loop.py)
+
+    def _call(self, name: str, arguments: dict[str, Any], ctx: ToolContext) -> ToolResult:
         args = dict(arguments or {})
         if name not in T.TOOLS:
             return ToolResult(call_id="", name=name, content=mt.pick(mt.UNKNOWN_TOOL_BARE).format(name=name), is_error=True)
@@ -727,17 +836,31 @@ class DesktopToolSource:
         job = self.svc.job_of(ctx.thread_id)
         if name == T.ACT_TOOL:
             self._fill_expect_name(job, args)
+        if P.is_terminal(args.get("app")) and not self.svc.terminal:
+            return self._refused(name, "terminal_denied", app=P.norm_app(args.get("app")))
+        if name == T.ACT_TOOL and P.is_terminal(args.get("app")):
+            problem = P.terminal_input_problem(args)
+            if problem is not None:
+                return self._refused(name, problem)
         op, op_args, wait = self._op(name, args)
         if op is None:
+            if name == T.DO_TOOL and op_args.get("detail") in _WHY:  # forme, appli, pas qui exige sa carte : refus nommé
+                return self._refused(name, str(op_args["detail"]))
             return self._refused(name, "bad_args", detail=op_args.get("detail", ""))
         op_args["job"] = job
         op_args["marks_floor"] = marks_floor(ctx)
-        if self.svc.steps is not None and name in (T.ACT_TOOL, T.OPEN_TOOL):
+        if self.svc.steps is not None and name in (T.ACT_TOOL, T.OPEN_TOOL, T.DO_TOOL):
             return self._step(name, node, op, op_args, args, ctx)
         task = self.svc.submit(node, op, op_args, wait_s=wait)
         if task.status == "done" and task.result is not None:
             if op in ("desktop.snapshot", "desktop.find"):
                 self._remember(job, task.result)
+            if op == "desktop.list_windows":  # titres réels (carte d'un terminal : « dans quelle fenêtre ça va partir »)
+                for w in task.result.get("windows") or ():
+                    if isinstance(w, dict) and isinstance(w.get("window"), str):
+                        self._titles[(job, w["window"])] = inline(w.get("title"), 100)
+                while len(self._titles) > _ROW_CAP * 4:
+                    self._titles.pop(next(iter(self._titles)))
             return self._ok(name, self._format(op, task.result))
         if task.status == "failed":
             e = task.error or {}
@@ -765,6 +888,11 @@ class DesktopToolSource:
             if what == "get" and s("snap_id") and s("ref"):
                 return "desktop.get", {"snap_id": s("snap_id"), "ref": s("ref"), "property": "value"}, None
             return None, {"detail": "what et ses arguments"}, None
+        if name == T.DO_TOOL:
+            steps, code = P.do_steps(a.get("steps"))
+            if code:
+                return None, {"detail": code}, None
+            return "desktop.do", {"steps": steps, "app": steps[0]["app"]}, max(self.svc.wait_s, 45.0)
         if name == T.OPEN_TOOL:
             if s("action") == "launch" and s("app"):
                 return "desktop.launch", {"app": s("app")}, max(self.svc.wait_s, 30.0)
@@ -784,13 +912,17 @@ class DesktopToolSource:
             return None, {"detail": T.BAD_OPEN_VIA_ACT.format(action=action)}, None
         if action not in ("click", "type", "set_value", "select", "check", "press"):
             return None, {"detail": T.BAD_ACTION}, None
+        if a.get("send") is True and isinstance(a.get("text"), str) \
+                and any(unicodedata.category(c) in ("Cc", "Cf") and c not in "\n\r" for c in a["text"]):
+            return None, {"detail": "do_bad_step"}, None  # bidi, largeur nulle… : la carte montrerait autre chose que ce qui est tapé
         if action == "press":
             missing = [k for k in ("window", "app", "keys") if not s(k)]
             if missing:
                 return None, {"detail": T.BAD_PRESS_MISSING.format(fields=", ".join(missing))}, None
             if P.parse_keys(a.get("keys")) is None:
                 return None, {"detail": "keys"}, None
-            return "desktop.press", {"window": s("window"), "app": s("app"), "keys": s("keys")}, None
+            return "desktop.press", {"window": s("window"), "app": s("app"), "keys": s("keys"),
+                                     **({"send": True} if a.get("send") is True else {})}, None
         missing = [k for k in ("window", "app", "snap_id", "ref") if not s(k)]
         if action in ("type", "set_value", "select") and not isinstance(a.get("text"), str):
             missing.append("text")
@@ -804,7 +936,7 @@ class DesktopToolSource:
         if action == "click":
             return "desktop.click", target, None
         if action in ("type", "set_value", "select"):
-            return f"desktop.{action}", {**target, "text": a["text"]}, None
+            return f"desktop.{action}", {**target, "text": a["text"], **({"send": True} if a.get("send") is True else {})}, None
         return "desktop.check", {**target, "checked": a["checked"]}, None  # action == "check" (les autres sont refusées plus haut)
 
     # ── pas validés à l'écran (mode session, B2) ──
@@ -812,14 +944,21 @@ class DesktopToolSource:
               ctx: ToolContext) -> ToolResult:
         from nokker.desktop.steps import follow, outcome_text
 
-        if args.get("expect_name") or args.get("expect_role"):
+        if name == T.DO_TOOL:
+            n = len(op_args.get("steps") or ())
+            target = f"{n} actions dans {inline(op_args.get('app'), 60)}"
+        elif args.get("expect_name") or args.get("expect_role"):
             target = f"{inline(args.get('expect_role'), 40)} « {inline(args.get('expect_name'), 120)} »"
         elif op == "desktop.launch":
             target = f"l'appli {inline(args.get('app'), 60)}"
         else:
             target = f"la fenêtre de {inline(args.get('app'), 60)}" if args.get("app") else "la fenêtre"
         preview = None
-        if isinstance(args.get("text"), str):
+        if name == T.DO_TOOL:  # la suite en clair (valeurs masquées) : la personne valide TOUTE la suite d'un seul « Vas-y »
+            from nokker.approvals.target import card_target
+            preview = card_target("desktop_do", {"steps": op_args.get("steps")}) or ""
+            preview = inline(preview.split(" — ", 1)[-1], 400)
+        elif isinstance(args.get("text"), str):
             preview = inline(args["text"], 80)
         elif args.get("keys"):
             preview = inline(args.get("keys"), 40)
@@ -830,6 +969,9 @@ class DesktopToolSource:
                                    preview=preview)
         if step is None:
             return self._refused(name, "step_busy")
+        step.flow_sid = self._sids.pop(ctx.thread_id, None)  # la clôture du pas clôt aussi l'étape du flux
+        if self.svc.flow is not None:
+            self.svc.flow.waiting(ctx.thread_id, True)
         if step.event.wait(timeout=self.svc.wait_s) and step.status in ("done", "failed", "expired", "cancelled"):
             text = outcome_text(step, step.status, self._format)
             return self._ok(name, text) if step.status == "done" else ToolResult(
@@ -860,8 +1002,8 @@ class DesktopToolSource:
                 continue
             state = {"on": T.STATE_ON, "degraded": T.STATE_DEGRADED}.get(n["desktop"], T.STATE_OFFLINE)
             reason = ""
-            if n["desktop"] == "degraded" and n.get("reason") in T.REASON_WORDS:
-                reason = T.STATUS_REASON.format(reason=T.REASON_WORDS[n["reason"]])
+            if n["desktop"] == "degraded" and n.get("reason") in _REASON_WORDS:
+                reason = T.STATUS_REASON.format(reason=_REASON_WORDS[n["reason"]])
             lines.append(T.STATUS_LINE.format(mode=T.MODE_WORDS[n["mode"]], state=state, reason=reason,
                                               apps=", ".join(inline(a, 60) for a in n["apps"]) or T.NO_APPS,
                                               physical=T.PHYSICAL_WORDS[n["physical"]]))
@@ -890,6 +1032,18 @@ class DesktopToolSource:
                                 str(r.get("text") or ""))
         if op == "desktop.get":
             return self._fenced(T.GET_VALUE.format(ref=inline(r.get("ref"), 12)), str(r.get("text") or ""))
+        if op == "desktop.do":
+            st = r.get("state") or {}
+            state = self._fenced("", str(st["text"])) if st.get("text") else T.DO_NO_STATE
+            stopped = r.get("stopped")
+            if not stopped:
+                return T.DO_DONE.format(done=int(r.get("done") or 0), total=int(r.get("total") or 0), state=state)
+            why = _WHY.get(str(stopped.get("code")), _WHY["failed"])
+            if "{" in why:
+                why = why.format_map(_Blank({"code": inline(stopped.get("code"), 40)}))
+            return T.DO_STOPPED.format(step=int(stopped.get("step") or 0), op=inline(stopped.get("op"), 20),
+                                       why=f"{inline(stopped.get('code'), 40)} : {why}", done=int(r.get("done") or 0),
+                                       total=int(r.get("total") or 0), state=state)
         if op == "desktop.launch":
             return T.LAUNCHED.format(app=inline(r.get("app"), 60), window=inline(r.get("window"), 200))
         if op == "desktop.focus":
@@ -920,10 +1074,10 @@ class DesktopToolSource:
 
     @staticmethod
     def _refused(name: str, code: str, **detail: Any) -> ToolResult:
-        if code not in T.WHY:
+        if code not in _WHY:
             detail, code = {"code": code}, "failed"
         safe = _Blank({k: inline(v, 120) for k, v in detail.items()})
-        text = T.WHY[code].format_map(safe)
+        text = _WHY[code].format_map(safe)
         return ToolResult(call_id="", name=name, content=T.REFUSED.format(why=text), is_error=True)
 
 

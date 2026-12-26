@@ -59,6 +59,12 @@ class PgOverview:
     def usage_rows(self, days: int, now: datetime) -> tuple[list[dict[str, Any]], dict[str, str]]:
         return self._read(days, now, usage=True)
 
+    def usage_summary(self, days: int, now: datetime) -> dict[str, dict[str, int]]:
+        """Comptes distincts refusés par règle / passés à 80 %, par jour : nombres seulement (nokker/tenancy/usage_stats.py)."""
+        from nokker.tenancy.usage_stats import PgUsageStats
+
+        return PgUsageStats(self.dsn).summary(now.astimezone(UTC).date(), days)
+
     def _read(self, days: int, now: datetime, *, usage: bool) -> tuple[list[dict[str, Any]], dict[str, str]]:
         since = (now.astimezone(UTC) - timedelta(days=days + 7)).date()  # +7 : la ligne du lundi de la semaine en cours
         out: list[dict[str, Any]] = []
@@ -88,6 +94,10 @@ class MemoryOverview:
     account_rows: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     usage: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     plans_by_tenant: dict[str, str] = dataclasses.field(default_factory=dict)
+    stats: Any = None  # `UsageStats` (comptes distincts), injecté par les tests
+
+    def usage_summary(self, days: int, now: datetime) -> dict[str, dict[str, int]]:
+        return self.stats.summary(now.astimezone(UTC).date(), days) if self.stats is not None else {}
 
     def accounts(self, limit: int = 500) -> list[dict[str, Any]]:
         return [dict(a) for a in self.account_rows[:limit]]

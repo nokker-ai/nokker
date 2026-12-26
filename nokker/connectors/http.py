@@ -20,6 +20,7 @@ Contrat complet : docs/CONNECTORS-MULTI.md.
 `handle` rend False pour un chemin qui n'est pas à lui. Le secret n'est JAMAIS renvoyé ; 8 tentatives de liaison par minute et compte."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from collections import defaultdict, deque
@@ -39,6 +40,15 @@ STATUS = {"bad_settings": 400, "port_not_allowed": 400, "host_blocked": 400, "un
           "not_owner": 403, "not_household_member": 403, "provider_off": 404, "bad_service": 400}
 
 CALLBACK = PREFIX + "/oauth/callback"
+logger = logging.getLogger("nokker.connectors")
+# Échecs du service TIERS (424) et refus de garde : la raison exacte va au journal (sans secret : `message` est déjà nettoyé).
+# Un mot de passe faux (auth_failed) est attendu : pas de ligne.
+_LOGGED = frozenset({"unreachable", "tls_failed", "protocol_error", "host_blocked", "port_not_allowed", "smtp_auth_disabled"})
+
+
+def log_connector_error(method: str, e: ConnectorError) -> None:
+    if e.code in _LOGGED:
+        logger.warning("connecteurs : %s → %s (%s) : %s", method, STATUS.get(e.code, 500), e.code, e.message[:300])
 
 _connectors: Connectors | None = None
 _hits: dict[str, deque[float]] = defaultdict(deque)
@@ -123,6 +133,7 @@ def handle(handler: Any, method: str, path: str, account: Any) -> bool:
         else:
             return False
     except ConnectorError as e:
+        log_connector_error(getattr(handler, "command", "") or "", e)
         handler._json(STATUS.get(e.code, 500), {"error": e.code, "message": e.message})
     return True
 

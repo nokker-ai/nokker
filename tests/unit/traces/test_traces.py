@@ -280,13 +280,25 @@ def test_training_ok_internal_by_default_tester_only_with_consent(tmp_path):
     assert {(ln["meta"]["tenant_type"], ln["meta"]["training_ok"]) for ln in lines} == {("internal", True),
                                                                                        ("tester", True)}
     assert len(lines) == 2 and res.manifest["counts"]["excluded_no_training_consent"] == 1
-    # --include-eval : la ligne sans consentement part, marquée training_ok=false.
+    # --include-eval : un testeur SANS consentement n'est JAMAIS exporté (décision du 06.12, /terms §4 : « entraîner et évaluer » seulement si la case
+    # est cochée) ; l'option ne vaut que pour les locataires de la liste explicite EVAL_TENANT_TYPES (internes).
     res = export(src, tmp_path, opts(include_eval=True))
     lines = read_lines(res.path)
-    assert sorted(ln["meta"]["training_ok"] for ln in lines) == [False, True, True]
-    assert res.path.name.endswith("-2")
+    assert sorted(ln["meta"]["training_ok"] for ln in lines) == [True, True] and len(lines) == 2
+    assert res.manifest["counts"]["excluded_no_training_consent"] == 1
+    assert not any(ln["meta"]["tenant_type"] == "tester" and ln["meta"]["thread"].endswith(OTHER_TESTER) for ln in lines)
     # Fil d'un testeur pseudonymisé, jamais son identifiant.
     assert all(TESTER not in ln["meta"]["thread"] for ln in lines)
+
+
+def test_include_eval_never_exports_a_tester_without_consent_only_the_explicit_internal_list(tmp_path):
+    from nokker.traces.export import EVAL_TENANT_TYPES
+
+    assert EVAL_TENANT_TYPES == ("internal",)  # liste explicite : on n'élargit pas sans décision
+    sink, turns, consents = _three_accounts()
+    consents[(TESTER, "us_aaaaaaaaaaaa")] = False  # plus aucun testeur ne consent
+    lines = read_lines(export(source_from(sink.rows, turns, consents), tmp_path, opts(include_eval=True)).path)
+    assert {ln["meta"]["tenant_type"] for ln in lines} == {"internal"}
 
 
 def test_consent_withdrawn_applies_to_past_calls(tmp_path):
@@ -299,8 +311,9 @@ def test_consent_withdrawn_applies_to_past_calls(tmp_path):
 def test_tester_without_sender_is_never_training_ok(tmp_path):
     sink = MemoryTraceSink()
     run([Message("assistant", "ok")], tenant=TESTER, thread=f"{TESTER}:x", sender=None, rec=recorder(sink))
-    lines = read_lines(export(source_from(sink.rows), tmp_path, opts(include_eval=True)).path)
-    assert lines[0]["meta"]["training_ok"] is False
+    res = export(source_from(sink.rows), tmp_path, opts(include_eval=True))
+    assert res.manifest["counts"]["excluded_no_training_consent"] == 1 and not (res.path / "calls.jsonl").exists() \
+        or read_lines(res.path) == []  # sans expéditeur : jamais exporté, même avec --include-eval
 
 
 # ───────────────────────────── secrets ─────────────────────────────
@@ -346,15 +359,16 @@ def test_secret_guard_drops_a_line_that_would_leak(tmp_path):
 # ───────────────────────────── PII des testeurs ─────────────────────────────
 
 
-def test_tester_pii_is_redacted_in_eval_mode(tmp_path):
+def test_tester_pii_is_redacted_for_a_consenting_tester(tmp_path):
     text = ("Bonjour, je m'appelle Jeanne Exemplaire, écris à jeanne.exemplaire@example.org ou au +41 79 123 45 67. "
             "J'habite rue du Lac 12, 1200 Genève. IBAN CH93 0076 2011 6238 5295 7.")
     sink = MemoryTraceSink()
     run([Message("assistant", "Merci Jeanne, c'est noté pour Mme Exemplaire.\n\nCordialement,\nPaul Témoin")],
         text=text, tenant=TESTER, thread=f"{TESTER}:jeanne.exemplaire@example.org", sender="us_aaaaaaaaaaaa",
         rec=recorder(sink))
-    src = source_from(sink.rows, emails={"us_aaaaaaaaaaaa": "jeanne.exemplaire@example.org"})
-    res = export(src, tmp_path, opts(include_eval=True))
+    src = source_from(sink.rows, consents={(TESTER, "us_aaaaaaaaaaaa"): True},
+                      emails={"us_aaaaaaaaaaaa": "jeanne.exemplaire@example.org"})
+    res = export(src, tmp_path, opts())  # un testeur n'est exporté qu'avec son consentement : la PII est caviardée quand même
     blob = (res.path / "calls.jsonl").read_text(encoding="utf-8")
     for leaked in ("Exemplaire", "exemplaire", "Jeanne", "example.org", "79 123 45 67", "rue du Lac", "Genève",
                    "CH93", "Paul Témoin"):

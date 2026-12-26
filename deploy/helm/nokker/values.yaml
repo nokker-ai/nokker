@@ -30,8 +30,8 @@ core:
   # empty: set it before the first turn.
   models:
     baseUrl: https://router.sokkan.ch/v1
-    ship: qwen/qwen3.5-397b-a17b
-    deep: qwen/qwen3.5-397b-a17b
+    ship: mistral/mistral5-nano-95b-a7b
+    deep: mistral/mistral5-nano-95b-a7b
     small: ""                   # empty: trivial turns go to ship
   routerKey:
     existingSecret: ""          # Secret with key ROUTER_KEY

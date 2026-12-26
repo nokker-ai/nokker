@@ -443,7 +443,7 @@ class MirrorWorker:
                 continue
             if puts >= PAGES_PER_PASS:
                 break
-            found = self.pages.read(pid)
+            found = self.pages.read(pid, raw=True)  # empreinte du fichier ; nokker.ai nettoie la copie qu'il sert
             if found is None:
                 continue
             meta, content = found

@@ -14,6 +14,16 @@ from typing import Any
 
 import yaml
 
+# Ligne de démarrage quand la recherche web par services extérieurs a été demandée sur Lokkal (9.48.2 : pas offerte). Texte GELÉ par HPC (U, 25.12.2026).
+WEB_EXTERNAL_UNAVAILABLE = {
+    "en": "web search through outside services: not available in this version (the setting is ignored)",
+    "fr": "recherche web par des services extérieurs : pas disponible dans cette version (le réglage est ignoré)",
+}
+# Ligne de démarrage quand le navigateur générique (browser_* sur sites-chrome) a été demandé sur Lokkal (9.48.2 : retiré). Texte GELÉ par HPC (W, 26.12.2026).
+SITES_BROWSER_REMOVED = {
+    "en": "generic browser: removed in this version (the setting is ignored); connected sites stay available",
+    "fr": "navigateur générique : retiré dans cette version (le réglage est ignoré) ; les sites connectés restent disponibles",
+}
 DEFAULT_CONFIG_PATH = os.environ.get("NOKKER_CONFIG", "/etc/nokker/config.yaml")
 # Persona produit d'un testeur de la bêta (docs/TENANCY.md §5), packagée avec le noyau.
 PRODUCT_PREFIX_PATH = Path(__file__).parent / "prompts" / "prefix-nokker.md"
@@ -22,6 +32,9 @@ PRODUCT_PREFIX_PATH = Path(__file__).parent / "prompts" / "prefix-nokker.md"
 _JUDGE_FALLBACK_WARNED: set[str] = set()  # modèles déjà signalés (un WARNING par modèle et par processus)
 
 DELEGATE_TIER_DESC_MAX = 120
+MODEL_NAMES_MAX = 32
+MODEL_NAME_KEY_MAX = 200
+MODEL_NAME_MAX = 160
 
 
 @dataclass
@@ -96,6 +109,10 @@ class TierConfig:
     # `tiers.<nom>.action_claims_guard` : garde « c'est fait » sans action faite (`core/action_claims.py`) POUR CE PALIER. None (absent) = le
     # défaut : allumée sur `nina`, sinon le réglage d'hôte `local.action_claims_guard` ; un booléen posé prime (false éteint même `nina`).
     action_claims_guard: bool | None = None
+    # `tiers.<nom>.admitted_class` : classe de données la plus haute que ce palier admet (docs/DATA-CLASS.md). `standard` = palier
+    # RESTREINT : un tour `confidential` n'y part jamais (refusé avant l'appel) et l'en-tête `X-Gate-Class` accompagne chaque appel.
+    # Vide (défaut, aucun palier n'est restreint aujourd'hui) ou `confidential` : rien ne change.
+    admitted_class: str = ""
 
     def api_key(self) -> str:
         return os.environ.get(self.api_key_env, "")
@@ -126,10 +143,17 @@ class NokkerConfig:
     # `direct` (bibliothèque CortHeXis dans le processus, sur le Postgres et l'embed du compose — Nokker Lokkal) ou
     # `off`. Vide : `NOKKER_MEMORY_MODE` de l'environnement, sinon `mcp`.
     memory_mode: str = ""
+    # Appels mémoire (`memory_search`, `memory_get`…) servis au plus par tour (défaut 3, 1 à 20) ; l'excédent reçoit MEMORY_BUDGET.
+    memory_calls_per_turn: int = 3
     # Mode `direct` : `projects` (scope du rappel ; défaut `[u-local]`, les notes de portée user de la mémoire de projet),
     # `database_url_env` (CORTHEXIS_DATABASE_URL), `embed_urls`, `profile` (leger|standard|gpu), `rerank_url`, `deep`,
     # `min_score` (0,15), `relative_floor` (0,6), `min_rerank` (0,35) — seuils de l'index local au profil leger.
     memory_direct: dict[str, Any] = field(default_factory=dict)
+    # Mode `mcp` : rappel AVEC CORPS (le relais joint `body` aux premiers résultats de `memory_search`) : `bodies` (nombre de notes,
+    # 0 = éteint, défaut), `min_score` (0,6), `token_budget` (jetons, tout le rappel ; 1500). Le rappel est payé à chaque tour.
+    memory_recall_body: dict[str, Any] = field(default_factory=dict)
+    # Origine des clés Bearer statiques, par IDENTITÉ de la clé (jamais la valeur) : person | headless | background ; défaut headless.
+    api_key_origin: dict[str, str] = field(default_factory=dict)
     prefix_path: str = str(PRODUCT_PREFIX_PATH)  # l'instance interne pose son propre préfixe dans sa config
     escalation_addressee: str = "l'équipe"  # « Je transmets à … » de l'instance interne (jamais chez un testeur)
     profile_path: str | None = None
@@ -166,6 +190,12 @@ class NokkerConfig:
     # Recherche web sans clé (tools/web.py, P1 18.10.2026) : 4 moteurs gratuits/publics (Exa,
     # Parallel, Firecrawl, Keenable — décision produit, pas de moteur payant, pas d'index maison).
     web_search_enabled: bool = True
+    # Services EXTERNES du web (Exa, Parallel, Firecrawl, Keenable) : recherche web ET repli de web_fetch. Faux : web_search n'est pas offert et
+    # web_fetch lit seulement lui-même (GET gardé), aucune adresse ni requête ne part chez un tiers. Défaut vrai (la bêta) ; la config
+    # livrée de Lokkal le pose à faux, et son installeur demande le choix (jamais déduit d'un ancien réglage). Clé ABSENTE (`None`) : vrai pour la
+    # bêta et le noyau, FAUX sur Lokkal (config avec bloc `local`) : une mise à jour qui garde l'ancien config.yaml n'a pas la clé, et ne doit
+    # rien allumer (même logique que `provenance.settings_for`). Résolu en booléen par `__post_init__`.
+    web_external_engines: bool | None = None
     web_search_engines: list[str] = field(default_factory=lambda: ["exa", "parallel", "firecrawl", "keenable"])
     web_search_budget_s: float = 2.5
     web_search_blocked_terms: list[str] = field(default_factory=list)  # garde PII, en plus des motifs fixes
@@ -188,8 +218,9 @@ class NokkerConfig:
     # (défaut CH). Activation ensuite par membre (Packs → Emploi).
     jobs_pack: dict[str, Any] = field(default_factory=dict)
     # Aperçus de liens pour les bulles (nokker/previews/, P1 18.10.2026, docs/BUBBLES.md §5) :
-    # OpenGraph/Twitter/oEmbed/Trafilatura, images re-servies par le noyau (cache disque borné).
-    previews_enabled: bool = True
+    # OpenGraph/Twitter/oEmbed/Trafilatura, images re-servies par le noyau (cache disque borné). Clé absente : vrai (bêta, noyau), FAUX sur
+    # Lokkal (bloc `local`), voir `web_external_engines`.
+    previews_enabled: bool | None = None
     # Steer (POST /v1/threads/{id}/steer) et mention de reprise après une pause, vus par le modèle (docs/CLIENT-API.md
     # §Pause et steer, docs/CONTEXT-FORMAT.md) : éteints par défaut tant que les traces d'entraînement ne les portent
     # pas. Éteint, la route de steer répond 404 ; la pause et la reprise marchent, sans rien ajouter au contexte.
@@ -236,6 +267,11 @@ class NokkerConfig:
     # passerelle home-bridge. Vide ou `enabled: false` (défaut) : aucun fil lancé, aucune lecture de la passerelle,
     # aucune carte décidée autrement. Clés : `enabled`, `rooms`, `approve` ({enabled, rules, window_s ≤ 60, presence_max_age_s}).
     knock: dict[str, Any] = field(default_factory=dict)
+    # Voix en deux temps (docs/VOICE-TWO-STAGE.md, `nokker/voice/two_stage.py`) : `two_stage` = {enabled (défaut false : le
+    # chemin voix existant, à l'octet près), wait_s (6.0 : délai avant la 2e phrase d'attente), tier (ship : palier du
+    # parleur), cache_dir (cache disque des accusés synthétisés ; absent : mémoire), prefetch (false : synthèse à
+    # l'avance au démarrage)}.
+    voice: dict[str, Any] = field(default_factory=dict)
     # Ambiant du foyer (docs/AMBIENT.md, `nokker/ambient/`) : `room_audio` (voix dite dans la pièce, Lokkal + passerelle
     # home-bridge) et `eink` (écrans e-ink du foyer, cloud et Lokkal), chacun avec `enabled` (défaut false : aucune
     # route, aucun fil, rien ne change).
@@ -251,7 +287,7 @@ class NokkerConfig:
     port: int = 8642
     tiers: dict[str, TierConfig] = field(default_factory=lambda: {
         "ship": TierConfig(base_url="https://router.sokkan.ch/v1", model="qwen/qwen3.8-27b"),
-        "deep": TierConfig(base_url="https://router.sokkan.ch/v1", model="qwen/qwen3.5-397b-a17b"),
+        "deep": TierConfig(base_url="https://router.sokkan.ch/v1", model="mistral/mistral5-nano-95b-a7b"),
     })
     mcp_tool_servers: list[dict[str, Any]] = field(default_factory=list)  # [{"name","url","token_env", "description_max_chars" (défaut 4000)}]
     # Garde SSRF des clients sortants (nokker/previews/ssrf.py, chantier p2/ssrf-audit) : `strict` (défaut false :
@@ -259,7 +295,7 @@ class NokkerConfig:
     # link-local), `ports` (défaut [80, 443, 8080, 8443] pour la récupération web, les MCP ajoutés, les compétences).
     ssrf: dict[str, Any] = field(default_factory=dict)
     # Juge Nina QA (B-2). Mesuré le 17.10.2026 sur le banc B-1 (187 questions, Router) : Ship qwen3.8-27b 80,5 %,
-    # Deep 397B 81,8 % — AUCUN backend n'atteint le seuil P1 de 90 %. Le juge est donc DÉSACTIVÉ par défaut
+    # Deep (ancien palier lourd) 81,8 % — AUCUN backend n'atteint le seuil P1 de 90 %. Le juge est donc DÉSACTIVÉ par défaut
     # (`judge_enabled=False` → portes = invariants F3 seuls) jusqu'à un backend mesuré ≥ 90 % (cible : Nina-70B).
     judge_enabled: bool = False
     # `judge_thresholds_path` =
@@ -328,6 +364,13 @@ class NokkerConfig:
     # Locataires (ids, ex. `tn_nina`) à qui `delegate` est offert en conversation (hors sessions de code, Lokkal et
     # CLI qui l'ont déjà). Vide par défaut : rien n'est ouvert.
     delegate_tenants: list[str] = field(default_factory=list)
+    # Classe de données d'un tour (docs/DATA-CLASS.md) : `{restricted_tiers, allow_notes, confidential_markers, sources,
+    # command_sources, confidential_paths, confidential_commands, confidential_names}`. Vide (défaut) ou sans palier restreint
+    # (`restricted_tiers`, `tiers.<nom>.admitted_class: standard`) : le garde-fou est INERTE, aucun calcul, aucun en-tête.
+    data_class: dict[str, Any] = field(default_factory=dict)
+    # Noms affichés des modèles dans la ligne « modèle » du bloc `[Environnement]` (`core/model_line.py`, docs/SELF-MODEL.md) :
+    # `{id du modèle: nom lisible (avec l'éditeur)}`. Un id absent s'affiche tel quel (nettoyé). Vide (défaut) : rien de nommé.
+    model_names: dict[str, str] = field(default_factory=dict)
 
     # ─────────────────────── P1 : approbations fortes (docs/APPROVALS.md) ───────────────────────
     # Doctrine produit (17.10) : jamais d'action à effet HITL exécutée sans preuve — donc câblé par défaut
@@ -533,8 +576,12 @@ class NokkerConfig:
     # terminal, todo et execute_code sont absents de son jeu, même dans un fil de session ; elle fait construire par
     # `delegate` (worktree), dont les enfants (`/sa-`) gardent tout le jeu. Éteint (défaut) : rien ne change.
     voice_read_only: bool = False
+    # RÉSERVÉ, SANS EFFET dans cette version : allègement futur des cartes `ssh_run` pour les commandes que la grammaire
+    # d'effet (nokker/qa/effect_grammar.py) reconnaît comme lecture. Aucun code ne le lit ; l'allègement attend une
+    # décision. Validé (booléen strict) pour qu'une valeur mal écrite ne passe pas en silence.
+    ssh_read_lighten: bool = False
     # Routeur de delegate (harnais du 70B) : la voix confie et attend, sans palier ; le noyau lance UN enfant « routeur »
-    # (son modèle : `delegate_router_settings` {model (défaut qwen/qwen3.5-397b-a17b), base_url, api_key_env : ceux du
+    # (son modèle : `delegate_router_settings` {model (défaut mistral/mistral5-nano-95b-a7b), base_url, api_key_env : ceux du
     # palier ship par défaut}) qui choisit ship, deep ou les deux et rend UN compte rendu. Éteint (défaut) : inchangé.
     delegate_router: bool = False
     delegate_router_settings: dict[str, Any] | None = None
@@ -555,6 +602,9 @@ class NokkerConfig:
     # Ligne de langue en fin d'en-tête du tour, juste avant le message (nokker/context/reply_language.py::TAIL_LINE) ;
     # indépendante de `reply_language`. Éteint par défaut : en-tête du tour identique à l'octet près.
     reply_language_tail: bool = False
+    # Consigne de brièveté de la réflexion en fin de préfixe (nokker/context/reasoning_brevity.py, texte gelé).
+    # ÉTEINT par défaut : préfixe identique à l'octet près.
+    reasoning_brevity: bool = False
     # Route v1 (`route.policy: v1`, classeur par règles) : une demande de résumé ou de relais d'un document reste sur le
     # palier de la voix (conversation) même avec des mots techniques (nokker/route/classify.py::_RELAY_ASK). Aucun texte
     # vu par le modèle. Éteint par défaut : classement inchangé.
@@ -571,10 +621,17 @@ class NokkerConfig:
     # `pointer` ; « Fait » dans la bulle → étape suivante. Demande les bulles (hub). Éteint par défaut : aucun outil,
     # aucune bulle `pointer`, aucun texte vu par le modèle ne change.
     show_me: bool = False
+    # Fils (nokker/threads/autotitle.py) : `threads: {auto_title: true}` (défaut VRAI, Lokkal aussi) = titre automatique d'un fil
+    # sans nom après son premier tour, par le fournisseur du tour ; `false` = aucun appel de modèle pour titrer.
+    threads: dict[str, Any] | None = None
     # Vue navigateur en direct (lot V3 « Agent qui montre », docs/BROWSER-LIVE.md, nokker/browserlive/) : événements
     # browser.* sur /v1/events, captures EN MÉMOIRE (URL signée 60 s), passation à l'humain, bulle `browser`. Demande le
     # pool de navigateurs et le bus d'événements. Éteint : aucune route /v1/browser/*, rien ne change.
     browser_live: bool = False
+    # « Prendre la main » (lot C du pool de navigateurs, docs/BROWSER-POOL.md, nokker/browserlive/control.py) : quand le navigateur du
+    # testeur est bloqué (needs_human), le noyau demande l'écran de prise en main au pool, le range dans une bulle `browser_control` et
+    # le Telegram du testeur, puis attend la reprise ≤ 120 s. Demande un pool 0.2+ (POST /sessions/{id}/screen et /wait). Éteint : rien ne change.
+    browser_control: bool = False
     # Navigateur générique de Lokkal (nokker/tools/browser_sites.py) : outils browser_* du locataire interne servis par
     # un enfant dédié de sites-chrome (NOKKER_SITES_BROWSER_URL), id `st_` + 10 [a-z0-9]. Éteint : aucun outil browser_*.
     sites_browser_generic: bool = False
@@ -590,6 +647,10 @@ class NokkerConfig:
     # appel modèle sur le palier `guide_settings.tier` (défaut `small`, sinon Ship). N'active rien. Éteint : aucune
     # route, aucun observateur, rien de vu par le modèle.
     guide: bool = False
+    # Premiers pas (docs/GUIDE.md §10, nokker/first_steps/) : fil permanent épinglé par compte qui aide à tout installer et le fait
+    # pour la personne quand c'est possible ; routes /v1/first-steps*. Propre drapeau, indépendant de `guide`. Éteint : aucune
+    # route, aucun fil créé, rien de vu par le modèle.
+    first_steps: bool = False
     guide_settings: dict[str, Any] | None = None  # tier, max_tokens (400), max_asks_per_day (40)
     # SSO OIDC des équipes (docs/LOKKAL.md §7.24, nokker/sso/) : connexion par le fournisseur d'une organisation,
     # groupes → rôles des projets, « SSO obligatoire ». Demande `team`. Éteint par défaut : aucune route /v1/sso*,
@@ -667,6 +728,11 @@ class NokkerConfig:
     # Bot Telegram de la BÊTA (jamais celui du canari ni celui de l'instance interne) : webhook /v1/telegram/webhook authentifié par
     # `secret_token`, liens d'appairage t.me/<bot>?start=<code>. Vide = canal désactivé.
     telegram_bot_username: str = ""
+    # Fichiers à télécharger proposés par l'agent (docs/FILE-OFFER.md) : `{enabled, bubbles}` ; éteint par défaut. Clé de signature des liens :
+    # variable NOKKER_FILE_LINK_KEY (sans elle, POST /v1/files/{id}/link répond 503 et le reste fonctionne).
+    files: dict[str, Any] | None = None
+    # Nom COURT de la Mini App déclarée chez BotFather (lien t.me/<bot>/<nom>?startapp=<carte>, `telegram_url` des cartes) ; vide : t.me/<bot>?startapp=.
+    telegram_mini_app_short_name: str = ""
     telegram_webhook_secret_env: str = "NOKKER_TELEGRAM_WEBHOOK_SECRET"
     # Base de l'app web (liens des notifications : /approvals/<id>). Vide = pas de notification Telegram des testeurs.
     app_url: str = ""
@@ -693,6 +759,10 @@ class NokkerConfig:
     # quittent pas la Suisse (scope §16).
     admin_candidatures: bool = True
     admin_candidatures_console: str = "admin.nokker.ai"  # console qui porte les candidatures (affichée si désactivé)
+    # Refus de LECTURE des fichiers secrets du dossier de travail (`nokker/tools/read_deny.py` : `.env*`, clés ssh,
+    # `.pem`…) par read_file, search_files, patch, checkpoint_diff et file_offer. Défaut ACTIF partout ; faux = comportement
+    # d'avant le 22.12.2026, avertissement au démarrage. Booléen strict.
+    read_deny_secrets: bool = True
     # Tirage des candidatures depuis nokker-beta-api (front1, routes /internal/* liées à une adresse privée). Vide = pas de
     # tirage. Notification Telegram de chaque nouvelle candidature aux `admin_notify_chat_ids` (bot : ci-dessous).
     beta_pull_url: str = ""
@@ -746,6 +816,29 @@ class NokkerConfig:
     # 1 USD = `billing_usd_chf` CHF. Défaut 0,80 (l'inverse du 1 CHF = 1,25 USD du catalogue Router). Lu dans la config
     # seulement, jamais sur le réseau ; indépendant de `billing_enabled`.
     billing_usd_chf: float = 0.80
+
+    def __post_init__(self) -> None:
+        """Clés de sécurité ABSENTES (`None`) : vrai sans bloc `local` (bêta, noyau : comme avant), FAUX sur Lokkal. Un `config.yaml` gardé par
+        la mise à jour d'une ancienne version n'a pas ces clés : il ne doit rien allumer."""
+        safe = self.local is not None
+        if self.web_external_engines is None:
+            # Lokkal : le choix de l'installeur arrive par NOKKER_WEB_EXTERNAL (compose), jamais par config.yaml (la version précédente refuserait de
+            # démarrer au retour sur une clé inconnue) ; absent ou autre chose que « 1 » : éteint.
+            self.web_external_engines = os.environ.get("NOKKER_WEB_EXTERNAL") == "1" if safe else True
+        if safe and self.web_external_engines:
+            # 9.48.2 : la recherche web par services extérieurs n'est PAS offerte sur Lokkal, quelle que soit la source de la demande (clé vraie de
+            # config.yaml écrite à la main, NOKKER_WEB_EXTERNAL=1 dans .env). Le code des quatre clients reste (mode « oui » : 9.48.3).
+            self.web_external_engines = False
+            logging.getLogger(__name__).warning(
+                WEB_EXTERNAL_UNAVAILABLE["fr" if os.environ.get("LANG", "").lower().startswith("fr") else "en"])
+        if safe and self.sites_browser_generic:
+            # 9.48.2 : le navigateur GÉNÉRIQUE (browser_* sur sites-chrome : il offre aussi taper, remplir, cliquer, envoyer) n'est PAS offert sur Lokkal,
+            # quelle que soit la source de la demande (ancienne config, `true` posé à la main). Les connecteurs de sites ne passent pas par lui.
+            self.sites_browser_generic = False
+            logging.getLogger(__name__).warning(
+                SITES_BROWSER_REMOVED["fr" if os.environ.get("LANG", "").lower().startswith("fr") else "en"])
+        if self.previews_enabled is None:
+            self.previews_enabled = not safe
 
     def images_root(self) -> str:
         """Dossier du magasin d'images : `images_dir`, sinon `<local.state_dir>/images` (Lokkal), sinon vide (aucune)."""
@@ -845,6 +938,28 @@ class NokkerConfig:
     def delegate_tier_entries(self) -> list[tuple[str, str]]:
         """`delegate_tiers` ramené à `[(nom, description)]` (description vide si absente) ; suppose `check_delegate_tiers` passé."""
         return [(e, "") if isinstance(e, str) else (e["name"], e.get("description") or "") for e in self.delegate_tiers]
+
+    def check_memory_calls(self) -> None:
+        """Au démarrage : `memory_calls_per_turn` = entier de 1 à 20 (un booléen n'en est pas un)."""
+        n = self.memory_calls_per_turn
+        if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= 20:
+            raise ValueError("memory_calls_per_turn : entier de 1 à 20")
+
+    def check_model_names(self) -> None:
+        """Au démarrage : `model_names` = `{id: nom}`, clés et valeurs en texte non vide d'une ligne, bornées."""
+        names = self.model_names
+        if not isinstance(names, dict) or len(names) > MODEL_NAMES_MAX:
+            raise ValueError(f"model_names : table {{id: nom}} de {MODEL_NAMES_MAX} entrées au plus")
+        for key, value in names.items():
+            if not isinstance(key, str) or not key.strip() or len(key) > MODEL_NAME_KEY_MAX or "\n" in key:
+                raise ValueError(f"model_names : id de modèle en texte non vide d'une ligne, {MODEL_NAME_KEY_MAX} caractères au plus")
+            if not isinstance(value, str) or not value.strip() or len(value) > MODEL_NAME_MAX or "\n" in value:
+                raise ValueError(f"model_names.{key} : nom en texte non vide d'une ligne, {MODEL_NAME_MAX} caractères au plus")
+
+    def auto_title_enabled(self) -> bool:
+        """`threads.auto_title` : vrai par défaut ; seul un `false` explicite l'éteint."""
+        raw = (self.threads or {}).get("auto_title", True) if isinstance(self.threads, dict) else True
+        return raw is not False
 
     def check_delegate_tiers(self) -> None:
         """Au démarrage : `delegate_tiers` ne porte que des noms de `tiers` existants (chaînes ou `{name, description}`), sans
@@ -1085,7 +1200,8 @@ def load_config(path: str | None = None) -> NokkerConfig:
                          router=None if t.get("router") is None else flag_of(t.get("router"), "router"),
                          send_call_id=flag_of(t.get("send_call_id"), "send_call_id"),
                          action_claims_guard=None if t.get("action_claims_guard") is None
-                         else flag_of(t.get("action_claims_guard"), "action_claims_guard"))
+                         else flag_of(t.get("action_claims_guard"), "action_claims_guard"),
+                         admitted_class=str(t.get("admitted_class") or ""))
         for name, t in (raw.get("tiers") or {}).items()
     } or None
     # `api_keys: []` explicite = AUCUNE clé (bêta OVH), pas une clé par défaut ; absente = défaut.
@@ -1098,6 +1214,8 @@ def load_config(path: str | None = None) -> NokkerConfig:
                        fallback_model=judge_raw.get("fallback_model", ""),
                        hedge_after_s=float(judge_raw.get("hedge_after_s", 8.0))) if judge_raw else None
     kwargs: dict[str, Any] = {k: v for k, v in raw.items() if k not in ("tiers", "api_keys", "judge")}
+    if "ssh_read_lighten" in kwargs:
+        kwargs["ssh_read_lighten"] = flag_of(kwargs["ssh_read_lighten"], "ssh_read_lighten")
     if tiers:
         kwargs["tiers"] = tiers
     if api_keys is not None:
@@ -1105,11 +1223,20 @@ def load_config(path: str | None = None) -> NokkerConfig:
     if judge:
         kwargs["judge"] = judge
         kwargs["judge_explicit"] = True
+    if "read_deny_secrets" in kwargs and not isinstance(kwargs["read_deny_secrets"], bool):
+        raise ValueError(f"read_deny_secrets : booléen attendu (true ou false), reçu {kwargs['read_deny_secrets']!r}")
     cfg = NokkerConfig(**kwargs)
     cfg.check_delegate_tiers()
+    cfg.check_model_names()
+    from nokker.core.data_class import DataClassPolicy
+
+    DataClassPolicy.from_config(cfg.data_class, cfg.tiers)  # config invalide : ValueError au chargement (démarrage)
     from nokker.providers.sokkan import set_client_tag
 
     set_client_tag(client_tag_of(cfg.route))  # invalide : ValueError au chargement (démarrage)
+    from nokker.tools.read_deny import configure as read_deny_configure
+
+    read_deny_configure(cfg.read_deny_secrets)  # faux : avertissement au journal
     return cfg
 
 

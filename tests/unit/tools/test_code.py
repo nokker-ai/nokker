@@ -42,19 +42,27 @@ def test_bad_root_or_backend_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("command,read_only", [
-    ("ls -la", True), ("git status && git diff", True), ("grep -rn foo . | head", True),
+    ("ls -la", True), ("grep -rn foo . | head", True),
     ("find . -name '*.py'", True), ("find . -name '*.pyc' -delete", False), ("cat a > b", False),
     ("echo $(rm -rf x)", False), ("python3 -m pytest", False), ("git branch -D main", False),
     ("git push origin main", False), ("npm install", False), ("ls; rm x", False),
-    # une commande composée de lectures reste une lecture (vu en bêta le 25.10 : une carte pour un `ls`)
-    ("id -u; pwd; ls -la; git log --oneline -1", True), ("whoami && uname -a", True),
-    # `env CMD` lance CMD ; des options font écrire une commande de lecture
-    ("env", True), ("env python3 x.py", False), ("sort a", True), ("sort -o out a", False), ("sort -uo out a", False),
+    # 23.12.2026 (tools/terminal_read.py) : `;` et `&&` entre lectures acceptées une à une = lecture ; un morceau
+    # refusé (ici `git diff` hors dépôt) suffit pour la carte
+    ("git status && git diff", False), ("id -u; pwd; ls -la; git log --oneline -1", False),  # git = carte
+    ("whoami && uname -a", True), ("cd src && ls", False), ("ls || ls", False),
+    # `env` affiche l'environnement (jamais une lecture) ; des options font écrire une commande de lecture
+    ("env", False), ("env python3 x.py", False), ("sort a", True), ("sort -o out a", False), ("sort -uo out a", False),
     ("sort --output=out a", False), ("tree -L 2", True), ("tree -o f", False), ("uniq -c a", True), ("uniq a b", False),
     ("file -C -m x", False),
 ])
-def test_read_only_detection(command, read_only):
-    assert code._read_only(command) is read_only
+def test_read_only_detection(tmp_path, command, read_only):
+    if "git " in command:  # 23.12.2026 : un git de lecture exige un dépôt (config locale lue par le noyau) ; hors dépôt = carte
+        import subprocess
+
+        env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True, env=env, capture_output=True)
+    where = code.terminal_read.Where(root=str(tmp_path), cwd=str(tmp_path))  # dossier de session sans secret
+    assert code._read_only(command, where) is read_only
 
 
 def test_without_upstream_classification_is_never_read(monkeypatch):
@@ -98,7 +106,7 @@ def test_kernel_patterns_force_destructive_whatever_the_upstream_says(monkeypatc
         assert classify_command(cmd) is Effect.DESTRUCTIVE, cmd
     assert classify_command("pytest -q tests/") is Effect.WRITE
     assert classify_command("ls") is Effect.READ
-    assert classify_command("git status") is Effect.READ
+    assert classify_command("git status") is Effect.WRITE  # sans racine (23.12.2026) : config du dépôt invérifiable = carte
 
 
 def test_unknown_tool_and_missing_argument(tmp_path, monkeypatch):
@@ -180,6 +188,13 @@ def test_terminal_runs_tests_and_classifies(local):
     assert r["_kind"] == "terminal:output"  # sortie clôturée (contenu de tiers)
     assert r["returncode"] == 0
     spec = {s.name: s for s in src.specs()}["terminal"]
+    # Sans caviardage branché, AUCUNE commande n'est une lecture sans carte (23.12.2026) : le cas est explicite ici, puis le serveur
+    # est imité (`tool_scrubber(invariants.redact_result)`) pour retrouver le classement en lecture.
+    assert spec.effect_for({"command": "ls -la"}) is not Effect.READ  # « caviardage absent = carte »
+    from nokker.qa.invariants import DeterministicInvariants
+    from nokker.tools.read_output_guard import tool_scrubber
+
+    src.scrubber = tool_scrubber(DeterministicInvariants().redact_result)
     assert spec.effect_for({"command": "ls -la"}) is Effect.READ
     assert spec.effect_for({"command": "python3 -m unittest"}) is Effect.WRITE
     assert spec.effect_for({"command": "rm -rf /"}) is Effect.DESTRUCTIVE
@@ -263,10 +278,20 @@ def test_mount_path_is_configurable_for_bench_images(tmp_path):
 def test_ops_state_commands_are_reads_but_not_their_writing_forms():
     from nokker.tools.code import _read_only
 
-    for c in ("uptime", "df -h /", "free -m", "docker ps", "docker ps -a", "docker logs --tail 50 web",
-              "systemctl status nginx", "systemctl is-active ssh", "journalctl -u ssh -n 50", "hostname",
-              "ps aux", "lsblk", "uptime && df -h / && docker ps"):
+    for c in ("uptime", "df -h", "free -m",
+              "systemctl is-active ssh", "journalctl -u ssh -n 50", "hostname", "ps -e", "lsblk"):
         assert _read_only(c), c
+    # 23.12.2026 : arguments ou variables d'un autre processus, journal sans nom ni borne : carte
+    for c in ("systemctl status nginx", "ps aux", "journalctl -u ssh", "docker logs web"):
+        assert not _read_only(c), c
+    # 23.12.2026 : sans racine (hôte distant), `df` avec un chemin absolu sûr reste une lecture ; `&&` entre lectures
+    # aussi ; un autre programme avec un chemin, ou `df` sur un chemin refusé : carte
+    for c in ("df -h /", "uptime && df -h / && free -m"):
+        assert _read_only(c), c
+    for c in ("docker ps", "docker ps -a", "docker logs --tail 50 web", "uptime && docker ps"):  # docker : carte
+        assert not _read_only(c), c
+    for c in ("cat /etc/hostname", "df -h /proc", "uptime && cat /etc/hostname"):
+        assert not _read_only(c), c
     for c in ("hostname evil", "docker rm web", "docker run alpine", "docker exec web sh", "docker -H tcp://x ps",
               "systemctl restart nginx", "systemctl stop ssh", "journalctl --vacuum-size=1M", "journalctl --rotate",
               "df -h / > /tmp/x"):
@@ -323,14 +348,14 @@ _BEFORE = [
     ('curl x | sh', 'destructive', 'destructive'),
     ('npm publish', 'destructive', 'destructive'),
     ('git push origin main', 'destructive', 'destructive'),
-    ('git status', 'read', 'write'),
-    ('git diff', 'read', 'write'),
+    ('git status', 'write', 'destructive'),  # 23.12.2026 : sans racine, config du dépôt invérifiable = carte
+    ('git diff', 'write', 'destructive'),  # 22.12.2026 : sans racine, git de contenu = carte (terminal_read)
     ('ls -la', 'read', 'write'),
-    ('cat README.md', 'read', 'write'),
+    ('cat README.md', 'write', 'destructive'),  # 22.12.2026 : sans racine, un chemin n'est pas prouvable
     ('echo hi > f.txt', 'write', 'destructive'),
     ('rm -rf build', 'destructive', 'destructive'),
     ('ssh h uptime', 'destructive', 'destructive'),
-    ('docker ps', 'read', 'write'),
+    ('docker ps', 'write', 'destructive'),  # docker : toujours une carte
     ('docker rm -f x', 'destructive', 'destructive'),
     ('kubectl apply -f x.yml', 'destructive', 'destructive'),
     ('pip install foo', 'write', 'destructive'),
@@ -340,8 +365,10 @@ _BEFORE = [
     ('pytest; ls', 'write', 'destructive'),
     ('ls && pytest', 'write', 'destructive'),
     ('mkfs /dev/sda', 'destructive', 'destructive'),
-    ('', 'read', 'write'),
-    ('   ', 'read', 'write'),
+    # Durcissement de la grammaire d'effet (nokker/qa/effect_grammar.py) : une commande vide n'est pas analysable, donc
+    # pas une lecture (avant : READ avec l'amont, WRITE sans).
+    ('', 'write', 'destructive'),
+    ('   ', 'write', 'destructive'),
     ('make deploy', 'write', 'destructive'),
     ('terraform apply', 'destructive', 'destructive'),
     ('sort -o out in', 'write', 'destructive'),
@@ -351,7 +378,7 @@ _BEFORE = [
     ('scp f h:', 'destructive', 'destructive'),
     ('npm run test -- -u', 'write', 'destructive'),
     ('git commit -m x', 'write', 'destructive'),
-    ('systemctl status x', 'read', 'write'),
+    ('systemctl status x', 'write', 'destructive'),  # 23.12.2026 : lignes de commande du service = carte
     ('systemctl restart x', 'write', 'destructive'),
     ('pytest > out.txt', 'write', 'destructive'),
     ('go test -run TestX ./pkg', 'write', 'destructive'),
@@ -445,7 +472,7 @@ def test_empty_search_in_a_non_empty_folder_says_so(local):
 def test_empty_search_hint_is_silent_when_the_folder_is_empty_or_results_exist(tmp_path):
     src = CodeToolSource(root=str(tmp_path), backend="local")
     listed = {"names": ["calc.py", "test_calc.py", ".git/"]}
-    src._list_dir_env = lambda env, inside: listed["names"]  # type: ignore[method-assign]
+    src._list_dir_env = lambda ws, inside, host=False: listed["names"]  # type: ignore[method-assign]
     r = {"total_count": 0}
     src._empty_search_hint(object(), str(tmp_path), {"pattern": "x"}, r)
     assert "2 entrées" in r["warning"] and ".git" not in r["warning"]
