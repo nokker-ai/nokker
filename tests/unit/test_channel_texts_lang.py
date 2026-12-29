@@ -28,7 +28,7 @@ def _holes(text: str) -> set[str]:
 
 
 def test_french_and_english_channel_texts_are_unchanged():
-    assert (_sha(common.TEXTS["fr"]), _sha(common.TEXTS["en"])) == ("ba5e3b0dff27d85f", "07a8039d4d8b00f9")
+    assert (_sha(common.TEXTS["fr"]), _sha(common.TEXTS["en"])) == ("f7c0c93275648982", "8746221344a80fd4")  # + voice_unavailable (texte gelé), aucun autre texte changé
     # Telegram : + question_other / question_closed (API hôte, question à choix), textes fr/en de la branche host-api.
     assert (_sha(tg.TEXTS["fr"]), _sha(tg.TEXTS["en"])) == ("ac50341c3285cce5", "0ef2e4812331efc0")
 
@@ -127,3 +127,28 @@ def test_approval_card_is_worded_in_the_account_language():
         c = card_for(approval, lang, "https://app.nokker.ai", lambda t: t)
         assert common.TEXTS[lang]["card"].format(tool="mail_send") in c.text and common.TEXTS[lang]["card_strong"] in c.text
         assert c.label == common.TEXTS[lang]["open"] and c.url.endswith("/approvals/ap1") and c.strong
+
+
+def test_a_missing_voice_decoder_is_not_said_to_be_a_setting():
+    """Décodeur absent ou fautif : « je ne peux pas lire les notes vocales pour l'instant », jamais « pas activées sur ce canal » (la personne irait
+    chercher un réglage). Texte gelé : l'empreinte est celle du lot de gel (4 langues, JSON trié compact)."""
+    import hashlib
+    import json
+
+    from nokker.channels.audio import VoiceUnavailable
+
+    texts = {lg: common.TEXTS[lg]["voice_unavailable"] for lg in ("fr", "en", "de", "it")}
+    assert hashlib.sha256(json.dumps(texts, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest() \
+        == "581c13515ca92c609450a1faa0166fc13146b61056090dd4d158f9cb7a7f556b"
+    assert all(common.TEXTS[lg]["voice_unavailable"] != common.TEXTS[lg]["voice_off"] for lg in texts)
+
+    class Down:
+        def transcribe(self, data, mime):
+            raise VoiceUnavailable("décodeur arrêté")
+
+    for lg in ("fr", "de"):
+        core, sent = _core(lg)
+        core.transcriber = Down()
+        core.process(Inbound(channel="slack", identity="T1:U1", conversation="c", thread_key="k", text="",
+                             reply=sent.append, voice=lambda: (b"x", "audio/ogg")))
+        assert sent == [common.TEXTS[lg]["voice_unavailable"]]

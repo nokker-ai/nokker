@@ -44,7 +44,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
     thread_id = args.thread or f"cli-{uuid.uuid4().hex[:8]}"
     # Pas de repli par défaut (sécurité, cf. api/server.py) : sans --sender explicite, aucune identité
     # de confiance -> aucun GO possible sur une action à effet pendant ce tour local.
-    turn = kernel.run_turn(TurnInput(thread_id=thread_id, user_text=args.message, channel="cli",
+    turn = kernel.run_turn(TurnInput(relayed=False, thread_id=thread_id, user_text=args.message, channel="cli",
                                      sender=args.sender))  # locataire : `main` (--tenant)
     if turn.error:
         print(f"[erreur: {turn.error}]", file=sys.stderr)
@@ -165,7 +165,7 @@ def _cmd_code(args: argparse.Namespace) -> int:
         install(kernel, project_memory)
         project_memory.open_session(thread_id, args.workspace, args.workspace)
     try:
-        turn = kernel.run_turn(TurnInput(thread_id=thread_id, user_text=task, channel="cli", sender=args.sender))
+        turn = kernel.run_turn(TurnInput(relayed=False, thread_id=thread_id, user_text=task, channel="cli", sender=args.sender))
     finally:
         source.close()
         if project_memory is not None:

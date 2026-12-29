@@ -148,6 +148,16 @@ def title_size(a: Approval, scrub: Callable[[str], str]) -> tuple[int, bool]:
     return n, n > MAX_TITLE
 
 
+def unreadable_remotely(a: Approval, scrub: Callable[[str], str]) -> bool:
+    """Carte ssh dont le texte entier (hôte, commande, chemins) dépasse ce que la face affiche ou ce que nokker.ai garde du motif : elle n'est
+    pas déposée (ni décidée depuis le téléphone), la décision reste sur la machine où le texte s'affiche en entier."""
+    from nokker.approvals.target import decide_on_computer
+
+    if decide_on_computer(a.tool_name, a.arguments):
+        return True
+    return a.tool_name in ("ssh_run", "ssh_copy") and len(scrub(a.reason or "")) > MAX_REASON
+
+
 @dataclass
 class RemoteApprovals:
     base_url: str  # https://app.nokker.ai
@@ -291,6 +301,8 @@ class RemoteApprovals:
                     # carte « à payer » own_card (docs/PAY-AGENT.md §11) : elle se signe avec la passkey LOCALE,
                     # jamais chez nokker.ai — elle n'est donc pas déposée
                     continue
+                if unreadable_remotely(a, self.scrub):
+                    continue  # une commande ou un chemin ssh qui ne tient pas en entier dans la carte déposée : décidée ici, jamais coupée là-bas
                 if self._deposit(token, a):
                     deposited += 1
             with self._lock:
@@ -563,4 +575,4 @@ class RemoteApprovals:
                       public_key_spki=spki, status=str(d.get("status") or ""), approved_via="nokker.ai")
 
 
-__all__ = ["RemoteApprovals", "card_title", "display_arguments", "parse_relay_ttl"]
+__all__ = ["RemoteApprovals", "unreadable_remotely", "card_title", "display_arguments", "parse_relay_ttl"]

@@ -19,3 +19,10 @@ SCRIPT = ROOT / "deploy" / "lokkal" / "tests" / "i18n.sh"
 def test_lokkal_scripts_i18n():
     r = subprocess.run(["sh", str(SCRIPT)], capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="sh absent")
+def test_lokkal_install_signature():
+    """Signature du paquet : bonne, fausse ou clés publiques introuvables (403) sont trois cas différents."""
+    r = subprocess.run(["sh", str(SCRIPT.with_name("signature.sh"))], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr

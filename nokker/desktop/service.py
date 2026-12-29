@@ -236,7 +236,7 @@ class DesktopService:
         self._retire_stale_cards()
         from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
 
-        turn = Turn(thread_id="desktop-enroll", index=0, input=InputCheck(text=""), channel="kernel", sender="local")
+        turn = Turn(relayed=False, thread_id="desktop-enroll", index=0, input=InputCheck(text=""), channel="kernel", sender="local")
         # `card` (posé par le noyau, jamais par le modèle) : la phrase d'en-tête en anglais, et sous macOS le consentement en anglais
         args = {"name": name, "mode": mode, "key_fingerprint": fp, **({"platform": platform} if platform != "linux" else {}),
                 "card": {"note_en": TM.ENROLL_NOTE_EN, **({"notice_en": TM.CONSENT_EN} if platform == "macos" else {})}}

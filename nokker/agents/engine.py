@@ -560,7 +560,7 @@ class AgentEngine:
         with self._thread_lock(run.thread_id or ""), secrets_scope(a.secrets):
             resolve = getattr(rk, "resolve_lang", None)  # langue résolue à la soumission : compte, puis fil, puis fr
             lang = resolve(run.thread_id or "", a.created_by) if resolve is not None else None
-            return rk.run_turn(TurnInput(thread_id=run.thread_id or "", user_text=text, channel=AGENT_CHANNEL,
+            return rk.run_turn(TurnInput(relayed=None, thread_id=run.thread_id or "", user_text=text, channel=AGENT_CHANNEL,
                                          sender=a.created_by, lang=lang))
 
     def _after_turn(self, run_id: str, turn: Turn) -> None:
@@ -849,7 +849,7 @@ class AgentEngine:
 
             raise EngineUnavailable("approbations fortes non configurées : une règle d'écriture ne s'arme pas")
         tenant = current_tenant_or_none() or self.tenant_of(a)
-        turn = Turn(thread_id=scoped_thread_id(tenant, f"crew-{a.id}"), index=0, input=InputCheck(text=""),
+        turn = Turn(relayed=None, thread_id=scoped_thread_id(tenant, f"crew-{a.id}"), index=0, input=InputCheck(text=""),
                     channel=AGENT_CHANNEL, sender=by)
         call = ToolCall(id=f"arm-{a.id}-{fingerprint[:12]}", name=ARM_TOOL,
                         arguments={"agent_id": a.id, "agent": a.name, "rules": list(writes),

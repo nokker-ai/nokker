@@ -91,6 +91,7 @@ class ToolContext:
     turn_index: int
     channel: str
     sender: str | None = None
+    relayed: bool | None = None  # origine du tour (`nokker.qa.origin`) : à transmettre à tout tour qu'un outil engendre
     # Carte approuvée qui a déclenché CET appel (posée par `approvals/executor.py`), None sinon : un connecteur relayé
     # (lot X20) en envoie la preuve à nokker.ai.
     approval_id: str | None = None

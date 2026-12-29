@@ -141,7 +141,7 @@ def api_tools(cluster, fake_upstream):
     calls: list = []
     answer: dict = {"out": None}
 
-    def direct_call(thread_id, name, arguments, sender=None):
+    def direct_call(thread_id, name, arguments, sender=None, relayed=False):
         calls.append((thread_id, name, arguments, sender))
         return answer["out"] or ToolResult(call_id="c", name=name, content="[]")
 

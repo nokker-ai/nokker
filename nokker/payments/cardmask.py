@@ -37,7 +37,9 @@ VALUE_MASK = "••••"
 # 12 à 19 chiffres, un espace ou un tiret permis entre deux chiffres ; pas collé à un autre chiffre. Le premier
 # chiffre est celui d'un réseau de cartes (2 Mastercard, 3 Amex/JCB/Diners, 4 Visa, 5 Mastercard/Maestro, 6
 # Discover/UnionPay/Maestro) : un horodatage en millisecondes (1…) ou un identifiant en 7, 8, 9 reste lisible.
-_RUN = re.compile(r"(?<![\d])[2-6](?:[ \-]?\d){11,18}(?![\d])")
+_RUN = re.compile(r"(?<![\d])[2-6](?:[ \-\u00a0]?\d){11,18}(?![\d])")  # + l'espace insécable
+# Numéro écrit avec des POINTS entre des groupes de 3 à 6 chiffres (`4242.4242.4242.4242`) : même reconnaissance que le refus (`detect.is_card_number`).
+_RUN_DOT = re.compile(r"(?<![\d.])[2-6]\d{2,5}(?:\.\d{3,6}){2,4}(?![\d]|\.\d)")
 # Tête d'IBAN juste avant la suite : deux MAJUSCULES collées (`CH93…` : la suite part de « 93 »), ou suivies des deux
 # chiffres de contrôle et d'une espace (`CH93 0076…`). « ma carte 4242… » n'en est pas une.
 _IBAN_HEAD = re.compile(r"(?:^|[^A-Za-z])[A-Z]{2}(?:\d{2} ?)?$")
@@ -102,15 +104,28 @@ def _mask_run(text: str) -> tuple[str, int]:
         nonlocal n
         if spans and inside(spans, m.start(), m.end()):
             return m.group(0)  # chiffres d'un nombre décimal ou scientifique (`0.30000000000000004`) : pas une carte
-        if _IBAN_HEAD.search(text[max(0, m.start() - 6):m.start()]):
+        from nokker.payments.detect import inside_valid_iban
+
+        if inside_valid_iban(text, m.start(), m.end()):  # même reconnaissance de l'IBAN que le refus : clé mod 97 juste
             return m.group(0)
         digits = re.sub(r"\D", "", m.group(0))
-        if not (12 <= len(digits) <= 19 and _luhn(digits)):
+        from nokker.payments.detect import is_card_number
+
+        if not is_card_number(digits):  # la MÊME reconnaissance que le refus : préfixe et longueur d'un réseau réel, clé de Luhn
             return m.group(0)
         n += 1
         return re.sub(r"\d", MASK_CHAR, m.group(0))
 
-    return _RUN.sub(repl, text), n
+    text = _RUN.sub(repl, text)
+    text = _RUN_DOT.sub(repl, text)
+    from nokker.payments.detect import card_shape_spans
+
+    for a, b in reversed(card_shape_spans(text)):  # séries de groupes de la forme d'une carte, jugées seules (la date ou le numéro voisin ne s'y colle pas)
+        masked = re.sub(r"\d", MASK_CHAR, text[a:b])
+        if masked != text[a:b]:
+            text = text[:a] + masked + text[b:]
+            n += 1
+    return text, n
 
 
 # Ligne d'instantané : `- textbox "Card number" [ref=e12]: 4242 4242…`, ou `… value="12/30"`.

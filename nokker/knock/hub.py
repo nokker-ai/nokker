@@ -81,7 +81,7 @@ class KernelVoice:
 
         def think() -> str | None:
             with tenant_scope(tenant_of_thread(room.thread_id)):
-                turn = self.kernel.run_turn(TurnInput(thread_id=room.thread_id, user_text=text, channel="voice",
+                turn = self.kernel.run_turn(TurnInput(relayed=False, thread_id=room.thread_id, user_text=text, channel="voice",
                                                       sender=room.sender))
             return (getattr(turn, "reply", "") or "").strip() or None
 
@@ -102,7 +102,7 @@ class KernelVoice:
         from nokker.core.turn import TurnInput
 
         with tenant_scope(tenant_of_thread(room.thread_id)):
-            turn = self.kernel.run_turn(TurnInput(thread_id=room.thread_id, user_text=session_block(kind, room.label),
+            turn = self.kernel.run_turn(TurnInput(relayed=False, thread_id=room.thread_id, user_text=session_block(kind, room.label),
                                                   channel="voice", sender=room.sender))
         reply = (getattr(turn, "reply", "") or "").strip()
         if reply:

@@ -868,7 +868,7 @@ class BubbleHub:
         self._emit_bubble("bubble.updated", b, old_audience)
         return b
 
-    def action(self, bubble_id: str, user: str | None, action_id: str) -> dict[str, Any]:
+    def action(self, bubble_id: str, user: str | None, action_id: str, relayed: bool | None = None) -> dict[str, Any]:
         b = self._writable(bubble_id, user)
         if b.kind == "notify":
             # Fermée à la première action (§4) ; `goto` est implicite, le client navigue lui-même.
@@ -957,7 +957,7 @@ class BubbleHub:
                 self.update_from_kernel(b.id, state=state, status=state.get("bubble_status"))
             return {"screen": {k: v for k, v in state.items() if k != "html"}}
         if b.kind == "pointer":
-            return self._pointer_action(b, user, action_id)
+            return self._pointer_action(b, user, action_id, relayed)
         if b.kind == "agent_draft":
             # Seule action : `activate` (§9.4) — crée l'agent (Crew), ferme la bulle, publie `agent.created`. Pas de
             # carte ici : armer une règle d'écriture reste un geste à part, avec la carte forte (§9.5).
@@ -986,7 +986,7 @@ class BubbleHub:
             raise BubbleNotFound(f"action inconnue : {action_id}")
         # Jamais en direct : l'action devient un tour du fil, soumis aux portes et aux approbations.
         text, meta = self._action_text(b, action, action_id)
-        self._run_background_turn(b.thread_id, text, user, attached=meta)
+        self._run_background_turn(b.thread_id, text, user, attached=meta, relayed=relayed)
         return {"accepted": True, "thread_id": b.thread_id}
 
     @staticmethod
@@ -998,7 +998,7 @@ class BubbleHub:
         return (f"[Action « {label} » demandée sur la bulle]",
                 f"[Bulle « {b.title} » ({b.id})]")
 
-    def _pointer_action(self, b: Bubble, user: str | None, action_id: str) -> dict[str, Any]:
+    def _pointer_action(self, b: Bubble, user: str | None, action_id: str, relayed: bool | None = None) -> dict[str, Any]:
         """Réponse de la personne à un repère (docs/SHOW-ME.md §3) : « Fait » ou « Je ne trouve pas ». Membre du fil en
         écriture seulement (`_writable`, appelé par `action`) ; la réponse devient un tour du fil, comme toute action de
         bulle, et Nina pose l'étape suivante. « Fait » sur la dernière étape annoncée ferme la bulle."""
@@ -1014,7 +1014,7 @@ class BubbleHub:
         else:
             self.update_from_kernel(b.id, state={"waiting": True, "answer": action_id})
         text, meta = self._action_text(b, action, action_id)
-        self._run_background_turn(b.thread_id, text, user, attached=meta)
+        self._run_background_turn(b.thread_id, text, user, attached=meta, relayed=relayed)
         return {"accepted": True, "thread_id": b.thread_id, "closed": last}
 
     def _desktop_step_action(self, b: Bubble, user: str | None, action_id: str) -> dict[str, Any]:
@@ -1112,7 +1112,7 @@ class BubbleHub:
     # ─────────────────────────────── sessions qui se parlent ───────────────────────────────
 
     def send_message(self, from_thread: str, to_thread: str, text: str, *, ask: bool = False,
-                     sender: str | None, allow_ask: bool = True) -> dict[str, Any]:
+                     sender: str | None, allow_ask: bool = True, relayed: bool | None = None) -> dict[str, Any]:
         src = self.require_member(from_thread, sender)
         dest = self.require_member(to_thread, sender)
         if src.id == dest.id:
@@ -1125,7 +1125,7 @@ class BubbleHub:
         # `ask` : le bloc est l'ENTRÉE du tour lancé dans `dest` — pas aussi dans sa boîte (doublon).
         self._deliver(src, dest, block, text, from_inbox=ask)
         if ask:
-            self._run_background_turn(dest.id, block, sender, reply_to=src.id)
+            self._run_background_turn(dest.id, block, sender, reply_to=src.id, relayed=relayed)
         return {"delivered": True, "ask": ask}
 
     def _deliver(self, src: Thread, dest: Thread, block: str, text: str, *, from_inbox: bool = False) -> None:
@@ -1146,7 +1146,7 @@ class BubbleHub:
         return b
 
     def _run_background_turn(self, thread_id: str, text: str, sender: str | None, *,
-                             reply_to: str | None = None, attached: str = "") -> None:
+                             reply_to: str | None = None, attached: str = "", relayed: bool | None = None) -> None:
         """Tour en tâche de fond dans `thread_id` (canal `session`) ; si `reply_to`, la réponse revient à ce
         fil comme un message de session. Un tour lancé ainsi ne peut pas relancer `ask` (pas de ping-pong)."""
         kernel = self.kernel
@@ -1156,7 +1156,7 @@ class BubbleHub:
         def run() -> None:
             try:
                 with self.thread_lock(thread_id):
-                    turn = kernel.run_turn(TurnInput(thread_id=thread_id, user_text=text, channel=SESSION_CHANNEL,
+                    turn = kernel.run_turn(TurnInput(relayed=relayed, thread_id=thread_id, user_text=text, channel=SESSION_CHANNEL,
                                                      sender=sender, attached=attached))
                 if reply_to:
                     dest = self.threads.get(reply_to)

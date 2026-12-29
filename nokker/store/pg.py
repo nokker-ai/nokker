@@ -20,6 +20,7 @@ from typing import Any
 import psycopg
 from psycopg.types.json import Jsonb
 
+from nokker.qa import origin
 from nokker.core.turn import (
     Decision,
     Gate,
@@ -150,6 +151,8 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
         "error": turn.error, "injected": list(turn.injected), "head": turn.head,
         "images": [i.to_dict() for i in turn.images],  # références seules (X7), jamais les octets
     }
+    if turn.relayed is not False:  # origine « venu du web » (ou inconnue) : absente des tours locaux et des tours d'avant
+        out["relayed"] = True
     if turn.texts:  # pièces texte de l'appareil (P9), absentes des tours d'avant
         out["texts"] = [dict(t) for t in turn.texts]
     if turn.at:  # instant du tour (absent des tours d'avant)
@@ -162,7 +165,7 @@ def turn_to_dict(turn: Turn) -> dict[str, Any]:
 def turn_from_dict(d: dict[str, Any]) -> Turn:
     return Turn(
         thread_id=d["thread_id"], index=d["index"], input=_dec_input(d["input"]),
-        channel=d.get("channel", "api"), sender=d.get("sender"), reply=d.get("reply", ""),
+        channel=d.get("channel", "api"), relayed=origin.from_storage(d), sender=d.get("sender"), reply=d.get("reply", ""),
         messages=[_dec_message(m) for m in d.get("messages", [])],
         calls=[_dec_call(c) for c in d.get("calls", [])],
         verdicts=[_dec_verdict(v) for v in d.get("verdicts", [])],

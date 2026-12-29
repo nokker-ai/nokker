@@ -7,7 +7,7 @@ import json
 import pytest
 
 from nokker.core.ports import ToolSpec
-from nokker.core.turn import Decision, Effect, Gate, ToolCall, Verdict
+from nokker.core.turn import Decision, Effect, Gate, InputCheck, ToolCall, Turn, Verdict
 from nokker.qa.permissions import LocalPermissions, Mode, PermissionGates, Rule
 
 
@@ -90,18 +90,21 @@ class Inner:
         return []
 
 
+LOCAL = Turn(thread_id="t", index=0, input=InputCheck(text=""), channel="api", relayed=False)  # un tour sans origine est traité comme venu du web
+
+
 def test_gates_skip_the_judge_on_covered_calls_and_keep_invariants():
     inner = Inner()
     gates = PermissionGates(inner=inner, permissions=LocalPermissions(mode=Mode.AUTO))
-    v = gates.action(call("patch", path="a.py"), ToolSpec("patch", "p", {}, Effect.WRITE), None)
+    v = gates.action(call("patch", path="a.py"), ToolSpec("patch", "p", {}, Effect.WRITE), LOCAL)
     assert [x.decision for x in v] == [Decision.ALLOW] and inner.judged == []  # pas de juge
-    v = gates.action(call("terminal", command="rm -rf build"), ToolSpec("terminal", "t", {}, Effect.DESTRUCTIVE), None)
+    v = gates.action(call("terminal", command="rm -rf build"), ToolSpec("terminal", "t", {}, Effect.DESTRUCTIVE), LOCAL)
     assert v[0].decision is Decision.HITL and inner.judged == ["terminal"]  # le destructif suit les portes du noyau
     bulk = PermissionGates(inner=inner, permissions=LocalPermissions(mode=Mode.AUTO, allow=[Rule.parse("mailer")]))
-    v = bulk.action(call("mailer"), ToolSpec("mailer", "m", {}, Effect.SEND_BULK), None)
+    v = bulk.action(call("mailer"), ToolSpec("mailer", "m", {}, Effect.SEND_BULK), LOCAL)
     assert v[0].decision is Decision.DENY  # une règle allow n'ouvre pas l'envoi de masse
     plan = PermissionGates(inner=inner, permissions=LocalPermissions(mode=Mode.PLAN))
-    v = plan.action(call("patch", path="a.py"), ToolSpec("patch", "p", {}, Effect.WRITE), None)
+    v = plan.action(call("patch", path="a.py"), ToolSpec("patch", "p", {}, Effect.WRITE), LOCAL)
     assert v[0].decision is Decision.DENY and v[0].rule == "permissions:plan"
 
 

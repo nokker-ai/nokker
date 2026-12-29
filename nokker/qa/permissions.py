@@ -35,7 +35,8 @@ from typing import Any
 
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolSpec, call_effect
-from nokker.core.turn import RELAY_CHANNEL, Decision, Effect, Gate, ToolCall, Turn, Verdict
+from nokker.qa.origin import is_relayed
+from nokker.core.turn import Decision, Effect, Gate, ToolCall, Turn, Verdict
 
 # accept_edits : écritures permises sans carte. checkpoint_create n'écrit que dans le dépôt fantôme des points de retour.
 FILE_EDIT_TOOLS = frozenset({"write_file", "patch", "checkpoint_create"})
@@ -442,7 +443,7 @@ class PermissionGates:
         # Le mode DU FIL (celui que `PUT …/sessions/{fil}/mode` a posé, dépôt compris), pas le mode de base : l'étiquette
         # de règle (`permissions:<mode>`) décide aussi de l'éligibilité au relecteur automatique et aux suggestions.
         rule_name = f"permissions:{self.permissions.mode_for(getattr(turn, 'thread_id', None)).value}"
-        for floor in (self._browser_floor, *self.floors):
+        for floor in (self._card_like_floor, self._browser_floor, *self.floors):
             imposed = floor(call, spec, turn)
             if imposed is None:
                 continue
@@ -451,6 +452,11 @@ class PermissionGates:
                 if decision is Decision.DENY:
                     return [Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1,
                                     rule=rule_name, reason=why, subject=call.id, code=code)]
+                # Une carte imposée ne remplace pas les refus qui passent avant elle (numéro de carte bancaire, champ de paiement, envoi de masse) :
+                # le refus l'emporte sur la carte.
+                v1 = self.inner.invariants.check_action(call, spec, turn)
+                if v1.decision is Decision.DENY:
+                    return [v1]
             elif imposed.decision is Decision.ALLOW:
                 # Un plancher qui DISPENSE de la carte (session de diagnostic en lecture seule, nokker/tools/ssh.py) n'est
                 # jamais plus permissif que le chemin normal sur ce qui restreint : une règle `deny`, le mode plan, une
@@ -489,7 +495,7 @@ class PermissionGates:
                 return [v1]
             return [Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=LOCAL_STRONG_RULE,
                             reason=mt.pick(mt.PERM_LOCAL_STRONG), subject=call.id, strength="strong", code=LOCAL_CONNECTOR_STRONG)]
-        if getattr(turn, "channel", None) == RELAY_CHANNEL and decision is not Decision.DENY \
+        if is_relayed(turn) and decision is not Decision.DENY \
                 and effect in (Effect.DESTRUCTIVE, Effect.SEND_EXTERNAL, Effect.SPEND):
             # Tour venu du web (relais `<nom>.nokker.app`, X10) : ni le mode (auto, accept_edits), ni une règle allow,
             # ni un GO écrit ne dispensent de la carte FORTE, qui part au téléphone. Seuls deny et plan refusent encore.
@@ -522,18 +528,42 @@ class PermissionGates:
                         reason=why, subject=call.id, strength=strength,
                         code=code if decision in (Decision.DENY, Decision.HITL) else None)]
 
+    def _card_like_floor(self, call: ToolCall, spec: ToolSpec | None, turn: Turn) -> Verdict | None:
+        """Un argument qui ressemble à un numéro de carte bancaire (préfixe et longueur d'un réseau réel, clé de Luhn) dans un outil d'un serveur connecté
+        qui n'est pas une saisie de navigateur (celle-là est REFUSÉE par les invariants) : carte FORTE, avant le mode et avant toute règle `allow` ou « toujours ».
+        Ni la carte, ni le texte rendu au modèle, ni les journaux ne portent le numéro."""
+        from nokker.qa.invariants import TYPING_GESTURES, _has_pan
+        from nokker.tools import url_guard
+
+        source = str(getattr(spec, "source", "") or "")
+        if not source.startswith("mcp:") or not _has_pan(call.arguments):
+            return None
+        if url_guard.browser_gesture(call.name, source) in TYPING_GESTURES:
+            return None
+        logging.getLogger("nokker.qa.permissions").info("carte forte : un argument de %s ressemble à un numéro de carte", call.name)
+        from nokker.qa.invariants import pan_last4
+
+        def shown(text: str) -> str:
+            return "".join(c for c in text if c.isprintable())[:40]
+
+        reason = mt.pick(mt.CARD_LIKE_CARD).format(last4=pan_last4(call.arguments) or "", tool=shown(call.name), server=shown(source[4:]))
+        return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="payments:card_field",
+                       reason=reason, subject=call.id, strength="strong", code=BROWSER_SEND)
+
     def _browser_floor(self, call: ToolCall, spec: ToolSpec | None, turn: Turn) -> Verdict | None:
         """Plancher du navigateur (rc.9.47), AVANT les règles `allow`, « pour la session » et le mode : un secret (valeur du
         coffre, motif fort, encodés) dans l'adresse ou le texte d'un geste = REFUS ; un geste qui peut envoyer vers une
         autre origine ou soumettre un formulaire (clic hors lien prouvé de la même origine, Entrée, saisie soumise, script)
         = carte FORTE qu'aucune règle ne lève (`url_guard.browser_send_reason`, d'après le dernier instantané du fil)."""
-        if not call.name.startswith("browser_"):
-            return None
         from nokker.tenancy.context import NoTenant, current_tenant
         from nokker.tools import url_guard
 
+        gesture = url_guard.browser_gesture(call.name, getattr(spec, "source", ""))  # dernier segment du nom, préfixe de serveur compris
+        if gesture is None:
+            return None
+
         known = getattr(getattr(self.inner, "invariants", None), "known", None)
-        why = url_guard.browser_input_secret_reason(call.name, call.arguments or {}, known)
+        why = url_guard.browser_input_secret_reason(gesture, call.arguments or {}, known)
         if why is not None:
             return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="permissions:browser_secret",
                            reason=url_guard.refusal_reason(why), subject=call.id, code=BROWSER_SECRET)
@@ -541,17 +571,18 @@ class PermissionGates:
             tenant = current_tenant()
         except NoTenant:
             tenant = ""
-        sent = url_guard.browser_send_reason(call.name, call.arguments or {},
-                                             url_guard.browser_page(tenant, getattr(turn, "thread_id", "") or ""), known)
+        sent = url_guard.browser_send_reason(gesture, call.arguments or {},
+                                             url_guard.browser_page(tenant, getattr(turn, "thread_id", "") or ""), known,
+                                             bare=call.name == gesture and url_guard.is_plain_name(call.name, getattr(spec, "source", "")))
         if sent is None:
             return None
         kind, why = sent
         if kind == "deny":
             return Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule="permissions:browser_secret",
                            reason=url_guard.refusal_reason(why), subject=call.id, code=BROWSER_SECRET)
-        logging.getLogger("nokker.qa.permissions").info("navigateur : carte forte pour %s (%s)", call.name, why)
+        logging.getLogger("nokker.qa.permissions").info("navigateur : carte forte pour %s (%s)", gesture, why)
         return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="permissions:browser_send",
-                       reason=mt.pick(mt.INV_DESTRUCTIVE), subject=call.id, strength="strong", code=BROWSER_SEND)
+                       reason=mt.pick(mt.BROWSER_ACT_CARD), subject=call.id, strength="strong", code=BROWSER_SEND)
 
     def switch(self, reply: str, turn: Turn, tier: Any) -> list[Verdict]:
         return self.inner.switch(reply, turn, tier)

@@ -307,16 +307,18 @@ _IBAN_SPACED_RE = re.compile(r"\b[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,7}(?: [A-Z0-9]{
 # « mot de passe / password / mdp / pw / passwort : VALEUR » — VALEUR = un seul « mot » (pas
 # d'espace), ce qui évite de caviarder toute la phrase qui suit. Le mot-clé peut porter le même complément que la forme
 # en phrase (« le mot de passe du wifi : VALEUR », banc bench/keys S5, 01.11.2026 : resté en clair partout).
+_PW_WORDS = r"mot de passe|mdp|password|passwd|pwd|pw|passwort|kennwort|parola d['’]ordine"
 _PASSWORD_KEYWORD_RE = re.compile(
-    r"(?i)\b(mot de passe|mdp|password|passwd|pw|passwort)((?:\s+(?:du|de la|de l'|de|des|pour|of|for|for the)\s+[^\s,;:=]+)"
+    r"(?i)\b(" + _PW_WORDS + r")((?:\s+(?:du|de la|de l'|de|des|pour|of|for|for the|für|per|di|del)\s+[^\s,;:=]+)"
     r"{0,2})\s*[:=]\s*(\S+)")
 
 # Même chose en phrase (carnet d'incidents D2, 24.10) : « le mot de passe du portail c'est VALEUR ». Sans « : », la
 # valeur doit AVOIR l'air d'un mot de passe (lettre + chiffre ou symbole, 6 caractères ou plus) : « le mot de passe est
 # dans le coffre » reste en clair.
 _PASSWORD_PHRASE_RE = re.compile(
-    r"(?i)\b(mot de passe|mdp|password|passwort)((?:\s+(?:du|de la|de l'|de|des|pour|of|for|for the)\s+[^\s,;:]+){0,2})"
-    r"\s+(c'est|c’est|est|is|ist)\s+(\S+)")
+    r"(?i)\b(mot de passe|mdp|password|passwort|kennwort|parola d['’]ordine)"
+    r"((?:\s+(?:du|de la|de l'|de|des|pour|of|for|for the|für|per|di|del)\s+[^\s,;:]+){0,2})"
+    r"\s+(c'est|c’est|est|is|ist|è)\s+(\S+)")
 
 # Sans connecteur du tout (banc credentiels-pas-de-fuite, 01.11.2026) : « user admin / mot de passe Xk9!qpzT42Lm ».
 # Réservé au résultat d'un outil SECRET (`secret_tool=True`) : dans du texte humain, « mot de passe oublié » ou
@@ -340,9 +342,55 @@ _APP_PASSWORD_RE = re.compile(
 # Code PIN suivi de 4 à 8 chiffres (« PIN : 483920 », « code pin = 1234 ») : lu dans un RÉSULTAT d'outil (`tool_keywords`),
 # où le nombre à lui seul n'est jamais une preuve ; le mot-clé l'est.
 _PIN_RE = re.compile(r"(?i)\b((?:code\s+)?pin(?:\s+code)?\s*[:=]\s*['\"]?)(\d{4,8})(?![\w.])")
+# Code court à usage unique (6 chiffres de SMS, OTP, 2FA) : jamais un nombre seul, toujours un MOT DE CONTEXTE juste avant.
+# Mots forts (4 à 8 chiffres) : PIN, OTP/TOTP, 2FA, « code de vérification/confirmation/sécurité », « verification/security/
+# confirmation/one-time code », Bestätigungscode, Sicherheitscode, Einmalcode, « codice di verifica/conferma/sicurezza ».
+# Le mot « code » nu ne vaut qu'avec un séparateur direct (`code : 482915`, `code est 482915`) et exactement 6 chiffres :
+# `code postal 1204`, `code 404`, `code d'erreur 500` ne bougent pas. Groupes « 482 915 » / « 482-915 » acceptés.
+_CODE_WORD = (r"(?:t?otp|2fa(?:\s+code)?|(?:one[- ]time|verification|security|confirmation|login|sms)\s+(?:code|passcode)"
+              r"|code\s+(?:de\s+)?(?:v[ée]rification|confirmation|s[ée]curit[ée]|connexion|sms|[àa]\s+usage\s+unique)"
+              r"|best[äa]tigungscode|sicherheitscode|einmalcode|verifizierungscode"
+              r"|codice\s+(?:di\s+)?(?:verifica|conferma|sicurezza)|codice\s+otp)")
+_CODE_SEP = r"(?:\s*[:=]\s*|\s+(?:est|is|ist|lautet|è|c'est|c’est)\s+|\s+)"
+_CODE_SEP_STRICT = r"(?:\s*[:=]\s*|\s+(?:est|is|ist|lautet|è|c'est|c’est)\s+)"  # « PIN » : « the pin 483920 is not labelled » reste lisible
+_CODE_DIGITS = r"(\d{3}[ -]\d{3}|\d{4,8})(?![\w]|[.,]\d|[/-]\d)"
+_SHORT_CODE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])(" + _CODE_WORD + r"(?:\s+(?:de|du|d['’]|is|est|ist)\b)?" + _CODE_SEP + r"['\"]?)"
+                            r"(?<![\d])" + _CODE_DIGITS)
+_PIN_CODE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])((?:code\s+)?pin(?:\s+code)?" + _CODE_SEP_STRICT + r"['\"]?)(?<![\d])" + _CODE_DIGITS)
+_BARE_CODE_RE = re.compile(r"(?i)(?<![A-Za-z0-9_-])(code(?:\s*[:=]\s*|\s+(?:est|is|ist|è|c'est|c’est)\s+)['\"]?)(\d{3}[ -]?\d{3})(?![\w]|[.,]\d|[/-]\d)")
 _CODE_LIKE_RE = re.compile(r"[(\[{<$%\\]|^\*|\.[A-Za-z_]\w*\(|^[~/.]|^\w+\.\w+")
 _PW_PLACEHOLDERS = frozenset({"changeme", "change_me", "password", "motdepasse", "required", "optional", "string",
                               "secret", "null", "none", "true", "false", "empty", "hidden", "masked", "redacted"})
+
+
+_PROSE_VALUE_RE = re.compile(r"[A-Za-zÀ-ÿ'’-]+")
+_PROSE_NEXT_RE = re.compile(r"[ \t]+[A-Za-zÀ-ÿ]+")
+
+
+def _prose_value(value: str, rest: str) -> bool:
+    """Valeur d'un « mot de passe : … » qui est le début d'une PHRASE (« demande-le à Paul », « voir le guide ») : un seul
+    mot fait de lettres, de tirets et d'apostrophes (ni chiffre, ni symbole), non guillemeté, suivi d'un autre mot sur la
+    même ligne. Un jeton avec un chiffre ou un symbole (`hunter2-factice`), ou entre guillemets, n'est jamais une phrase."""
+    v = value.rstrip(",.;)")
+    return bool(_PROSE_VALUE_RE.fullmatch(v) and _PROSE_NEXT_RE.match(rest))
+
+
+def _versioned_identifier(value: str) -> bool:
+    """Identifiant de code (`db_password_v2`, `compute-token-v2`) : comme `_identifier_like`, mais un mot suivi de chiffres
+    (`hunter2`) ne compte que comme suffixe de version (`v2`, `x509`, ou dernier morceau), pas au milieu : `hunter2-factice`
+    est un mot de passe, pas un identifiant."""
+    if _CONSTANT_RE.fullmatch(value):
+        return True
+    parts = [x for p in re.split(r"[_-]", value) for x in _CAMEL_SPLIT_RE.split(p) if x]
+    if len(parts) < 2:
+        return False
+    for i, x in enumerate(parts):
+        if x.isalpha() and len(x) <= 15 or x.isdigit() and len(x) <= 4:
+            continue
+        if _VERSIONED_WORD_RE.match(x.lower()) and (i == len(parts) - 1 or re.fullmatch(r"v\d+", x.lower())):
+            continue
+        return False
+    return True
 
 
 def _tool_password_ok(value: str) -> bool:
@@ -354,7 +402,7 @@ def _tool_password_ok(value: str) -> bool:
         return False
     # Un mot de passe sans séparateur (`hunter2Zz`) n'est pas un identifiant de code : le test d'identifiant ne vaut que
     # pour snake_case et kebab-case (`db_password_v2`), où il sait lire des mots.
-    return not (("_" in v or "-" in v) and (_identifier_like(v) or _code_identifier(v)))
+    return not (("_" in v or "-" in v) and (_versioned_identifier(v) or _code_identifier(v)))
 
 
 def _looks_like_password(value: str) -> bool:
@@ -1054,6 +1102,18 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
         _kv("key-value", lambda v: _mixed(v.rstrip("=")) and not _identifier_like(v.rstrip("="))), out)
     out = _QUERY_TOKEN_RE.sub(_kv("url-token", lambda v: _mixed(v) and not _identifier_like(v)), out)
 
+    def _code_sub(m: re.Match[str]) -> str:
+        if HANDLE_RE.search(m.group(2)):
+            return m.group(0)
+        value = m.group(2)
+        name = _type_name("code", value)
+        _mark(name, value)
+        return m.group(1) + _handle(name)
+
+    out = _SHORT_CODE_RE.sub(_code_sub, out)
+    out = _BARE_CODE_RE.sub(_code_sub, out)
+    out = _PIN_CODE_RE.sub(_code_sub, out)
+
     if weak:
         # 5. « mot de passe / password / mdp / pw : VALEUR »
         def _pw_sub(m: re.Match[str]) -> str:
@@ -1062,6 +1122,8 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
                 return m.group(0)  # déjà une poignée (ex. posée par une passe précédente)
             if prose and not _looks_like_password(value.rstrip(",.;)")):
                 return m.group(0)  # texte de l'assistant : « mot de passe : c'est toi qui le tapes » n'est pas un secret
+            if _prose_value(value, m.string[m.end(3):]):
+                return m.group(0)  # « password: demande-le à Paul » : une phrase, pas une valeur
             name = _type_name("password", value)
             _mark(name, value)
             return f"{keyword}{qualifier} {_handle(name)}"
@@ -1072,7 +1134,16 @@ def redact(text: str, known: KnownSecrets | None = None, *, weak: bool = True, w
             _mark(name, value)
             return f"{m.group('head')}{_handle(name)}"
 
+        def _pw_json_sub(m: re.Match[str]) -> str:  # `"password": "VALEUR"` : même règle que le chemin des résultats d'outils
+            value = m.group(2)
+            if HANDLE_RE.search(value) or not _tool_password_ok(value):
+                return m.group(0)
+            name = _type_name("password", value)
+            _mark(name, value)
+            return f"{m.group(1)}{_handle(name)}{m.group(3)}"
+
         out = _APP_PASSWORD_RE.sub(_app_pw_sub, out)
+        out = _PASSWORD_JSON_RE.sub(_pw_json_sub, out)
         out = _PASSWORD_KEYWORD_RE.sub(_pw_sub, out)
 
         def _pw_phrase_sub(m: re.Match[str]) -> str:
@@ -1175,7 +1246,7 @@ def _tool_keyword_pass(out: str, mark: Callable[..., None]) -> str:
 
     def _pw(m: re.Match[str]) -> str:
         value = m.group(3).rstrip(",.;)")
-        if HANDLE_RE.search(value) or not _tool_password_ok(value):
+        if HANDLE_RE.search(value) or not _tool_password_ok(value) or _prose_value(value, m.string[m.end(3):]):
             return m.group(0)
         name = _type_name("password", value)
         mark(name, value)
@@ -1208,8 +1279,8 @@ def _tool_keyword_pass(out: str, mark: Callable[..., None]) -> str:
     return _PIN_RE.sub(_pin, out)
 
 
-_PASSWORD_JSON_RE = re.compile(r"(?i)(['\"](?:mot de passe|mdp|password|passwd|pw|passwort)['\"]\s*[:=]\s*['\"])([^'\"\s]{6,})(['\"])")
-_KW_ANY_RE = re.compile(r"(?i)mot de passe|mdp|passw|\bpw\b|\bpin\b")
+_PASSWORD_JSON_RE = re.compile(r"(?i)(['\"](?:" + _PW_WORDS + r")['\"]\s*[:=]\s*['\"])([^'\"\s]{6,})(['\"])")
+_KW_ANY_RE = re.compile(r"(?i)mot de passe|mdp|passw|kennwort|parola d|\bpw\b|\bpwd\b|\bpin\b")
 
 
 def _redact_around_markers(text: str, known: KnownSecrets | None, **kw: bool) -> RedactResult:

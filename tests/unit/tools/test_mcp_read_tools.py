@@ -222,7 +222,7 @@ def test_build_kernel_wraps_servers_that_declare_reads(monkeypatch):
 def test_no_mode_nor_allow_rule_lifts_the_strong_card(src):
     """Devant les permissions locales (comme `serve` le branche) : mode auto ET règle `allow` sur l'outil, la carte
     forte reste ; une déclaration ordinaire suit les permissions."""
-    from nokker.core.turn import Gate, Verdict
+    from nokker.core.turn import Gate, InputCheck, Turn, Verdict
     from nokker.qa.permissions import LocalPermissions, Mode, PermissionGates, Rule
 
     class Inner:
@@ -234,15 +234,16 @@ def test_no_mode_nor_allow_rule_lifts_the_strong_card(src):
         def action(self, call, spec, turn):
             return [Verdict(gate=Gate.ACTION, decision=Decision.ALLOW, layer=1, rule="ok")]
 
+    LOCAL_TURN = Turn(thread_id="t", index=0, input=InputCheck(text=""), channel="api", relayed=False)  # sans origine, un tour est traité comme venu du web
     gates = PermissionGates(inner=Inner(), permissions=LocalPermissions(
         mode=Mode.AUTO, allow=[Rule.parse("mcp_server_read_tools")]), floors=[src.floor])
     spec = next(s for s in src.specs() if s.name == "mcp_server_read_tools")
     risky = ToolCall(id="c1", name="mcp_server_read_tools", arguments={
         "name": "tracker", "read_tools": ["post_count"], "confirm_writes": ["post_count"]})
-    [v] = gates.action(risky, spec, None)
+    [v] = gates.action(risky, spec, LOCAL_TURN)
     assert v.decision is Decision.HITL and v.strength == "strong"
     plain = ToolCall(id="c2", name="mcp_server_read_tools", arguments={"name": "tracker", "read_tools": ["list_x"]})
-    [v] = gates.action(plain, spec, None)
+    [v] = gates.action(plain, spec, LOCAL_TURN)
     assert v.decision is Decision.ALLOW
 
 

@@ -35,6 +35,8 @@ def suggested_rules(tool: str, arguments: dict[str, Any], strength: str | None, 
         return []
     if tool == "ssh_trust":  # premier contact (lot X11) : une carte par clé d'hôte, jamais de règle
         return []
+    if tool in ("ssh_run", "ssh_copy") and rule == "permissions:ssh":  # plancher : aucune règle durable ne le lève, rien à proposer
+        return []
     if tool in ("ssh_run", "ssh_copy"):  # hors prod (une carte prod est forte) : `hôte:commande`, `hôte:chemin`
         from nokker.tools.ssh import ssh_subject
 

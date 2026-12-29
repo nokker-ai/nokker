@@ -35,6 +35,7 @@ _REASON_CREDENTIALS = "identifiants dans l'URL"
 _REASON_SECRET = "secret reconnu dans l'URL"
 _REASON_UNREADABLE = "URL illisible"
 _REASON_CHECK_FAILED = "contrôle de l'URL impossible"
+TYPED_SECRET = "saisie : secret ou identifiant bancaire"  # marqueur : le texte rendu est gate.browser_typed_secret_refused, pas un motif d'adresse
 
 _KNOWN_MIN = 6        # valeur du coffre comparée en SOUS-CHAÎNE à partir de 6 caractères
 _KNOWN_WHOLE_MIN = 4  # 4-5 caractères : seulement en SEGMENT ENTIER (étiquette, élément de chemin, valeur, mot de requête)
@@ -280,7 +281,85 @@ def text_secret_reason(text: str, known: Any = None) -> str | None:
 # dernier instantané rendu (rôle, `/url:`, ancêtre `form`) ; une cible inconnue est traitée comme un envoi.
 
 _BROWSER_TEXT_ARGS = ("text", "key", "promptText", "function", "values", "value")
-_SUBMIT_KEYS = frozenset({"enter", "numpadenter"})
+_SUBMIT_KEYS = frozenset({"enter", "numpadenter"})  # conservé pour les règles de paiement ; le plancher d'envoi juge par la liste BLANCHE ci-dessous
+# Touches connues SANS effet, quel que soit le focus : déplacement et sortie. Tout le reste (Enter, Return, Espace, une lettre ou un chiffre, Backspace,
+# Delete, toute combinaison avec un modificateur, sauf Shift+Tab) peut valider, envoyer ou déclencher un raccourci du site (webmail : une lettre hors d'un champ
+# archive, supprime ou envoie) : carte forte. Une liste de touches interdites serait toujours incomplète. Le focus n'est pas rapporté par le navigateur :
+# une lettre seule n'est jamais jugée « dans un champ ».
+# Gestes du navigateur SANS effet d'envoi : lecture, attente, défilement, état, ouverture d'une adresse (jugée par les règles d'adresse et le refus de secret,
+# pas par ce plancher). Tout autre geste `browser_*`, reconnu par le DERNIER segment du nom (préfixe du serveur compris), est une carte FORTE : une liste
+# de gestes qui envoient serait toujours incomplète (clic en coordonnées, double clic, dépôt de fichier, réponse à une boîte de dialogue, glisser, script).
+_QUIET_GESTURES = frozenset({"browser_snapshot", "browser_read_text", "browser_find", "browser_take_screenshot", "browser_wait_for", "browser_scroll",
+                             "browser_hover", "browser_navigate", "browser_navigate_back", "browser_resize", "browser_status", "browser_lane",
+                             "browser_pace", "browser_note", "browser_notes", "browser_close"})
+_READ_WITH_ARGS = frozenset({"browser_console_messages", "browser_network_requests"})
+_READ_ARGS_OK = frozenset({"level", "filter", "limit", "tab", "tab_id", "lane", "since", "count", "pattern", "static", "requestbody", "requestheaders"})
+_QUIET_KEYS = frozenset({"arrowup", "arrowdown", "arrowleft", "arrowright", "tab", "escape", "esc", "pageup", "pagedown", "home", "end"})
+
+
+def _canonical(text: Any) -> str:
+    """Forme comparable d'un nom : NFKC, caractères de format invisibles retirés (largeur nulle…), minuscules, `-`, `.` et espaces comme séparateurs."""
+    import unicodedata
+
+    t = unicodedata.normalize("NFKC", str(text or ""))
+    t = "".join(c for c in t if unicodedata.category(c) != "Cf").casefold()
+    return re.sub(r"[\s\-]+", "_", re.sub(r"\s*\.\s*", "__", t))  # le point sépare un serveur de son outil, comme `__`
+
+
+_BROWSER_WORDS = ("browser", "chrome", "chromium", "devtools", "puppeteer", "playwright", "selenium", "webdriver", "cdp")
+
+
+def is_plain_name(name: str, source: Any = "") -> bool:
+    """Nom et serveur entièrement en ASCII : condition (avec le nom BRUT exact) pour être exempté du plancher ; un sosie (lettre cyrillique…) n'est jamais exempté."""
+    import unicodedata
+
+    return all(unicodedata.normalize("NFKC", str(t or "")).isascii() and str(t or "").isascii() for t in (name, source))
+
+
+def browser_gesture(name: str, source: Any = "") -> str | None:
+    """Le geste de navigateur que désigne un appel, ou None si l'outil n'en est pas un. Reconnu dans les deux sens : le mot « browser » n'importe où dans le nom
+    de l'OUTIL ou du SERVEUR (`mcp:<serveur>`), après normalisation ; le geste est alors le DERNIER segment du nom, préfixe de serveur compris
+    (`mcp__serveur__browser_press_key`, `browser.browser_press_key`). Dans le doute (nom inconnu d'un serveur de navigateur), le geste n'est pas dans la liste
+    des gestes sans effet : carte forte."""
+    full = _canonical(name)
+    server = _canonical(str(source or "").split(":", 1)[-1]) if str(source or "").startswith("mcp:") else ""
+    if not (any(w in full or w in server for w in _BROWSER_WORDS) or not full.isascii() or not server.isascii()):
+        return None  # ni mot de navigateur, ni caractère non ASCII (sosie possible : doute, donc carte)
+    last = ([seg for seg in re.split(r"_{2,}", full) if seg] or [""])[-1]
+    return last if last.startswith("browser_") else "browser_" + last.removeprefix("browser").lstrip("_")
+
+
+def key_is_quiet(key: Any) -> bool:
+    """Vrai seulement pour une touche de la liste blanche, seule, ou `Shift+Tab`. Chaîne vide, touche inconnue, `+` mal formé, modificateur : faux."""
+    parts = [p.strip().lower() for p in str(key or "").split("+")]
+    if not parts or any(not p for p in parts) or parts[-1] not in _QUIET_KEYS:
+        return False
+    return len(parts) == 1 or (parts == ["shift", "tab"])
+
+
+def _has_line_break(value: Any, depth: int = 0) -> bool:
+    """Une valeur d'argument (à n'importe quelle profondeur) contient un retour à la ligne : `\n` ou `\r` valide un formulaire dans plusieurs pages. Pas de
+    `strip` : un texte réduit à un retour à la ligne compte aussi."""
+    if depth > 6:
+        return True
+    if isinstance(value, str):
+        return "\n" in value or "\r" in value
+    if isinstance(value, dict):
+        return any(_has_line_break(v, depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_line_break(v, depth + 1) for v in value)
+    return False
+
+
+def _submit_flag(value: Any, depth: int = 0) -> bool:
+    """`submit` vrai, à n'importe quelle profondeur des arguments (`browser_type`, `browser_fill_form` et leurs champs)."""
+    if depth > 6:
+        return True  # trop profond pour être lu : traité comme un envoi
+    if isinstance(value, dict):
+        return any((k == "submit" and bool(v)) or _submit_flag(v, depth + 1) for k, v in value.items())
+    if isinstance(value, (list, tuple)):
+        return any(_submit_flag(v, depth + 1) for v in value)
+    return False
 _SNAP_ROW = re.compile(r'^(\s*)- ([^\s":\[]+)(?: "(?:[^"\\\n]|\\.)*")?((?: \[[^\]\n]*\])*)')
 _SNAP_URL = re.compile(r"^(\s*)- /url:\s*(\S+)")
 
@@ -318,7 +397,7 @@ def browser_input_secret_reason(name: str, arguments: dict[str, Any], known: Any
     for typed in browser_typed_texts(arguments):
         why = text_secret_reason(typed, known)
         if why is not None:
-            return why
+            return TYPED_SECRET if why == _REASON_SECRET else why  # un secret ou un IBAN SAISI n'est pas « dans l'URL »
     return None
 
 
@@ -354,7 +433,7 @@ def _origin(url: str) -> tuple[str, str]:
 
 
 def browser_send_reason(name: str, arguments: dict[str, Any], page: tuple[str, str] | None,
-                        known: Any = None) -> tuple[str, str] | None:
+                        known: Any = None, bare: bool = True) -> tuple[str, str] | None:
     """Le geste peut-il envoyer vers l'extérieur ? `("deny", motif)` (lien vers une adresse qui porte un secret),
     `("card", motif interne)` (autre origine, formulaire, soumission, cible inconnue), ou None (lien prouvé de la même
     origine, geste sans envoi). `page` = (URL de la page, texte du dernier instantané) du fil, ou None."""
@@ -363,12 +442,22 @@ def browser_send_reason(name: str, arguments: dict[str, Any], page: tuple[str, s
     args = arguments or {}
     if name == "browser_evaluate":
         return "card", "script dans la page"
-    if name == "browser_press_key" and str(args.get("key") or "").strip().lower() in _SUBMIT_KEYS:
-        return "card", "Entrée : soumission possible"
-    if name == "browser_type" and args.get("submit"):
-        return "card", "saisie soumise"
-    if name != "browser_click":
+    if name == "browser_press_key":
+        if not key_is_quiet(args.get("key")):
+            return "card", "touche pouvant valider ou déclencher un raccourci"
         return None
+    if _submit_flag(args):
+        return "card", "saisie soumise"
+    if _has_line_break(args):
+        return "card", "texte sur plusieurs lignes : peut valider"
+    if name == "browser_tabs":  # liste : sans effet ; ouvrir un onglet AVEC une adresse : une navigation (règle actuelle) ; select/close/autre : carte
+        action = str(args.get("action") or "list").strip().lower()
+        return None if action == "list" or (action in ("new", "open") and args.get("url")) else ("card", "onglets : changement d'onglet")
+    if name in _READ_WITH_ARGS:  # lectures du journal de la page : libres seulement sans argument qui agit (effacer, évaluer) ; clé inconnue : carte
+        return None if bare and all(str(k).casefold() in _READ_ARGS_OK for k in args) else ("card", "lecture avec argument qui peut agir")
+    if name != "browser_click":
+        # Exemption par nom EXACT et NU seulement (`bare`) : un nom préfixé, approchant ou déguisé n'a pas le bénéfice du doute.
+        return None if (bare and name in _QUIET_GESTURES) else ("card", "geste du navigateur pouvant envoyer")
     if page is None or not args.get("ref"):
         return "card", "cible inconnue"
     page_url, snapshot = page
@@ -412,6 +501,8 @@ def refusal_text(reason: str) -> str:
     from nokker.core import model_texts as mt
     from nokker.core.refusal import refused_prefix
 
+    if reason == TYPED_SECRET:
+        return f"{refused_prefix()}{mt.pick(mt.BROWSER_TYPED_SECRET_REFUSED)}"
     return f"{refused_prefix()}{mt.pick(mt.WEB_FAILED).format(error=reason)}. {mt.pick(mt.RETRY_ADVICE)}"
 
 
@@ -419,6 +510,8 @@ def refusal_reason(reason: str) -> str:
     """Motif d'un refus de PORTE (le noyau ajoute « Refusé : ») : textes existants seulement."""
     from nokker.core import model_texts as mt
 
+    if reason == TYPED_SECRET:  # refus voulu, le motif porte déjà son conseil
+        return mt.pick(mt.BROWSER_TYPED_SECRET_REFUSED)
     return f"{mt.pick(mt.WEB_FAILED).format(error=reason)}. {mt.pick(mt.RETRY_ADVICE)}"
 
 

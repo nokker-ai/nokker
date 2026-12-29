@@ -62,6 +62,7 @@ services:
       dockerproxy: {condition: service_started}
     # Sous l'uid de l'utilisateur (posé par l'installeur) : il possède le dossier d'état et ses dossiers de travail.
     user: "${NOKKER_UID:?}:${NOKKER_GID:?}"
+    group_add: ["10011"]   # groupe du décodeur de notes vocales : seulement pour joindre sa socket (volume voice-sock)
     environment:
       NOKKER_CONFIG: /etc/nokker/config.yaml
       # langue de repli du noyau, posée dans .env par install.sh (fr, en, de, it) ; entre guillemets : interpolation
@@ -138,6 +139,7 @@ services:
       # Dossier de travail AU MÊME CHEMIN que sur l'hôte : le chemin que le noyau voit est celui que le démon monte
       # dans le bac à sable (local.code.roots), sans table de correspondance.
       - ${NOKKER_HOST_WORKSPACE:?}:${NOKKER_HOST_WORKSPACE:?}
+      - voice-sock:/run/voice   # la socket du décodeur de notes vocales, et rien d'autre
     networks: [internal, dockerapi, coreout, sitesnet, desktopnet]
     # API locale pour la commande `nokker` de l'hôte ; le noyau vérifie le Host (local.allowed_hosts) et le jeton.
     # Pas de port publié : core n'est que sur des réseaux internes ; `web` relaie 127.0.0.1:${NOKKER_API_PORT}.
@@ -150,6 +152,41 @@ services:
       timeout: 5s
       retries: 5
       start_period: 60s
+
+  # Lecture des notes vocales : un conteneur À PART (autre uid, aucun réseau, aucun secret, rien du noyau). Le noyau lui envoie des octets et ne
+  # reçoit que des nombres (docs/VOICE.md). Absent ou en panne : les notes vocales sont refusées, jamais lues dans le noyau.
+  voice-init:
+    image: ${NOKKER_IMAGE:-ghcr.io/nokker-ai/nokker}:${NOKKER_VERSION:?NOKKER_VERSION absent du .env}-lokkal
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER]
+    user: "0:0"
+    read_only: true
+    entrypoint: ["sh", "-c", "chown 10010:10011 /run/voice && chmod 770 /run/voice"]
+    volumes:
+      - voice-sock:/run/voice
+    network_mode: none
+    mem_limit: 32m
+
+  voice-decoder:
+    <<: *hardening
+    image: ${NOKKER_IMAGE:-ghcr.io/nokker-ai/nokker}:${NOKKER_VERSION:?NOKKER_VERSION absent du .env}-lokkal
+    entrypoint: ["python3", "-m", "nokker.channels.voice_decoder", "serve"]
+    command: []
+    init: true
+    user: "10010:10011"
+    depends_on:
+      voice-init: {condition: service_completed_successfully}
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    volumes:
+      - voice-sock:/run/voice
+    network_mode: none
+    mem_limit: 512m
+    memswap_limit: 512m
+    pids_limit: 64
+    cpus: 1.0
 
   web:
     <<: *hardening
@@ -584,6 +621,7 @@ services:
     mem_limit: 1g
 
 volumes:
+  voice-sock:
   home-state:
   home-sock:
   postgres:

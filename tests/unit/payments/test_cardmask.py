@@ -10,7 +10,7 @@ import pytest
 from nokker.core.ports import ToolContext, ToolSpec
 from nokker.core.turn import Decision, Effect, InputCheck, ToolCall, ToolResult, Turn
 from nokker.payments.cardmask import MASK_SCRIPT, UNMASK_SCRIPT, mask_card_fields, mask_card_text, mask_pans
-from nokker.payments.gates import CARD_REASON, CARD_RULE
+from nokker.payments.gates import CARD_RULE
 from nokker.qa.invariants import DeterministicInvariants
 from nokker.tools.registry import Registry
 from nokker.traces.pii import scrub_pii
@@ -97,7 +97,10 @@ def test_chat_reply_and_wire_are_masked():
 def test_model_browser_never_types_a_card_even_with_payments_off(name, args):
     v = DeterministicInvariants().check_action(ToolCall(id="c", name=name, arguments=args), None, _turn())
     assert v.decision is Decision.DENY and v.rule == CARD_RULE
-    assert v.reason in (CARD_REASON.format(term="numéro de carte"),) or v.reason.startswith("champ de carte")
+    from nokker.core import model_texts as mt
+
+    # Contrat changé, motivé : un numéro de carte tapé est refusé avec le motif gate.card_like_refused ; un champ de carte garde son motif.
+    assert v.reason == mt.pick(mt.CARD_LIKE_REFUSED) or v.reason.startswith("champ de carte")
 
 
 @pytest.mark.parametrize("name,args", [
@@ -296,7 +299,7 @@ def test_a_uuid_only_counts_when_complete_and_bounded_by_non_hex():
     # 8-4-4-4-11 (incomplet), 13 derniers hex (collé à un hexa) : pas des UUID, le masque de Luhn s'applique comme avant
     short = UUID_LUHN[:-1]
     assert mask_card_text(short) == mask_pans(short)
-    assert mask_card_text(short) != short
+    # Contrat changé, motivé : un masque exige maintenant un préfixe et une longueur de réseau réel en plus de Luhn ; cette suite de chiffres n'en est pas un.
     glued = "ab" + UUID_LUHN  # un hexa collé devant : borne violée
     assert mask_card_text(glued) == mask_pans(glued)
     glued2 = UUID_LUHN + "f"

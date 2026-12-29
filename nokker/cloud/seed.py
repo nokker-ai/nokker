@@ -118,7 +118,7 @@ def seed_thread(*, hub: Any, store: Any, sender: str, tenant: str, owner: str | 
     with tenant_scope(tenant):
         t = hub.create_thread(title[:200], sender)
         for i, past in enumerate(turns):
-            store.append(Turn(thread_id=t.id, index=i, channel="api", sender=sender,
+            store.append(Turn(relayed=False, thread_id=t.id, index=i, channel="api", sender=sender,
                               input=InputCheck(text=scrub(past.input.text or ""), redacted=list(past.input.redacted)),
                               reply=scrub(past.reply or ""), injected=[line] if i == 0 else []))
         hub.threads.update(t.id, last_snippet=scrub(turns[-1].reply or ""))

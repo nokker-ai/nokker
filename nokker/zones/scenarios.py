@@ -145,7 +145,7 @@ def card_requester(approvals: Any, tenant_of: Callable[[str], str]) -> Callable[
         from nokker.qa.untrusted import inline
         from nokker.tenancy.context import scoped_thread_id
 
-        turn = Turn(thread_id=scoped_thread_id(tenant_of(member), f"zone-{tracker_id(member)}"), index=0,
+        turn = Turn(relayed=False, thread_id=scoped_thread_id(tenant_of(member), f"zone-{tracker_id(member)}"), index=0,
                     input=InputCheck(text=""), channel="kernel", sender=member)
         call = ToolCall(id=f"zone-{secrets.token_hex(6)}", name=ZONE_SCENARIO_TOOL,
                         arguments={"member": member, "scenario": scenario_id, "zone": zone, "event": event})

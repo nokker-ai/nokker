@@ -245,8 +245,9 @@ def test_prod_write_needs_a_strong_card_in_every_mode_and_always_does_not_lift_i
         for command in ("systemctl restart nginx", "touch /tmp/x", "rm -f /var/log/old.log"):
             v = _decide(gates, src, "ssh_run", host="web1", command=command)
             assert (v.decision, v.rule, v.strength) == (Decision.HITL, "ops:prod", "strong"), (mode, command)
-    # une lecture sur la prod passe sans carte
-    assert _decide(_gates(src), src, "ssh_run", host="web1", command="uptime").decision is Decision.ALLOW
+    # une lecture sur la prod a SA carte forte aussi (plus de lecture libre : tests/unit/tools/test_ssh_card_always.py)
+    v = _decide(_gates(src), src, "ssh_run", host="web1", command="uptime")
+    assert (v.decision, v.rule, v.strength) == (Decision.HITL, "ops:prod", "strong")
     # 22.12.2026 (tools/terminal_read.py) : hôte distant, un chemin nommé n'est jamais une lecture prouvée
     assert _decide(_gates(src), src, "ssh_run", host="web1", command="cat /etc/hostname").decision is Decision.HITL
     # ssh_copy rapatrie un fichier distant (il le LIT) : carte, sur la prod comme ailleurs, quel que soit le mode
@@ -267,12 +268,13 @@ def test_prod_floor_still_yields_to_deny_rules_and_plan_mode(tmp_path):
 
 def test_non_prod_follows_the_normal_rules(tmp_path):
     src = _source(tmp_path)
+    # une carte ordinaire à chaque commande, mode auto et règle `allow` compris (plancher : rien ne la lève)
     assert _decide(_gates(src, Mode.AUTO), src, "ssh_run", host="dev1", command="touch /tmp/x").decision \
-        is Decision.ALLOW
+        is Decision.HITL
     v = _decide(_gates(src, Mode.DEFAULT), src, "ssh_run", host="dev1", command="touch /tmp/x")
     assert v.decision is Decision.HITL and v.strength is None
     assert _decide(_gates(src, Mode.DEFAULT, allow=[Rule.parse("ssh_run(dev1:touch *)")]), src, "ssh_run",
-                   host="dev1", command="touch /tmp/x").decision is Decision.ALLOW  # une règle de l'utilisateur
+                   host="dev1", command="touch /tmp/x").decision is Decision.HITL
     v = _decide(_gates(src, Mode.AUTO), src, "ssh_run", host="dev1", command="systemctl restart app")
     assert (v.decision, v.strength) == (Decision.HITL, "strong")  # destructif : les portes du noyau
 
@@ -396,7 +398,9 @@ def test_key_never_reaches_the_model_even_if_the_remote_echoes_it(tmp_path):
         def switch(self, reply, turn, tier):
             return [Verdict(gate=Gate.SWITCH, decision=Decision.ALLOW, layer=1, rule="ok")]
 
-    gates = PermissionGates(inner=Inner(), permissions=LocalPermissions(mode=Mode.AUTO), floors=[src.floor])
+    # Sans le plancher ssh : ce test porte sur le caviardage de la sortie (la carte posée avant l'exécution est
+    # couverte par tests/unit/tools/test_ssh_card_always.py) ; l'exécution suit ici le chemin d'une carte approuvée.
+    gates = PermissionGates(inner=Inner(), permissions=LocalPermissions(mode=Mode.AUTO), floors=[])
     provider = ScriptedProvider([Message("assistant", tool_calls=[ToolCall(id="c1", name="ssh_run", arguments={
         "host": "dev1", "command": "cat ~/.ssh/id_ed25519"})]), Message("assistant", "fini")])
     store = StoreFake()
@@ -606,7 +610,7 @@ def test_first_contact_is_refused_then_shown_then_trusted_on_a_card(tmp_path):
         ("ssh-ed25519", OTHER_B64)]
     again = src.call("ssh_trust", {"host": "dev1", "fingerprint": fp}, CTX)
     assert again.is_error and "déjà une clé" in again.content  # jamais de remplacement
-    assert _decide(gates, src, "ssh_run", host="dev1", command="uptime").decision is Decision.ALLOW
+    assert _decide(gates, src, "ssh_run", host="dev1", command="uptime").decision is Decision.HITL
 
 
 def test_jump_must_be_trusted_before_the_host_behind_it(tmp_path):

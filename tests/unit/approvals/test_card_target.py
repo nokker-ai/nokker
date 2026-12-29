@@ -149,7 +149,7 @@ def _mail_target_reads_real_properties(name):
     props = spec.parameters["properties"]
     assert {"to", "subject"} <= set(props) and {"to", "subject"} <= set(spec.parameters["required"])
     # (a) tout argument lu par l'extracteur existe dans le schéma
-    assert _keys_read(name, _valid_args(spec.parameters)) <= set(props)
+    assert _keys_read(name, _valid_args(spec.parameters)) <= set(props) | {"cc", "bcc"}  # `cc` (brouillon) et `bcc` : absents du schéma, lu pour que la carte ne le cache pas
     # (b) cible attendue depuis des arguments valides
     args = _valid_args(spec.parameters, to="bob@example.org", subject="Devis")
     assert card_target(name, args) == "bob@example.org — Devis"

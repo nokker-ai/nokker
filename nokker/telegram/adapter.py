@@ -284,7 +284,7 @@ class TelegramAdapter:
                 self.bot.typing(chat_id)
                 tg_lang = norm_lang(msg["from"].get("language_code"))  # langue du client Telegram, quand il en annonce une
                 # `language_code` n'est qu'un indice : le message écrit (détecté), le compte et le fil passent avant.
-                inp = TurnInput(thread_id=scoped_thread_id(account.tenant_id, f"tg-{chat_id}"), user_text=text,
+                inp = TurnInput(relayed=False, thread_id=scoped_thread_id(account.tenant_id, f"tg-{chat_id}"), user_text=text,
                                 channel="telegram", sender=account.account_id, lang_hint=tg_lang)
                 turn = self.run_turn(inp)
                 self._send_reply(chat_id, turn)
@@ -346,7 +346,7 @@ class TelegramAdapter:
                     self.bot.send(chat_id, t["question_closed"])
                     return
                 self.bot.typing(chat_id)
-                turn = self.run_turn(TurnInput(thread_id=thread_id, user_text=said, channel="telegram",
+                turn = self.run_turn(TurnInput(relayed=False, thread_id=thread_id, user_text=said, channel="telegram",
                                                sender=account.account_id))
                 self._send_reply(chat_id, turn)
         except Exception:  # noqa: BLE001 — un tour raté ne tue pas le pool

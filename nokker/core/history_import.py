@@ -160,7 +160,7 @@ def build_turns(kernel: Any, thread_id: str, entries: list[Entry], first_index: 
     for e in entries:
         if e.role == "user":
             check = inv.check_input(e.content)
-            cur = Turn(thread_id=thread_id, index=first_index + len(turns),
+            cur = Turn(relayed=False, thread_id=thread_id, index=first_index + len(turns),
                        input=InputCheck(text=check.text, redacted=list(check.redacted), domain_flags=set(), origin=ORIGIN),
                        at=e.at)
             turns.append(cur)

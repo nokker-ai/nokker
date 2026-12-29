@@ -379,11 +379,16 @@ class ApprovalExecutor:
             result = (kernel.mcp_apps.call(app_server, approval.tool_name, approval.arguments, ctx)
                       if app_server is not None else kernel.tools.call(approval.tool_name, approval.arguments, ctx))
             result = kernel.invariants.redact_result(result, spec)
+            kernel.record_approved(approval, spec, result)  # ce que l'outil a lu rend le fil privé AVANT que le modèle ou le tour de suite le voie (aussi une erreur, une réponse partielle)
             noted = getattr(kernel.invariants, "note_approved", None)  # outil sans effet déclaré : carte approuvée (G4)
             if callable(noted):
                 noted(approval.thread_id, approval.tool_name)
         except Exception as e:  # noqa: BLE001 — un outil qui plante n'est pas un bug de l'exécuteur
             error = f"{type(e).__name__}: {e}"
+            try:  # l'outil a pu lire avant de lever : enregistré comme un résultat en erreur (le fil reste teinté)
+                kernel.record_approved(approval, spec, ToolResult(call_id=approval.id, name=approval.tool_name, content=error, is_error=True))
+            except Exception:  # noqa: BLE001
+                logger.exception("enregistrement de l'échec de l'approbation %s impossible", approval.id)
             approval = self.approvals.mark_failed(approval.id, error)
             logger.exception("exécution de l'outil approuvé a levé : approval=%s", approval.id)
             return _Ran(approval, _approbation_block(approval, outcome=mt.pick(mt.CARD_FAILED).format(error=error)), error, True,
@@ -520,7 +525,7 @@ class ApprovalExecutor:
         self._track_repeat(approval, content, ran)
         # Fil d'un passage d'agent : son noyau repose l'identité du passage (son propriétaire), pas celle du décideur.
         kernel = self._k(approval.thread_id)
-        return kernel.run_turn(TurnInput(thread_id=approval.thread_id, user_text=block,
+        return kernel.run_turn(TurnInput(relayed=False, thread_id=approval.thread_id, user_text=block,
                                          channel=approval.channel, sender=approval.decided_by,
                                          control=APPROVAL_CONTINUE, lang=self._lang(approval)))
 

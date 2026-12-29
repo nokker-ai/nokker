@@ -282,7 +282,7 @@ class FolderRuns:
         kernel = self.make_kernel(src)
         zones = "\n".join([ZONE_IN_PLACE if run.in_place else ZONE_READONLY, ZONE_OUT])
         try:
-            turn = kernel.run_turn(TurnInput(thread_id=run.thread_id, channel=self.channel,
+            turn = kernel.run_turn(TurnInput(relayed=False, thread_id=run.thread_id, channel=self.channel,
                                              user_text=PLAN_MESSAGE.format(zones=zones, task=run.task)))
             run.plan_reply = turn.reply or ""
             if turn.error:
@@ -328,7 +328,7 @@ class FolderRuns:
             kernel = self.make_kernel(src) if self.make_kernel is not None else None
             if kernel is None:
                 raise FolderError("aucun modèle configuré")
-            turn = kernel.run_turn(TurnInput(thread_id=run.thread_id, channel=self.channel,
+            turn = kernel.run_turn(TurnInput(relayed=False, thread_id=run.thread_id, channel=self.channel,
                                              user_text=EXEC_MESSAGE.format(steps=render_steps(run.plan or {}))))
             reply = turn.reply or ""
             if turn.error:

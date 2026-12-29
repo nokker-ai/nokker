@@ -406,3 +406,42 @@ def test_direct_extract_rejects_short_pages_and_keeps_long_ones(monkeypatch):
     assert doc["title"] == "T" and "Paragraphe de contenu" in doc["content"]
     with pytest.raises(WebEngineError):
         real("https://short.example/", 3.0)
+
+
+_LINKS_HTML = ("<html><head><title>T</title></head><body><article><p>Voir <a href='/docs/a'>la doc</a>, <a href='../up'>haut</a>, <a href='//cdn.example/z'>cdn</a>, "
+               "<a href='#frag'>ancre</a>, <a href='https://autre.example/x?y=1&amp;z=2'>ailleurs</a>, <a href='mailto:a@b.example'>mail</a>. "
+               + "Texte assez long pour être extrait. " * 20 + "</p></article></body></html>")
+
+
+def _direct(monkeypatch, html: str, final: str = "https://site.example/a/b/page"):
+    pytest.importorskip("trafilatura")
+    from nokker.previews import fetch as pf
+
+    def fake_get(url, **kw):
+        return pf.FetchResult(requested_url=url, final_url=final, status_code=200, content_type="text/html", body=html.encode(), redirects=0)
+
+    monkeypatch.setattr(pf, "guarded_get", fake_get)
+    return _REAL_DIRECT("https://site.example/a/b/page", 3.0)["content"]
+
+
+def test_direct_extract_shows_every_link_as_the_whole_address_the_browser_would_open(monkeypatch):
+    """Les liens de la page sont rendus en adresse ENTIÈRE, résolue comme un navigateur : relatif, `../`, `//hôte` (garde le schéma de la page), `#ancre` (garde
+    le chemin de la page) ; une adresse déjà entière reste telle quelle (esperluette comprise) ; `mailto:` n'est pas une adresse web."""
+    text = _direct(monkeypatch, _LINKS_HTML)
+    for shown in ("(https://site.example/docs/a)", "(https://site.example/a/up)", "(https://cdn.example/z)", "(https://site.example/a/b/page#frag)",
+                  "(https://autre.example/x?y=1&z=2)"):
+        assert shown in text, shown
+    assert "http://cdn.example" not in text and "site.example#frag" not in text
+
+
+def test_direct_extract_follows_the_base_tag_and_the_final_address_after_a_redirect(monkeypatch):
+    html = _LINKS_HTML.replace("<head>", "<head><base href='https://base.example/dir/'>")
+    assert "(https://base.example/docs/a)" in _direct(monkeypatch, html)
+    assert "(https://final.example/docs/a)" in _direct(monkeypatch, _LINKS_HTML, final="https://final.example/q/")
+
+
+def test_direct_extract_resolves_links_written_without_quotes_like_the_quoted_ones(monkeypatch):
+    html = _LINKS_HTML.replace("<head>", "<head><base href=https://base.example/dir/>").replace("href='/docs/a'", "href=/docs/a").replace("href='../up'", "href=../up")
+    text = _direct(monkeypatch, html)
+    assert "(https://base.example/docs/a)" in text and "(https://base.example/up)" in text and "(https://cdn.example/z)" in text
+    assert "(https://site.example/q?a=1&b=2)" in _direct(monkeypatch, _LINKS_HTML.replace("href='/docs/a'", "href=/q?a=1&b=2"), final="https://site.example/")

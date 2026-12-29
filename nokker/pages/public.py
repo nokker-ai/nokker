@@ -62,7 +62,7 @@ def request_publish(approvals: Any, store: PageStore, meta: PageMeta, *, index: 
                               f"{len(content)} octets) : lisible par n'importe qui qui a le lien, {seen} ; "
                               "dépublier la retire tout de suite"),
                       subject=call.id, strength="strong")
-    turn = Turn(thread_id=meta.thread_id, index=0, input=InputCheck(text=""), channel=PUBLISH_CHANNEL, sender=by)
+    turn = Turn(relayed=False, thread_id=meta.thread_id, index=0, input=InputCheck(text=""), channel=PUBLISH_CHANNEL, sender=by)
     return approvals.request(turn, call, verdict, None)
 
 

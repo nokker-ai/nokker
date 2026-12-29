@@ -179,7 +179,7 @@ class BriefDelivery:
         d["arm_approval_id"] = None
 
     def _request_card(self, owner: str, to: str, sender: str, fp: str) -> str:
-        turn = Turn(thread_id=scoped_thread_id(self._tenant(), f"brief-delivery-{owner}"), index=0,
+        turn = Turn(relayed=False, thread_id=scoped_thread_id(self._tenant(), f"brief-delivery-{owner}"), index=0,
                     input=InputCheck(text=""), channel="kernel", sender=owner)
         call = ToolCall(id=f"brief-mail-{fp[:12]}", name=DELIVERY_TOOL,
                         arguments={"owner": owner, "to": to, "from": sender, "fingerprint": fp})

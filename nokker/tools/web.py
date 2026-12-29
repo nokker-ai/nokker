@@ -44,7 +44,7 @@ from collections import OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -392,6 +392,35 @@ _DIRECT_MAX_CHARS = 20_000
 _DIRECT_MAX_BYTES = 3_000_000
 
 
+_HREF = re.compile(r"""(\bhref\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", re.I)
+_BASE_TAG = re.compile(r"""<base\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", re.I)
+
+
+def _with_absolute_links(html_text: str, page_url: str) -> str:
+    """Chaque `href` de la page devient une adresse ENTIÈRE, résolue comme un navigateur (`urljoin` sur l'adresse finale, ou sur `<base href>`) AVANT l'extraction :
+    le texte rendu montre alors la forme exacte que l'outil enverra si le modèle ouvre le lien. Le texte seul de trafilatura résout mal (« //hôte/x » repasse en http,
+    « #ancre » perd le chemin de la page)."""
+    import html as _html
+
+    base = page_url
+    m = _BASE_TAG.search(html_text)
+    if m:
+        base = urljoin(page_url, _html.unescape(next(g for g in m.groups() if g is not None).strip()))
+
+    def one(mm: re.Match[str]) -> str:
+        raw = next(g for g in mm.groups()[1:] if g is not None)
+        ref = _html.unescape(raw).strip()
+        if not ref or ref.lower().startswith(("javascript:", "data:", "mailto:", "tel:")):
+            return mm.group(0)
+        try:
+            full = urljoin(base, ref)
+        except ValueError:
+            return mm.group(0)
+        return f'{mm.group(1)}"{_html.escape(full, quote=True)}"'
+
+    return _HREF.sub(one, html_text)
+
+
 def _direct_extract(url: str, timeout_s: float) -> dict[str, Any]:
     """Lecture DIRECTE de la page (20.10.2026) : GET gardé du service d'aperçus (SSRF par hop, PII, taille, délai
     global) + texte principal par trafilatura. Aucun tiers, aucune ressource par client, ~0,3-1 s ; les moteurs
@@ -414,7 +443,8 @@ def _direct_extract(url: str, timeout_s: float) -> dict[str, Any]:
         raise WebEngineError(f"type non textuel : {ctype or 'inconnu'}")
     import trafilatura
 
-    text = (trafilatura.extract(body, url=fetched.final_url, include_comments=False, include_tables=True) or "").strip()
+    text = (trafilatura.extract(_with_absolute_links(body, fetched.final_url), url=fetched.final_url, include_comments=False, include_tables=True,
+                                include_links=True) or "").strip()
     if len(text) < _DIRECT_MIN_CHARS:
         raise WebEngineError(f"texte trop court en lecture directe ({len(text)} car.)")
     return {"title": extract_meta(body, fetched.final_url).title, "content": text[:_DIRECT_MAX_CHARS]}

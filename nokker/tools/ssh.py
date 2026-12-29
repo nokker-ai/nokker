@@ -112,6 +112,7 @@ MAX_TIMEOUT_S = 600
 READ_MAX_BYTES = 20_000  # ssh_copy sans local_path : ce qui entre dans la fenêtre ; au-delà, local_path
 READ_HARD_MAX = 25_000
 PROD_RULE = "ops:prod"
+SSH_CARD_RULE = "permissions:ssh"  # carte ordinaire d'une commande hors prod (même libellé que le mode de permissions)
 TRUST_RULE = "ops:trust_host"
 SUBAGENT_MARK = "/sa-"
 
@@ -223,6 +224,18 @@ def _effect_of(name: str) -> Callable[[dict[str, Any]], Effect] | None:
     if name == "ssh_trust":
         return lambda a: Effect.WRITE if str(a.get("fingerprint") or "").strip() else Effect.READ
     return None
+
+
+def _card_subject(name: str, a: dict[str, Any], host: str) -> str:
+    """Ce que la carte montre, ENTIER et sans caractère trompeur : l'hôte, puis la commande (`ssh_run`) ou le chemin DISTANT et, s'il y en a un, le
+    chemin local (`ssh_copy`). Même texte que la cible de la carte (`approvals/target.py`)."""
+    from nokker.approvals.target import visible
+
+    if name == "ssh_copy":
+        remote = str(a.get("remote_path") or "").strip()
+        local = str(a.get("local_path") or "").strip()
+        return f"{visible(host)} : {visible(remote)}" + (f" → {visible(local)}" if local else "")
+    return f"{visible(host)} : {visible(str(a.get('command') or ''))}"
 
 
 def _q(s: str) -> str:
@@ -360,6 +373,12 @@ class SshToolSource:
             return verdict(Decision.DENY, "ops:no_session", mt.pick(mt.SSH_NO_INVENTORY_SESSION))
         name = str(call.arguments.get("host") or "").strip()
         host = inv.get(name)
+        if host is not None and call.name in REMOTE_TOOLS:
+            from nokker.approvals.target import has_hidden_char
+
+            written = [str(call.arguments.get(k) or "") for k in ("command", "remote_path", "local_path")]
+            if any(has_hidden_char(t) for t in written):  # refus d'office : ce que la carte montrerait n'est pas ce que le shell lirait
+                return verdict(Decision.DENY, "ops:hidden_chars", _card_subject(call.name, call.arguments, host.name))
         if host is None:
             known = ", ".join(inv.names()) or mt.pick(mt.TOOL_NONE)
             return verdict(Decision.DENY, "ops:unknown_host",
@@ -380,28 +399,37 @@ class SshToolSource:
             why = hardline_reason(command)
             if why:
                 return verdict(Decision.DENY, "ops:hardline", why)
-            refused = self._window_refusal(getattr(turn, "thread_id", "") or "", host, command)
+            channel = str(getattr(turn, "channel", "") or "")
+            refused = self._window_refusal(getattr(turn, "thread_id", "") or "", host, command, channel)
             if refused:  # `over_user_ask` + fenêtre ouverte, 1er essai d'une famille connue ou d'une composée de lectures
                 return verdict(Decision.DENY, "ops:session_refused", refused)
-            if self.diag is not None and self._window_admits(getattr(turn, "thread_id", "") or "", host, command):
+            if self.diag is not None and self._window_admits(getattr(turn, "thread_id", "") or "", host, command, channel):
                 # Fenêtre de diagnostic : commande de LECTURE admise par la grammaire, sur un hôte de la carte. Le noyau
                 # la reconstruira lui-même à l'exécution ; toute autre commande suit le chemin normal ci-dessous.
                 return verdict(Decision.ALLOW, SESSION_ALLOW_RULE, st.pick(st.RULE_LABEL),
                                code=OVER_USER_ASK if self.diag.cfg.over_user_ask else None)
+
+        # PORTE COMMUNE : tout outil qui se connecte à un hôte par ssh (`REMOTE_TOOLS`) demande une carte, à CHAQUE appel, lecture comprise,
+        # sans égard au rôle, au nom de l'hôte, au mode ni aux règles `allow` (un plancher n'est levé par aucune). Un nouvel outil ssh ajouté à
+        # `REMOTE_TOOLS` la reçoit ici ; tests/unit/tools/test_ssh_card_always.py échoue sinon.
+        if call.name in REMOTE_TOOLS:
             effect = call_effect(spec, call.arguments)
-            if host.role == "prod" and effect is not Effect.READ:
-                return verdict(Decision.HITL, PROD_RULE, f"hôte de prod {host.name} : commande à effet "
-                                                          f"{effect.value} ({command[:200]})", "strong")
+            shown = _card_subject(call.name, call.arguments, host.name)
+            if host.role == "prod":
+                return verdict(Decision.HITL, PROD_RULE, f"hôte de prod {host.name} : commande à effet {effect.value} ({shown})", "strong")
+            if effect is Effect.DESTRUCTIVE:  # carte forte des portes du noyau, conservée
+                return verdict(Decision.HITL, "effect:destructive", shown, "strong")
+            return verdict(Decision.HITL, SSH_CARD_RULE, shown)
         return None
 
     # ── session de diagnostic ──
-    def _window_refusal(self, thread_id: str, host: Host, command: str) -> str | None:
+    def _window_refusal(self, thread_id: str, host: Host, command: str, channel: str = "") -> str | None:
         """Texte de refus (vu du modèle) d'une commande qui sort de la grammaire de la fenêtre, SEULEMENT si l'option
         `over_user_ask` est vraie, la fenêtre ouverte sur cet hôte et la commande d'une famille connue (`admitted_form`, avec
         la forme admise) ou composée de lectures (`compound_read`). UNE fois par commande et par fenêtre : le second essai à
         l'identique, option éteinte, fenêtre fermée ou autre hôte → None (le chemin normal, donc une carte). Ne compte pas
         dans les commandes de la fenêtre."""
-        if self.diag is None or not self.diag.cfg.over_user_ask or self.diag.admits(thread_id, host.name) is None:
+        if self.diag is None or not self.diag.cfg.over_user_ask or self.diag.admits(thread_id, host.name, channel) is None:
             return None
         policy = self.diag.cfg.policy
         try:
@@ -418,9 +446,9 @@ class SshToolSource:
                 return None
         return text if self.diag.first_refusal(thread_id, host.name, command) else None
 
-    def _window_admits(self, thread_id: str, host: Host, command: str) -> bool:
+    def _window_admits(self, thread_id: str, host: Host, command: str, channel: str = "") -> bool:
         assert self.diag is not None
-        if self.diag.admits(thread_id, host.name) is None:
+        if self.diag.admits(thread_id, host.name, channel) is None:
             return False
         try:
             validate(command.strip(), self.diag.cfg.policy)
@@ -479,7 +507,7 @@ class SshToolSource:
             return verdict(Decision.DENY, "ops:session_active",
                            st.pick(st.ALREADY_OPEN).format(until=iso(live.until)))
         fields = card_fields(call.arguments, self.diag.cfg, self._known())
-        return verdict(Decision.HITL, SESSION_RULE, st.pick(st.CARD).format(**fields), "strong")
+        return verdict(Decision.HITL, SESSION_RULE, st.pick(st.CARD).format(**fields) + " " + st.pick(st.CARD_LOGS), "strong")
 
     def _known(self) -> Any:
         try:
@@ -504,7 +532,7 @@ class SshToolSource:
         except _SessionArgError as e:
             return out(e.why, True)
         try:
-            w = self.diag.open(ctx.thread_id, hosts, minutes, clean_reason(reason, self._known()))
+            w = self.diag.open(ctx.thread_id, hosts, minutes, clean_reason(reason, self._known()), ctx.channel)
         except ActiveWindow as e:
             return out(st.pick(st.ALREADY_OPEN).format(until=iso(e.window.until)), True)
         return out({"opened": True, **w.view(), "minutes": minutes, "commands": commands_text().split(", "),
@@ -813,4 +841,4 @@ def is_prod_card(rule: str | None) -> bool:
     return bool(rule) and (rule == PROD_RULE or rule.startswith(PROD_RULE + ":"))
 
 
-__all__ = ["DIAG_TOOLS", "PROD_RULE", "REMOTE_TOOLS", "SSH_TOOLS", "TRUST_RULE", "SshToolSource", "is_prod_card", "ssh_subject"]
+__all__ = ["DIAG_TOOLS", "PROD_RULE", "REMOTE_TOOLS", "SSH_CARD_RULE", "SSH_TOOLS", "TRUST_RULE", "SshToolSource", "is_prod_card", "ssh_subject"]

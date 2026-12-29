@@ -305,6 +305,10 @@ class TurnInput:
     user_text: str
     channel: str = "api"  # telegram | slack | webchat | api | relay
     sender: str | None = None
+    # Origine « venu du web » (passerelle) : posée par le point d'entrée, héritée par tout tour qu'il engendre, jamais perdue
+    # (`nokker/qa/origin.py`). None = inconnue = traitée comme venue de la passerelle ; seul False dit « local, sûr ». Tout site de
+    # `nokker/` qui crée un tour DOIT passer ce champ (test de couverture) : il ne retombe pas sur le défaut par oubli.
+    relayed: bool | None = False
     attachments: list[dict[str, Any]] = field(default_factory=list)
     # Images déjà validées et rangées au magasin (X7) : le noyau ne reçoit jamais d'octets dans le tour.
     images: list[ImageRef] = field(default_factory=list)
@@ -348,6 +352,7 @@ class Turn:
     index: int
     input: InputCheck
     channel: str = "api"
+    relayed: bool | None = False  # voir `TurnInput.relayed` ; lu par `nokker.qa.origin.is_relayed`
     # Délai (ms) avant le PREMIER jeton (texte ou arguments d'outil) du dernier appel modèle ; None hors flux. Journal `appel :` seulement.
     first_token_ms: int | None = field(default=None, repr=False, compare=False)
     sender: str | None = None  # identité de l'humain du tour : un GO ne vaut que venant d'un expéditeur autorisé

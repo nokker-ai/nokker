@@ -524,7 +524,7 @@ class HouseRoom:
         token = _CURRENT.set(p)
         try:
             with tenant_scope(m.tenant_id):
-                turn = rk.run_turn(TurnInput(thread_id=thread, user_text=message, channel=HOUSE_CHANNEL,
+                turn = rk.run_turn(TurnInput(relayed=None, thread_id=thread, user_text=message, channel=HOUSE_CHANNEL,
                                              sender=m.account_id))
         finally:
             _CURRENT.reset(token)

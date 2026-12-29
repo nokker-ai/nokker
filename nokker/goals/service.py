@@ -31,6 +31,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
+from nokker.core.turn import RELAY_CHANNEL
+from nokker.qa import origin
 from nokker.core.turn import Decision, Gate, Turn, TurnInput, Verdict
 from nokker.goals.store import DRIVERS, MODES, Goal
 from nokker.qa.outcomes import (
@@ -404,7 +406,7 @@ class GoalService:
         lines = [ln.strip() for ln in arg.splitlines() if ln.strip()]
         try:
             g = self.start(turn.thread_id, turn.sender or "", lines[0], criteria=lines[1:] or None, mode="goal",
-                           driver="kernel", channel=turn.channel, start_index=turn.index + 1)
+                           driver="kernel", channel=RELAY_CHANNEL if origin.is_relayed(turn) else turn.channel, start_index=turn.index + 1)
         except RubricError as e:
             return f"Objectif refusé : {e}."
         how = CMD_HOW_KERNEL.format(every=_every(g.checkpoint_every)) if g.status == "active" else CMD_HOW_DRAFT
@@ -647,7 +649,7 @@ class GoalService:
         # maintenant), comme un passage Crew ; budget vérifié avant chaque appel modèle.
         rk = dataclasses.replace(kernel, gates=AgentRunGates(inner=kernel.gates, rules=[]), stop_check=stop)
         resolve = getattr(rk, "resolve_lang", None)  # langue résolue à la soumission : compte, puis fil, puis fr
-        inp = TurnInput(thread_id=g.thread_id, user_text=self.continue_text(g), channel=GOAL_CHANNEL,
+        inp = TurnInput(relayed=origin.from_channel(g.channel), thread_id=g.thread_id, user_text=self.continue_text(g), channel=GOAL_CHANNEL,
                         sender=g.owner or None, control="goal_continue",
                         lang=resolve(g.thread_id, g.owner or None) if resolve is not None else None)
         run = self.run_turn or (lambda k, i: k.run_turn(i))

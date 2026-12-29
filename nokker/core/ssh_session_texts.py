@@ -41,6 +41,15 @@ CARD = _t(
     "Sessione di diagnostica in sola lettura su {hosts} per {minutes} minuti, al massimo {max} comandi. "
     "Comandi ammessi: {commands}. Tutto il resto richiede sempre il tuo consenso. Motivo indicato: {reason}")
 
+# Mise en garde de la carte (texte GELÉ par HPC : clé « r. », empreinte propre dans `tests/unit/test_ssh_session_texts_frozen.py`) : la session donne accès aux
+# journaux de la machine, un secret inconnu de Nokker peut s'y trouver.
+CARD_LOGS = _t(
+    "r.card_logs",
+    "Les journaux de la machine sont lisibles dans cette session : un secret que Lokkal ne connaît pas peut s'y trouver.",
+    "The machine's logs can be read in this session: a secret Lokkal does not know about may be in them.",
+    "In dieser Sitzung können die Protokolle der Maschine gelesen werden: Sie können ein Geheimnis enthalten, das Lokkal nicht kennt.",
+    "In questa sessione si possono leggere i log della macchina: potrebbero contenere un segreto che Lokkal non conosce.")
+
 # Cible courte de la carte (une ligne sous le titre).
 TARGET = _t(
     "target",

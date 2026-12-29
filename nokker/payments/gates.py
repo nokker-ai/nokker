@@ -53,7 +53,9 @@ def browser_verdict(payments: Payments | None, call: ToolCall, thread_id: str) -
 
     def card(label: str, value: Any) -> Verdict | None:
         if looks_like_pan(str(value) if value is not None else ""):
-            return _deny(CARD_RULE, CARD_REASON.format(term="numéro de carte"), call)
+            from nokker.core import model_texts as mt
+
+            return _deny(CARD_RULE, mt.pick(mt.CARD_LIKE_REFUSED), call)
         term = card_field(label)
         if term:
             return _deny(CARD_RULE, CARD_REASON.format(term=term), call)

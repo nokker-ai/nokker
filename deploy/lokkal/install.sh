@@ -116,6 +116,7 @@ fr_text() {
     'checksum not found: %s.sha256') f="empreinte introuvable : %s.sha256";;
     'wrong sha256 checksum of the package: aborted') f="empreinte sha256 du paquet incorrecte : abandon";;
     'package signature verified (cosign)') f="signature du paquet vérifiée (cosign)";;
+    'package signature: cosign could not get the public keys of the signing service (sigstore), and the keys built into this installer do not settle it. Nothing says the package is bad, but it is not verified: aborted, nothing was changed. Try again later or from another network.') f="signature du paquet : cosign n'a pas pu obtenir les clés publiques du service de signature (sigstore), et les clés fournies avec cet installeur ne permettent pas de trancher. Rien n'indique que le paquet est mauvais, mais il n'est pas vérifié : abandon, rien n'a été changé. Réessayez plus tard ou depuis un autre réseau.";;
     'cosign signature of the package invalid or missing: aborted') f="signature cosign du paquet invalide ou absente : abandon";;
     'installer of version %s') f="installeur de la version %s";;
     'backing up before the update (if the backup fails, nothing is updated)') f="sauvegarde avant la mise à jour (si elle échoue, rien n'est mis à jour)";;
@@ -719,19 +720,82 @@ fetch "$PKG" "$TMP/$PKG" || die 'download failed: %s/%s' "$BASE" "$PKG"
 fetch "$PKG.sha256" "$TMP/$PKG.sha256" || die 'checksum not found: %s.sha256' "$PKG"
 [ "$(sha256 "$TMP/$PKG")" = "$(cut -d' ' -f1 "$TMP/$PKG.sha256")" ] || die 'wrong sha256 checksum of the package: aborted'
 # Authenticité (en plus de l'intégrité du .sha256, servi au même endroit) : si cosign est là, la pièce doit être signée
-# par le workflow de release de $REPO sur un tag lokkal-v. Code retour : 0 vérifiée, 2 pas de cosign, 1 tout le reste
-# (signature absente ou fausse, cosign qui ne s'exécute pas : 126, 127…).
+# par le workflow de release de $REPO sur un tag lokkal-v. Code retour : 0 vérifiée, 2 pas de cosign, 3 clés du service de
+# signature introuvables (réseau, 403…) sans que rien ne dise la signature fausse, 1 tout le reste (signature absente ou
+# fausse, cosign qui ne s'exécute pas : 126, 127…). Seuls 0 et 2 laissent continuer.
 ID_RE="^https://github\\.com/$(printf %s "$REPO" | sed 's/\./\\./g')/\\.github/workflows/lokkal-images\\.yml@refs/tags/lokkal-v"
+# SIG-BEGIN (testé par deploy/lokkal/tests/signature.sh)
+# cosign va chercher les clés publiques de sigstore chez Google (tuf-repo-cdn.sigstore.dev) ; certains réseaux y reçoivent un 403, et une bonne
+# signature passait alors pour fausse. On vérifie donc D'ABORD avec les clés publiques ci-dessous (sans réseau : tout est dans la pièce de
+# signature), PUIS, si elles ne suffisent pas (clés renouvelées depuis cette version), avec celles que cosign télécharge, comme avant.
+# Copiées de la racine de confiance de sigstore (cosign initialize, 27.12.2026) : fulcio_v1 et son intermédiaire, rekor, ctfe_2022.
+sig_keys() { # $1 = dossier
+  cat > "$1/fulcio.pem" <<'EOF'
+-----BEGIN CERTIFICATE-----
+MIIB9zCCAXygAwIBAgIUALZNAPFdxHPwjeDloDwyYChAO/4wCgYIKoZIzj0EAwMw
+KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y
+MTEwMDcxMzU2NTlaFw0zMTEwMDUxMzU2NThaMCoxFTATBgNVBAoTDHNpZ3N0b3Jl
+LmRldjERMA8GA1UEAxMIc2lnc3RvcmUwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAAT7
+XeFT4rb3PQGwS4IajtLk3/OlnpgangaBclYpsYBr5i+4ynB07ceb3LP0OIOZdxex
+X69c5iVuyJRQ+Hz05yi+UF3uBWAlHpiS5sh0+H2GHE7SXrk1EC5m1Tr19L9gg92j
+YzBhMA4GA1UdDwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRY
+wB5fkUWlZql6zJChkyLQKsXF+jAfBgNVHSMEGDAWgBRYwB5fkUWlZql6zJChkyLQ
+KsXF+jAKBggqhkjOPQQDAwNpADBmAjEAj1nHeXZp+13NWBNa+EDsDP8G1WWg1tCM
+WP/WHPqpaVo0jhsweNFZgSs0eE7wYI4qAjEA2WB9ot98sIkoF3vZYdd3/VtWB5b9
+TNMea7Ix/stJ5TfcLLeABLE4BNJOsQ4vnBHJ
+-----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICGjCCAaGgAwIBAgIUALnViVfnU0brJasmRkHrn/UnfaQwCgYIKoZIzj0EAwMw
+KjEVMBMGA1UEChMMc2lnc3RvcmUuZGV2MREwDwYDVQQDEwhzaWdzdG9yZTAeFw0y
+MjA0MTMyMDA2MTVaFw0zMTEwMDUxMzU2NThaMDcxFTATBgNVBAoTDHNpZ3N0b3Jl
+LmRldjEeMBwGA1UEAxMVc2lnc3RvcmUtaW50ZXJtZWRpYXRlMHYwEAYHKoZIzj0C
+AQYFK4EEACIDYgAE8RVS/ysH+NOvuDZyPIZtilgUF9NlarYpAd9HP1vBBH1U5CV7
+7LSS7s0ZiH4nE7Hv7ptS6LvvR/STk798LVgMzLlJ4HeIfF3tHSaexLcYpSASr1kS
+0N/RgBJz/9jWCiXno3sweTAOBgNVHQ8BAf8EBAMCAQYwEwYDVR0lBAwwCgYIKwYB
+BQUHAwMwEgYDVR0TAQH/BAgwBgEB/wIBADAdBgNVHQ4EFgQU39Ppz1YkEZb5qNjp
+KFWixi4YZD8wHwYDVR0jBBgwFoAUWMAeX5FFpWapesyQoZMi0CrFxfowCgYIKoZI
+zj0EAwMDZwAwZAIwPCsQK4DYiZYDPIaDi5HFKnfxXx6ASSVmERfsynYBiX2X6SJR
+nZU84/9DZdnFvvxmAjBOt6QpBlc4J/0DxvkTCqpclvziL6BCCPnjdlIB3Pu3BxsP
+mygUY7Ii2zbdCdliiow=
+-----END CERTIFICATE-----
+EOF
+  cat > "$1/rekor.pub" <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2G2Y+2tabdTV5BcGiBIx0a9fAFwr
+kBbmLSGtks4L3qX6yYY0zufBnhC8Ur/iy55GhWP/9A/bY2LhC30M9+RYtw==
+-----END PUBLIC KEY-----
+EOF
+  cat > "$1/ctfe.pub" <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEiPSlFi0CmFTfEjCUqF9HuCEcYXNK
+AaYalIJmBZ8yyezPjTqhxrKBpMnaocVtLJBI1eM3uXnQzQGAJdJ4gs9Fyw==
+-----END PUBLIC KEY-----
+EOF
+}
+sig_check() { # $1 = pièce, $2 = sa signature ; 0 bonne, 1 fausse, 3 clés introuvables
+  _k=$(mktemp -d) || return 1; sig_keys "$_k"
+  if SIGSTORE_ROOT_FILE="$_k/fulcio.pem" SIGSTORE_REKOR_PUBLIC_KEY="$_k/rekor.pub" SIGSTORE_CT_LOG_PUBLIC_KEY_FILE="$_k/ctfe.pub" \
+       cosign verify-blob --offline --bundle "$2" --certificate-identity-regexp "$ID_RE" \
+       --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >"$_k/local" 2>&1 \
+     || cosign verify-blob --bundle "$2" --certificate-identity-regexp "$ID_RE" \
+       --certificate-oidc-issuer https://token.actions.githubusercontent.com "$1" >"$_k/net" 2>&1; then _s=0
+  # Contenu ou signataire qui ne correspondent pas : fausse, que le réseau réponde ou non.
+  elif grep -qiE 'matching bundle to payload|none of the expected identities|invalid signature' "$_k/local" "$_k/net"; then _s=1
+  elif grep -qiE 'tuf|dial tcp|no such host|i/o timeout|connection refused|proxyconnect|status( code)?:? *[45][0-9][0-9]|forbidden' "$_k/net"; then _s=3
+  else _s=1; fi
+  rm -rf "$_k"; return $_s
+}
+# SIG-END
 verify_sig() {
   need cosign || return 2
   fetch "$1.sigstore.json" "$TMP/$1.sigstore.json" 2>/dev/null || return 1
-  cosign verify-blob --bundle "$TMP/$1.sigstore.json" --certificate-identity-regexp "$ID_RE" \
-    --certificate-oidc-issuer https://token.actions.githubusercontent.com "$TMP/$1" >/dev/null 2>&1 || return 1
+  sig_check "$TMP/$1" "$TMP/$1.sigstore.json"
 }
 sig=0; verify_sig "$PKG" || sig=$?   # set -e : le code doit être capté, sinon le script sort ici sans message
 case $sig in
   0) say 'package signature verified (cosign)';;
   1) die 'cosign signature of the package invalid or missing: aborted';;
+  3) die 'package signature: cosign could not get the public keys of the signing service (sigstore), and the keys built into this installer do not settle it. Nothing says the package is bad, but it is not verified: aborted, nothing was changed. Try again later or from another network.';;
   # signature non vérifiée : dit à voix haute
   2) warn 'cosign is not installed: the package SIGNATURE WAS NOT VERIFIED (only its sha256, served from the same place).'
      warn 'To verify it: install cosign (https://docs.sigstore.dev/cosign/system_config/installation/), then run this command again.'
@@ -789,8 +853,7 @@ rollback_ok() { # $1 = version précédente ; 0 si son paquet se télécharge et
     _r=0
     if need cosign; then
       rb_get "$_b" "$_p.sigstore.json" "$_w/$_p.sigstore.json" 2>/dev/null \
-        && cosign verify-blob --bundle "$_w/$_p.sigstore.json" --certificate-identity-regexp "$ID_RE" \
-             --certificate-oidc-issuer https://token.actions.githubusercontent.com "$_w/$_p" >/dev/null 2>&1 || _r=1
+        && sig_check "$_w/$_p" "$_w/$_p.sigstore.json" || _r=1
     fi
   fi
   rm -rf "$_w"; return $_r
@@ -849,7 +912,11 @@ update_backup() { # $1 = backup.sh de la version cible
     if ! rollback_ok "$_old"; then
       say 'the package of version %s could not be downloaded and checked: without it, you cannot go back on your own. Keep this backup.' "$_old"; confirm_no_return
     elif [ "$_safe" = 1 ]; then
-      say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_abs/backup.sh" "$_arc" "$_abs"
+      # Le retour repose le backup.sh de l'ANCIENNE version ; jusqu'à la 9.48.2 il vide trace_calls sans le dire. La restauration se fait donc
+      # avec celui de cette version-ci, gardé à côté (un seul : le précédent est remplacé).
+      _bk="$_abs/backup.sh"
+      if rm -f "$DIR"/backup-for-return.sh && cp "$1" "$DIR/backup-for-return.sh" && chmod 700 "$DIR/backup-for-return.sh"; then _bk="$_abs/backup-for-return.sh"; fi
+      say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_bk" "$_arc" "$_abs"
       defect_notice "$_old"
     else
       say 'the way back cannot be shown safely for this folder or file name: keep this backup, and ask for help before going back'; confirm_no_return
@@ -1462,7 +1529,7 @@ done
 if ! core_stable; then
   warn 'the core does not stay up (it stops or restarts): Nokker Lokkal is NOT working. Logs: docker compose -p %s logs core' "$PROJECT"
   if [ "$MODE" = update ] && [ "${_safe:-0}" = 1 ] && [ -n "${_old:-}" ]; then
-    say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_abs/backup.sh" "$_arc" "$_abs"
+    say 'to go back: first sh "%s" --update --version %s --dir "%s", then sh "%s" restore "%s" --dir "%s"' "$_abs/install.sh" "$_old" "$_abs" "$_bk" "$_arc" "$_abs"
   fi
   exit 1
 fi
@@ -1495,7 +1562,7 @@ if [ "${NOKKER_NO_CLI:-0}" != 1 ]; then
   # pas "$TMP/nokker" : c'est le dossier du paquet extrait
   if fetch "$BIN" "$TMP/$BIN" 2>/dev/null && fetch "$BIN.sha256" "$TMP/$BIN.sha256" 2>/dev/null \
      && [ "$(sha256 "$TMP/$BIN")" = "$(cut -d' ' -f1 "$TMP/$BIN.sha256")" ] \
-     && { verify_sig "$BIN"; [ $? -ne 1 ]; }; then
+     && { _s=0; verify_sig "$BIN" || _s=$?; [ $_s = 0 ] || [ $_s = 2 ]; }; then
     install -m 755 "$TMP/$BIN" "$DIR/bin/nokker"
     case ":$PATH:" in *":$DIR/bin:"*) ;; *)
       for rc in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.profile"; do

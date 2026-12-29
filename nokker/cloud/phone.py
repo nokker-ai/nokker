@@ -700,7 +700,7 @@ class PhoneService:
         from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
         from nokker.tenancy.context import scoped_thread_id
 
-        turn = Turn(thread_id=scoped_thread_id(tenant, f"phone-enroll-{account}"), index=0, input=InputCheck(text=""),
+        turn = Turn(relayed=False, thread_id=scoped_thread_id(tenant, f"phone-enroll-{account}"), index=0, input=InputCheck(text=""),
                     channel="kernel", sender=account)
         fp = e["key_fp"][:8]
         # arguments VUS par le client (contrat de front) ; `requested_from` : l'appareil qui demande, qui ne signe pas

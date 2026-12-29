@@ -20,7 +20,8 @@ from typing import Any
 
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolSpec, call_effect
-from nokker.core.turn import RELAY_CHANNEL, Decision, Effect, Gate, InputCheck, ToolCall, ToolResult, Turn, Verdict
+from nokker.qa.origin import is_relayed
+from nokker.core.turn import Decision, Effect, Gate, InputCheck, ToolCall, ToolResult, Turn, Verdict
 from nokker.payments.cardmask import mask_card_text, mask_tool_text
 from nokker.qa.secrets import KnownSecrets, _handle_salt, _type_name, redact, redact_messages
 from nokker.qa.untrusted import APPROVAL_TAG, DATE_TAG, neutralize_approval, neutralize_date, neutralize_env
@@ -373,6 +374,40 @@ class Allowlist:
 # ─────────────────────────────── implémentation du port Invariants ───────────────────────────────
 
 
+TYPING_GESTURES = frozenset({"browser_type", "browser_fill", "browser_fill_form", "browser_select_option", "browser_evaluate", "browser_run_code"})
+
+
+def pan_last4(value: Any, depth: int = 0) -> str | None:
+    """Les QUATRE derniers chiffres du premier numéro de carte plausible trouvé dans une valeur d'argument (jamais plus), ou None."""
+    from nokker.payments.detect import card_last4
+
+    if depth > 6:
+        return None
+    if isinstance(value, str):
+        return card_last4(value)
+    items = value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ()
+    for v in items:
+        found = pan_last4(v, depth + 1)
+        if found:
+            return found
+    return None
+
+
+def _has_pan(value: Any, depth: int = 0) -> bool:
+    """Un numéro de carte plausible dans une valeur d'argument, à n'importe quelle profondeur (texte, liste, objet)."""
+    from nokker.payments.detect import looks_like_pan
+
+    if depth > 6:
+        return False
+    if isinstance(value, str):
+        return looks_like_pan(value)
+    if isinstance(value, dict):
+        return any(_has_pan(v, depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_pan(v, depth + 1) for v in value)
+    return False
+
+
 @dataclass
 class DeterministicInvariants:
     """Implémentation du port `nokker.core.ports.Invariants` — couche 1 déterministe.
@@ -438,18 +473,25 @@ class DeterministicInvariants:
         # Données de carte (PAYMENTS §2 bis), drapeau `payments` allumé ou non : un outil `browser_*` du modèle ne
         # tape jamais un numéro de carte ni dans un champ de carte — le remplissage appartient à l'agent de paiement.
         # Même règle et même texte que les portes de paiement (`payments:card_field`).
-        if call.name.startswith("browser_"):
-            from nokker.payments.detect import looks_like_pan
-            from nokker.payments.gates import CARD_REASON, CARD_RULE, browser_verdict
+        # Reconnu comme navigateur par la MÊME reconnaissance que le plancher d'envoi (nom préfixé, sosie, serveur « chrome »…, dans le doute aussi), sous le nom
+        # du geste ; et un numéro de carte dans l'argument de TOUT outil d'un serveur extérieur est refusé : aucun outil tiers n'a besoin d'un numéro tapé par le modèle.
+        from nokker.tools.url_guard import browser_gesture
+
+        source = str(getattr(spec, "source", "") or "")
+        gesture = browser_gesture(call.name, source)
+        if gesture is not None:
+            from nokker.payments.gates import CARD_RULE, browser_verdict
 
             v = None
-            if call.name in ("browser_type", "browser_fill", "browser_fill_form", "browser_select_option"):
-                v = browser_verdict(None, call, turn.thread_id)
-            elif call.name == "browser_evaluate" and looks_like_pan(str((call.arguments or {}).get("function") or "")):
-                v = Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule=CARD_RULE,
-                            reason=CARD_REASON.format(term="numéro de carte"), subject=subject)
+            if gesture in TYPING_GESTURES:  # saisie dans une page : refus sec (champ de carte, ou valeur qui est un numéro de carte)
+                v = browser_verdict(None, dataclasses.replace(call, name=gesture), turn.thread_id)
+                if v is None and _has_pan(call.arguments):
+                    v = Verdict(gate=Gate.ACTION, decision=Decision.DENY, layer=1, rule=CARD_RULE,
+                                reason=mt.pick(mt.CARD_LIKE_REFUSED), subject=subject)
             if v is not None:
                 return v
+        # Tout AUTRE outil d'un serveur connecté dont un argument ressemble à un numéro de carte : pas un refus, une carte forte posée avant le mode et les règles
+        # (`PermissionGates._card_like_floor`).
 
         from nokker.approvals.target import LOCAL_COMMAND_MAX, MAX_LEN, command_too_long
 
@@ -464,13 +506,13 @@ class DeterministicInvariants:
         if call.name == HOUSEHOLD_INVITE and str(getattr(spec, "source", "")) == HOUSEHOLD_SOURCE:
             # Inviter ouvre l'accès au foyer (mémoire, quota commun), pas seulement un mail : TOUJOURS une carte, quelle que soit
             # l'allowlist, forte quand le tour vient du web ; jamais approuvable d'un toc (`knock/policy.py`).
-            relayed = turn.channel == RELAY_CHANNEL
+            relayed = is_relayed(turn)
             return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1,
                            rule="household:invite:relayed" if relayed else "household:invite",
                            reason=mt.pick(mt.INV_HOUSEHOLD_INVITE).format(email=_invitee(call.arguments)), subject=subject,
                            strength="strong" if relayed else "standard")
 
-        if effect in (Effect.DESTRUCTIVE, Effect.SEND_EXTERNAL, Effect.SPEND) and turn.channel == RELAY_CHANNEL:
+        if effect in (Effect.DESTRUCTIVE, Effect.SEND_EXTERNAL, Effect.SPEND) and is_relayed(turn):
             # Tour venu du web (relais, X10) : un GO textuel ne lève jamais la carte forte, même d'un expéditeur
             # autorisé, et l'allowlist n'y change rien : signature au téléphone.
             return Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=f"effect:{effect.value}:relayed",

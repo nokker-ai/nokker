@@ -354,6 +354,19 @@ class BaseApprovals:
 
     # ─────────────────────── port Approvals (core/ports.py) ───────────────────────
 
+    def _card_target_with_host(self, turn: Turn, call: ToolCall) -> str | None:
+        """Cible de la carte ; pour un dépôt de fichier par le navigateur, l'hôte de la page qui le recevra s'y ajoute (le fichier part vers cet hôte)."""
+        target = card_target(call.name, call.arguments, self.known)
+        if target and call.name == "browser_file_upload":
+            from urllib.parse import urlsplit
+
+            from nokker.tools import url_guard
+
+            page = url_guard.browser_page(current_tenant_or_none() or "", turn.thread_id)
+            host = urlsplit(page[0]).hostname if page and page[0] else None
+            target = f"{target}\n→ {host or 'site inconnu'}"
+        return target
+
     def request(self, turn: Turn, call: ToolCall, verdict: Verdict, advice: str | None, *,
                 notify: bool = True) -> Approval:
         """`notify=False` : la carte n'est pas encore poussée aux humains (relecteur automatique en cours, §8) ;
@@ -364,7 +377,7 @@ class BaseApprovals:
             tool_name=call.name, arguments=dict(call.arguments), args_sha256=args_sha256(call.arguments),
             strength=verdict.strength or "standard", rule=verdict.rule, reason=verdict.reason, advice=advice,
             status="pending", created_at=now, expires_at=now + self.default_ttl_s, call_id=call.id or None,
-            reason_code=verdict.code, target=card_target(call.name, call.arguments, self.known),
+            reason_code=verdict.code, target=self._card_target_with_host(turn, call),
         )
         note_card(approval.id)  # génération d'arrêt à la création : approuvée après un arrêt du fil, elle ne s'exécute pas
         self._store_approval(approval)

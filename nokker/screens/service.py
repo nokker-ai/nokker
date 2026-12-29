@@ -189,7 +189,7 @@ class ScreenService:
                                                       event=T.CARD_EVENT if _has_event(s.spec) else ""),
                           subject=call.id,
                           strength="strong")
-        turn = Turn(thread_id=s.thread_id, index=0, input=InputCheck(text=""), channel=PUBLISH_CHANNEL, sender=by)
+        turn = Turn(relayed=False, thread_id=s.thread_id, index=0, input=InputCheck(text=""), channel=PUBLISH_CHANNEL, sender=by)
         card = self.approvals.request(turn, call, verdict, None)
         self._pending[s.screen_id] = getattr(card, "id", "")
         return card

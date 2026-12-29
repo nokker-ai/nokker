@@ -616,7 +616,7 @@ class ProvenanceGuard:
             return None
         if bad:
             return Finding(arg=arg, kind=kind, value=value, origins=bad)
-        if self.strict and strict_kind and not seen:
+        if self.strict and strict_kind and (not seen or mail):  # un destinataire vu seulement dans une source interne n'est pas connu pour autant
             return Finding(arg=arg, kind=kind, value=value, origins=[])
         return None
 

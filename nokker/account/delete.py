@@ -34,7 +34,7 @@ def request(approvals: Any, account: Any, tenant_id: str) -> Any:
     for a in approvals.pending():  # visibles dans le locataire courant seulement
         if a.thread_id == thread and a.tool_name == ACTION:
             return a
-    turn = Turn(thread_id=thread, index=0, input=InputCheck(text="suppression du compte"), channel=ACCOUNT_CHANNEL,
+    turn = Turn(relayed=False, thread_id=thread, index=0, input=InputCheck(text="suppression du compte"), channel=ACCOUNT_CHANNEL,
                 sender=account.account_id)
     call = ToolCall(id=f"del-{int(time.time())}", name=ACTION, arguments={"account_id": account.account_id})
     verdict = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule="account:delete", reason=REASON,

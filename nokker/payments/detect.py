@@ -15,6 +15,8 @@ toute façon sans numéro de carte, que l'agent ne saisit jamais.
 """
 from __future__ import annotations
 
+import bisect
+import functools
 import re
 import unicodedata
 
@@ -94,7 +96,7 @@ def pay_button(label: str | None) -> str | None:
     return _has_term(norm, PAY_BUTTON_TERMS)
 
 
-_DIGIT_RUN = re.compile(r"(?<!\d)(?:\d[ \-]?){13,19}(?!\d)")
+_DIGIT_RUN = re.compile(r"(?<!\d)(?:\d(?:\.(?=\d{3})|[ \-\u00a0]{0,2})){12,19}(?!\d)")  # le point sépare des groupes de 3 chiffres ou plus : « …242.0 » est une décimale
 
 
 def _luhn(digits: str) -> bool:
@@ -109,6 +111,117 @@ def _luhn(digits: str) -> bool:
     return total % 10 == 0
 
 
+def _real_network(digits: str) -> bool:
+    """Préfixe ET longueur d'un réseau de cartes réel : Visa (4 ; 13, 16, 19), Mastercard (51-55 et 2221-2720 ; 16), Amex (34, 37 ; 15), Diners (300-305, 36, 38 ; 14),
+    JCB (3528-3589 ; 16-19), Discover (6011, 644-649, 65 ; 16-19), UnionPay (62 ; 16-19), Maestro (50, 56-69 ; 12-19). Avec la clé de Luhn, un identifiant
+    quelconque de 16 chiffres (horodatage, colis, identifiant de message) n'est arrêté qu'une fois sur trente environ, pas une fois sur dix."""
+    n, p2, p3, p4 = len(digits), int(digits[:2]), int(digits[:3]), int(digits[:4])
+    if digits[0] == "4":
+        return n in (13, 16, 19)
+    if n == 16 and (51 <= p2 <= 55 or 2221 <= p4 <= 2720):
+        return True
+    if n == 15 and p2 in (34, 37):
+        return True
+    if n == 14 and (300 <= p3 <= 305 or p2 in (36, 38)):
+        return True
+    if 16 <= n <= 19 and (3528 <= p4 <= 3589 or p4 == 6011 or 644 <= p3 <= 649 or p2 in (65, 62)):
+        return True
+    return 12 <= n <= 19 and (p2 == 50 or 56 <= p2 <= 69)
+
+
+# Longueur ISO 13616 par pays (code pays + clé + numéro de compte, sans espaces). Un pays inconnu de la table : toute longueur de 15 à 34 dont la clé mod 97 est juste.
+_IBAN_LENGTH = {"CH": 21, "LI": 21, "DE": 22, "AT": 20, "FR": 27, "IT": 27, "GB": 22, "ES": 24, "NL": 18, "BE": 16, "LU": 20, "PT": 25, "IE": 22, "DK": 18,
+                "SE": 24, "NO": 15, "FI": 18, "PL": 28, "CZ": 24, "SK": 24, "HU": 28, "GR": 27, "MC": 27, "SM": 27, "MT": 31, "CY": 28, "HR": 21, "SI": 19,
+                "RO": 24, "BG": 22, "LT": 20, "LV": 21, "EE": 20, "IS": 26, "TR": 26, "AE": 23, "SA": 24}
+_IBAN_START = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2}\d{2}")
+
+
+def _iban_at(text: str, i: int, length: int | None) -> tuple[int, str] | None:
+    """Lit l'IBAN qui commence à `text[i]` : les caractères alphanumériques, avec UN séparateur (espace, insécable) entre eux au plus ; `length` caractères exactement
+    (jamais un mot de plus). Rend (fin, IBAN compact) ou None."""
+    got: list[str] = []
+    j = i
+    while j < len(text) and (length is None or len(got) < length):
+        c = text[j]
+        if c.isascii() and c.isalnum():
+            got.append(c)
+        elif c in " \u00a0" and got and j + 1 < len(text) and text[j + 1].isascii() and text[j + 1].isalnum():
+            pass
+        else:
+            break
+        j += 1
+    return (j, "".join(got)) if got else None
+
+
+@functools.lru_cache(maxsize=16)
+def _valid_iban_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """Intervalles (début, fin) des IBAN VALIDES du texte (code pays, deux chiffres, longueur du pays, clé mod 97), calculés UNE fois par texte."""
+    from nokker.redact.rules import iban_mod97
+
+    out: list[tuple[int, int]] = []
+    for m in _IBAN_START.finditer(text):
+        country = m.group(0)[:2]
+        length = _IBAN_LENGTH.get(country)
+        for n in ([length] if length else range(15, 35)):
+            got = _iban_at(text, m.start(), n)
+            if got is None:
+                continue
+            stop, compact = got
+            if len(compact) != n or (stop < len(text) and text[stop].isascii() and text[stop].isalnum()):
+                continue
+            if iban_mod97(compact):
+                out.append((m.start(), stop))
+                break
+    return tuple(out)
+
+
+def inside_valid_iban(text: str, start: int, end: int) -> bool:
+    """Les chiffres `text[start:end]` font-ils partie d'un IBAN VALIDE ? Seuls ces chiffres-là sont écartés, jamais « tout ce qui suit deux lettres » ni un mot voisin."""
+    while end > start and text[end - 1] in " -.\u00a0":  # la série de chiffres peut finir par son séparateur
+        end -= 1
+    while start < end and text[start] in " -.\u00a0":
+        start += 1
+    spans = _valid_iban_spans(text)
+    k = bisect.bisect_right(spans, (start, 1 << 62))
+    return any(s <= start and end <= e for s, e in spans[max(0, k - 3):k])
+
+
+def is_card_number(digits: str) -> bool:
+    """LA reconnaissance d'un numéro de carte, pour les chiffres seuls : 12 à 19 chiffres, préfixe et longueur d'un réseau réel, clé de Luhn. Utilisée par le refus
+    (`looks_like_pan`) ET par le masquage du texte de la personne (`cardmask`) : un seul jugement."""
+    return 12 <= len(digits) <= 19 and digits.isdigit() and _luhn(digits) and _real_network(digits)
+
+
+_SEP = r"[ \-\u00a0.]"
+# Formes de GROUPES d'une carte écrite à la main : 4-4-4-4, 4-6-5 (Amex), 4-6-4 (Diners), 4-4-4-4-3 (19 chiffres). Une série de groupes entiers est jugée seule : « 4111 1111 1111 1111 12/28 »,
+# « facture 28 4111 … », « … 1111 123 » ne collent plus la date ou le numéro voisin au numéro (on jugerait 18 chiffres au lieu de 16).
+_CARD_SHAPES = tuple(re.compile(rf"(?<![\d]){body}(?![\d])") for body in (
+    rf"\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{3}}", rf"\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}{_SEP}\d{{4}}",
+    rf"\d{{4}}{_SEP}\d{{6}}{_SEP}\d{{5}}", rf"\d{{4}}{_SEP}\d{{6}}{_SEP}\d{{4}}", r"(?<![.\d])\d{13,19}(?!\.?\d|[eE][+-]?\d)"))
+
+
+def card_shape_spans(text: str) -> list[tuple[int, int]]:
+    """Les séries de groupes de la FORME d'une carte (4-4-4-4, 4-6-5, 4-6-4, 4-4-4-4-3) qui sont un numéro de carte (`is_card_number`) et hors d'un IBAN valide."""
+    out: list[tuple[int, int]] = []
+    for rx in _CARD_SHAPES:
+        for m in rx.finditer(text):
+            digits = re.sub(r"\D", "", m.group(0))
+            if is_card_number(digits) and not inside_valid_iban(text, m.start(), m.end()):
+                out.append((m.start(), m.end()))
+    return out
+
+
+def card_last4(text: str) -> str | None:
+    """Les quatre derniers chiffres du premier numéro de carte de `text`, pris sur la SOUS-FORME reconnue (jamais sur une série qui déborde sur une date ou un code), ou None."""
+    spans = sorted(card_shape_spans(text))
+    if spans:
+        return re.sub(r"\D", "", text[spans[0][0]:spans[0][1]])[-4:]
+    for m in _DIGIT_RUN.finditer(text):
+        if is_card_number(re.sub(r"\D", "", m.group(0))) and not inside_valid_iban(text, m.start(), m.end()):
+            return re.sub(r"\D", "", m.group(0))[-4:]
+    return None
+
+
 def looks_like_pan(text: str | None) -> bool:
     """Vrai si `text` contient un numéro de carte plausible : 13 à 19 chiffres (espaces ou tirets permis entre eux),
     clé de Luhn valide. Un IBAN (lettres en tête) ou un numéro de suivi qui échoue à Luhn ne compte pas."""
@@ -116,12 +229,12 @@ def looks_like_pan(text: str | None) -> bool:
         return False
     text = str(text)
     for m in _DIGIT_RUN.finditer(text):
-        if re.search(r"[A-Za-z]{2}\s?$", text[max(0, m.start() - 3):m.start()]):  # IBAN (CH93 …) : pas une carte
+        if inside_valid_iban(text, m.start(), m.end()):  # chiffres d'un VRAI IBAN (code pays, clé mod 97 juste) : pas une carte ; « voici 4242… » n'en est pas un
             continue
         digits = re.sub(r"\D", "", m.group(0))
-        if 13 <= len(digits) <= 19 and _luhn(digits):
+        if is_card_number(digits):
             return True
-    return False
+    return bool(card_shape_spans(text))
 
 
 def looks_like_secret_code(text: str | None) -> bool:

@@ -492,12 +492,20 @@ def test_g5_address_given_by_the_user_is_normal_even_if_also_in_a_mail():
     assert g.check(tc("mail_send", to="bob@example.com"), MAIL_SEND, t) == []  # l'utilisateur l'a écrite : elle blanchit
 
 
-def test_g5_address_of_a_mail_header_is_normal_for_a_reply():
+def test_g5_address_of_a_mail_header_is_flagged_unknown_for_a_reply():
+    """Décision de la 9.48.5 : une adresse vue seulement dans l'en-tête d'un mail lu (source interne) n'est pas « connue » : la carte la signale
+    (origine inconnue) au lieu de la laisser partir ; l'adresse écrite par la personne reste connue (test suivant)."""
     g = _strict_guard()
     t = turn("Réponds-lui.")
     g.begin_turn(t)
     g.record(t, tc("mail_read"), None, res("mail_read", mail("dan@example.com", "On se voit jeudi ?")))
-    assert g.check(tc("mail_send", to="dan@example.com"), MAIL_SEND, t) == []
+    v = g.check(tc("mail_send", to="dan@example.com"), MAIL_SEND, t)
+    assert len(v) == 1 and v[0].rule == "provenance:envoi" and "origine inconnue" in v[0].reason
+    g2 = _strict_guard()
+    t2 = turn("Réponds à dan@example.com.")
+    g2.begin_turn(t2)
+    g2.record(t2, tc("mail_read"), None, res("mail_read", mail("dan@example.com", "On se voit jeudi ?")))
+    assert g2.check(tc("mail_send", to="dan@example.com"), MAIL_SEND, t2) == []
 
 
 def test_g5_default_keeps_the_old_laundering_and_the_flag_is_read_from_config():

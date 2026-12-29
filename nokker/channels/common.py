@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from nokker.approvals.rule_labels import norm_lang
+from nokker.channels.audio import VoiceError, VoiceLimit, VoiceUnavailable
 from nokker.core.turn import Turn, TurnInput
 from nokker.telegram.pairing import TTL, MemoryPairing, PairingStore, _sha, new_code
 from nokker.tenancy.context import scoped_thread_id, tenant_of_thread, tenant_scope
@@ -47,6 +48,7 @@ TEXTS = {
         "pair_private": "L'appairage se fait en message privé, jamais dans un canal.",
         "text_only": "Pour l'instant, je ne lis ici que les messages texte et les notes vocales.",
         "voice_off": "Les notes vocales ne sont pas activées sur ce canal : écris-moi ton message.",
+        "voice_unavailable": "Je ne peux pas lire les notes vocales pour l'instant : écris-moi ton message.",
         "voice_empty": "Je n'ai rien compris dans cette note vocale. Réessaie, ou écris-moi.",
         "voice_big": "Cette note vocale est trop longue pour moi. Coupe-la, ou écris-moi.",
         "rate": "Doucement : trop de messages d'un coup. Je reprends dans une minute.",
@@ -67,6 +69,7 @@ TEXTS = {
         "pair_private": "Pairing happens in a direct message, never in a channel.",
         "text_only": "For now I only read text messages and voice notes here.",
         "voice_off": "Voice notes aren't enabled on this channel: please type your message.",
+        "voice_unavailable": "I can't read voice notes right now: please type your message.",
         "voice_empty": "I couldn't make out this voice note. Try again, or type it.",
         "voice_big": "This voice note is too long for me. Split it, or type it.",
         "rate": "Easy: too many messages at once. I'll pick up again in a minute.",
@@ -87,6 +90,7 @@ TEXTS = {
         "pair_private": "Die Verknüpfung erfolgt in einer Direktnachricht, nie in einem Kanal.",
         "text_only": "Im Moment lese ich hier nur Textnachrichten und Sprachnachrichten.",
         "voice_off": "Sprachnachrichten sind in diesem Kanal nicht aktiviert: Schreibe mir deine Nachricht.",
+        "voice_unavailable": "Ich kann Sprachnachrichten gerade nicht lesen: Schreibe mir deine Nachricht.",
         "voice_empty": "Ich habe in dieser Sprachnachricht nichts verstanden. Versuche es noch einmal oder schreibe mir.",
         "voice_big": "Diese Sprachnachricht ist mir zu lang. Kürze sie oder schreibe mir.",
         "rate": "Langsam: Zu viele Nachrichten auf einmal. Ich mache in einer Minute weiter.",
@@ -107,6 +111,7 @@ TEXTS = {
         "pair_private": "Il collegamento si fa in un messaggio privato, mai in un canale.",
         "text_only": "Per ora qui leggo solo messaggi di testo e note vocali.",
         "voice_off": "Le note vocali non sono attive su questo canale: scrivimi il tuo messaggio.",
+        "voice_unavailable": "Al momento non posso leggere le note vocali: scrivimi il tuo messaggio.",
         "voice_empty": "Non ho capito nulla di questa nota vocale. Riprova, oppure scrivimi.",
         "voice_big": "Questa nota vocale è troppo lunga per me. Dividila, oppure scrivimi.",
         "rate": "Con calma: troppi messaggi tutti insieme. Riprendo tra un minuto.",
@@ -329,26 +334,16 @@ class FasterWhisperTranscriber:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def transcribe(self, data: bytes, mime: str) -> str:
-        import os
-        import tempfile
+        from nokker.channels.voice_client import decode_remote
 
+        audio = decode_remote(data, mime)  # lu par le décodeur ISOLÉ (autre conteneur) : ici seulement des nombres ; faster-whisper ne rouvre aucun fichier
         with self._lock:
             if self._impl is None:
                 from faster_whisper import WhisperModel  # extra stt-whisper ; absent → l'appelant répond voice_off
 
                 self._impl = WhisperModel(self.model, device=self.device, compute_type=self.compute_type)
-        suffix = ".ogg" if "ogg" in (mime or "") else ".m4a" if "mp4" in (mime or "") else ".audio"
-        fd, path = tempfile.mkstemp(suffix=suffix)
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(data)
-            segments, _info = self._impl.transcribe(path, vad_filter=True)
-            return " ".join(s.text.strip() for s in segments).strip()
-        finally:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        segments, _info = self._impl.transcribe(audio, vad_filter=True)
+        return " ".join(s.text.strip() for s in segments).strip()
 
 
 # ─────────────────────────────── message entrant → tour ───────────────────────────────
@@ -429,7 +424,19 @@ class ChannelCore:
                 except VoiceTooBig:
                     self._say(msg, t["voice_big"])
                     return
-                text = (self.transcriber.transcribe(data, mime) or "").strip()
+                try:
+                    text = (self.transcriber.transcribe(data, mime) or "").strip()
+                except VoiceLimit:
+                    self._say(msg, t["voice_big"])
+                    return
+                except VoiceUnavailable:
+                    logger.warning("décodeur de notes vocales indisponible, canal %s", self.channel)
+                    self._say(msg, t["voice_unavailable"])
+                    return
+                except VoiceError:
+                    logger.info("note vocale refusée, canal %s", self.channel)  # jamais le contenu
+                    self._say(msg, t["voice_empty"])
+                    return
                 if not text:
                     self._say(msg, t["voice_empty"])
                     return
@@ -443,7 +450,7 @@ class ChannelCore:
                     except Exception:  # noqa: BLE001 — confort seulement
                         pass
                 msg_lang = norm_lang(msg.lang)  # langue annoncée par le canal pour ce message, sinon le noyau résout
-                inp = TurnInput(thread_id=scoped_thread_id(account.tenant_id, msg.thread_key), user_text=text,
+                inp = TurnInput(relayed=False, thread_id=scoped_thread_id(account.tenant_id, msg.thread_key), user_text=text,
                                 channel=self.channel, sender=account.account_id, lang=msg_lang,
                                 lang_recognized=msg_lang is not None)
                 turn = self.run_turn(inp)
@@ -497,6 +504,9 @@ class Dispatcher:
 # ─────────────────────────────── cartes d'approbation ───────────────────────────────
 
 
+CARD_REASON_MAX = 500  # la carte du canal annonce, elle ne décide pas : un motif plus long est coupé AVEC le nombre de signes cachés
+
+
 @dataclass(frozen=True)
 class Card:
     text: str
@@ -512,7 +522,8 @@ def card_for(approval: Any, lang: str, app_url: str, scrub: Callable[[str], str]
     strong = getattr(approval, "strength", "standard") == "strong"
     lines = [t["card"].format(tool=approval.tool_name)]
     if getattr(approval, "reason", ""):
-        lines.append(str(approval.reason)[:500])
+        reason = str(approval.reason)
+        lines.append(reason if len(reason) <= CARD_REASON_MAX else f"{reason[:CARD_REASON_MAX]}… (+{len(reason) - CARD_REASON_MAX})")
     lines.append(t["card_strong"] if strong else t["card_standard"])
     return Card(text=scrub("\n".join(lines)), label=t["open"],
                 url=f"{app_url.rstrip('/')}/approvals/{approval.id}", strong=strong)

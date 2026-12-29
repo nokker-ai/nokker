@@ -629,11 +629,35 @@
 "fr": "15cc185fb0c53200",
 "it": "6bf9b59fbbf28c52"
 },
+"gate.browser_act_card": {
+"de": "8df8f653388f6772",
+"en": "ca9da69adcc6c6ed",
+"fr": "ab7e0df4348d6a32",
+"it": "280360e6be73ff95"
+},
+"gate.browser_typed_secret_refused": {
+"de": "0a82d3f0f2e4c4be",
+"en": "780c50483e699d9e",
+"fr": "440d31c43fb3a835",
+"it": "20280e8e29ab3150"
+},
 "gate.call_cancelled": {
 "de": "4b78d5270c7cd7e1",
 "en": "f7f8c3b57871d7d5",
 "fr": "41ec83e785264569",
 "it": "6930bc7da10a7565"
+},
+"gate.card_like_card": {
+"de": "52c2720d56d505a0",
+"en": "108d95b536359f4a",
+"fr": "a07bf85160218c69",
+"it": "4c705a4074b10fee"
+},
+"gate.card_like_refused": {
+"de": "b603a53b8806dbe2",
+"en": "0ca88d8eac715f98",
+"fr": "c638fe94596a3566",
+"it": "f865e9b195f052b1"
 },
 "gate.command_too_long": {
 "de": "11c1082e6465e10a",

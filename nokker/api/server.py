@@ -93,6 +93,7 @@ from nokker.core import tool_loop_guard as _tool_loop_guard
 from nokker.core.controls import ANY_ACCOUNT, STEER_MAX_CHARS
 from nokker.core.loop import DIRECT_CHANNEL, Kernel
 from nokker.core.ports import Approval, Invariants, Proof
+from nokker.qa import origin as origin_mod
 from nokker.core.turn import RELAY_CHANNEL, Decision, Gate, Tier, Turn, TurnInput, Verdict
 from nokker.core.stops import StopBook
 from nokker.core.turn_lock import TurnLocks
@@ -496,7 +497,7 @@ def self_context_hook(*, local_api: Any = None, cloud: Any = None,
                 name: str | None = socket.gethostname()
             except OSError:
                 name = None
-            return self_context_mod.render(channel=channel, place="linked" if turn.channel == RELAY_CHANNEL else "local",
+            return self_context_mod.render(channel=channel, place="linked" if origin_mod.is_relayed(turn) else "local",
                                            local_name=name, lang=lang, models=model_pair)
         if code_session is not None and getattr(turn, "thread_id", None):
             try:  # fil d'une session de code du cloud : le bac à sable, pas « cloud, aucune machine liée » (prod 06.12)
@@ -1382,7 +1383,7 @@ def configure_phone_tools(config: NokkerConfig, kernel: Any, hub: Any, tenancy: 
 
         def launch(thread_id: str, sender: str, channel: str, text: str, attached: str) -> None:
             try:
-                inp = TurnInput(thread_id=thread_id, user_text=text, channel=channel, sender=sender,
+                inp = TurnInput(relayed=False, thread_id=thread_id, user_text=text, channel=channel, sender=sender,
                                 attached=attached, control=PHONE_CONTINUE)
                 if hub is not None:
                     hub.ensure_thread_for_turn(thread_id, sender, text)
@@ -2832,7 +2833,7 @@ def configure_code_sessions(config: NokkerConfig, kernel: Kernel, *, hub: Any = 
         from nokker.store.conn import known_tenants
 
         def forge_turn(thread_id: str, text: str) -> Any:
-            return kernel.run_turn(TurnInput(thread_id=thread_id, user_text=text, channel=FORGE_CHANNEL,
+            return kernel.run_turn(TurnInput(relayed=False, thread_id=thread_id, user_text=text, channel=FORGE_CHANNEL,
                                              sender=FORGE_SENDER))
 
         forge_triggers = ForgeTriggers(sessions=svc, store=PgForgeStore(dsn) if dsn else MemoryForgeStore(),
@@ -3417,7 +3418,7 @@ def stdio_card_request(kernel: Any, thread_id: str, declaration: dict[str, Any])
         return False
     from nokker.local.api import LOCAL_OWNER
 
-    return isinstance(kernel.direct_call(thread_id, "mcp_server_add", dict(declaration), sender=LOCAL_OWNER), str)
+    return isinstance(kernel.direct_call(thread_id, "mcp_server_add", dict(declaration), sender=LOCAL_OWNER, relayed=False), str)
 
 
 def mcp_stdio_setup(config: NokkerConfig, local_api: Any, on_catalog: Any = None, taken: list[str] | None = None,
@@ -3898,6 +3899,12 @@ def _telegram_card_url(a: Approval) -> str | None:
         return None
 
 
+def _decide_on_computer(tool_name: str, arguments: Any) -> bool:
+    from nokker.approvals.target import decide_on_computer
+
+    return decide_on_computer(tool_name, arguments)
+
+
 def _target_stats_fields(a: Approval) -> dict[str, Any]:
     from nokker.approvals.target import target_stats
 
@@ -3924,6 +3931,7 @@ def approval_to_json(a: Approval) -> dict[str, Any]:
     effect = a.rule.split(":")[1] if a.rule.startswith("effect:") else None
     from nokker.approvals.rule_labels import rule_label, rule_labels, rule_source
     from nokker.browserlive.live import live as _browser_live
+    from nokker.approvals.target import redact_arguments
 
     # Lot V3 (docs/BROWSER-LIVE.md §1) : carte posée pendant une session navigateur → `context.browser`.
     lv = _browser_live()
@@ -3932,7 +3940,7 @@ def approval_to_json(a: Approval) -> dict[str, Any]:
     advice_risk, advice = parse_advice(a.advice)
     return {
         "id": a.id, "thread_id": a.thread_id, "turn_index": a.turn_index, "channel": a.channel,
-        "tool_name": a.tool_name, "arguments": a.arguments, "args_sha256": a.args_sha256, "effect": effect,
+        "tool_name": a.tool_name, "arguments": redact_arguments(a.arguments), "args_sha256": a.args_sha256, "effect": effect,
         "rule": a.rule, "rule_label": rule_label(a.rule), "rule_labels": rule_labels(a.rule),
         "rule_source": rule_source(a.rule), "reason": a.reason, "reason_code": a.reason_code, "advice": advice, "advice_risk": advice_risk, "strength": a.strength,
         "status": a.status,
@@ -3948,6 +3956,7 @@ def approval_to_json(a: Approval) -> dict[str, Any]:
         **({"target": a.target} if a.target else {}),
         # Longueur d'origine de la cible et « coupée à l'affichage ? » : dérivées des arguments à la lecture (rien de stocké).
         **_target_stats_fields(a),
+        **({"decide_on_computer": True} if _decide_on_computer(a.tool_name, a.arguments) else {}),  # ssh trop long pour la face : pas d'accord depuis la Mini App
         # Texte COMPLET caviardé (même fonction que `target`), LOCAL seulement : jamais dans le dépôt vers nokker.ai (approvals/target.py).
         **_full_text_fields(a),
         # Commande qui LANCE un fichier : « contenu non affiché ici » tant que le fichier n'est pas suivi (approvals/runs_file.py).
@@ -4253,7 +4262,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     if held is not None and stops.stopped_since(thread_id, held):
                         return  # fil arrêté pendant que la réponse attendait sa place : le tour ne démarre pas
                     k = (resolver(thread_id) if resolver is not None else None) or kernel
-                    k.run_turn(TurnInput(thread_id=thread_id, user_text=text, channel=channel, sender=LOCAL_OWNER))
+                    k.run_turn(TurnInput(relayed=False, thread_id=thread_id, user_text=text, channel=channel, sender=LOCAL_OWNER))
                 finally:
                     lock.release()
             except Exception:  # noqa: BLE001 — la réponse HTTP est déjà partie ; le tour raté est au journal
@@ -5281,7 +5290,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 return
             try:
                 with tenant_scope(tenant_of_thread(thread_id)):
-                    out = kernel.direct_call(thread_id, name, arguments, sender=LOCAL_OWNER)
+                    out = kernel.direct_call(thread_id, name, arguments, sender=LOCAL_OWNER, relayed=self._via_relay())
             finally:
                 if lock is not None:
                     lock.release()
@@ -5297,7 +5306,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if lock is not None and not lock.acquire(blocking=False):
                 return None
             try:
-                return kernel.direct_call(thread_id, name, arguments, sender=user)
+                return kernel.direct_call(thread_id, name, arguments, sender=user, relayed=self._via_relay())
             finally:
                 if lock is not None:
                     lock.release()
@@ -5527,7 +5536,10 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
             if card is None:
                 self._json(404, {"error": {"message": "carte inconnue"}})
                 return
-            from nokker.tools.ssh import is_prod_card
+            from nokker.tools.ssh import SSH_CARD_RULE, is_prod_card
+
+            if card.tool_name in ("ssh_run", "ssh_copy") and card.rule == SSH_CARD_RULE and card.strength != "strong":
+                scope, rule = "once", None  # une carte ssh ordinaire ne dispense jamais la suivante : « session » ou « toujours » vaut « une fois », aucune règle posée
 
             from nokker.pages.public import is_publish_card
 
@@ -6359,7 +6371,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     with tenant_scope(tenant):
                         fetched, result = svc.explicit_fetch(grant)
                         svc._note(tid, index, "phone_fetched", fetched)  # noqa: SLF001
-                        inp = TurnInput(thread_id=tid, user_text=svc.turn_text(grant["url"]), channel="web",
+                        inp = TurnInput(relayed=False, thread_id=tid, user_text=svc.turn_text(grant["url"]), channel="web",
                                         sender=sender, attached=svc.attached(grant["url"], fetched, result))
                         inp.control = PHONE_FETCH
                         hub.ensure_thread_for_turn(tid, sender, inp.user_text)
@@ -6640,9 +6652,11 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     budget = body.get("budget")
                     if budget is not None and not isinstance(budget, dict):
                         raise RubricError("budget : un objet")
+                    if self._via_relay():
+                        origin_mod.mark(tid)  # le fil devient relayé pour de bon : l'objectif et ses tours le restent
                     g = svc.start(tid, sender, str(body.get("text") or ""), criteria=body.get("criteria"),
                                   mode=str(body.get("mode") or "goal"), driver=str(body.get("driver") or "kernel"),
-                                  budget=budget, checkpoint_every=body.get("checkpoint_every"), channel="api",
+                                  budget=budget, checkpoint_every=body.get("checkpoint_every"), channel=RELAY_CHANNEL if self._via_relay() else "api",
                                   start_index=kernel.store.next_index(tid))
                     self._json(201, {"goal": goal_json(g)})
                     return
@@ -6857,7 +6871,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     return
                 if sub == "messages" and method == "POST":
                     out = hub.send_message(sid(body.get("from_thread", "")), tid, str(body.get("text", "")),
-                                           ask=bool(body.get("ask", False)), sender=sender)
+                                           ask=bool(body.get("ask", False)), sender=sender, relayed=self._via_relay())
                     self._json(202 if out.get("ask") else 200, out)
                     return
             m = _RE_THREAD_EXPORT.match(path)
@@ -6947,7 +6961,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                     return
             m = _RE_BUBBLE_ACTION.match(path)
             if m and method == "POST":
-                out = hub.action(m.group(1), sender, m.group(2))
+                out = hub.action(m.group(1), sender, m.group(2), relayed=self._via_relay())
                 self._json(202 if out.get("accepted") else 200, out)
                 return
             m = _RE_APP_CALL.match(path)
@@ -6980,7 +6994,7 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 self._json(409, {"error": {"message": "un tour est en cours sur ce fil"}})
                 return
             try:
-                out = kernel.app_tool_call(rec.thread_id, rec.server, name, arguments, sender=sender)
+                out = kernel.app_tool_call(rec.thread_id, rec.server, name, arguments, sender=sender, relayed=self._via_relay())
             finally:
                 lock.release()
             if isinstance(out, str):
@@ -7845,7 +7859,8 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
 
                 attached = "\n\n".join(x for x in (VOICE_HINT, attached) if x)
             req_lang = rule_labels_mod.request_lang()  # langue de la requête (`?lang=`, Accept-Language), sinon None
-            inp = TurnInput(thread_id=thread_id, user_text=user_text, channel=channel, sender=sender, images=refs,
+            inp = TurnInput(thread_id=thread_id, user_text=user_text, channel=channel, relayed=self._via_relay(),
+                            sender=sender, images=refs,
                             attached=attached, texts=device.records if device is not None else [],
                             lang=req_lang, lang_recognized=req_lang is not None, ui_lang=rule_labels_mod.ui_lang(),
                             surface=self_context_mod.normalize_surface(self.headers.get("X-Nokker-Surface")),
@@ -8453,6 +8468,12 @@ def make_handler(kernel: Kernel, api_keys: dict[str, str], ledger: LedgerBackend
                 if bad is not None:
                     self._json(400, bad)
                     return
+                if decision == "approve" and body.get("init_data"):  # décision venue de la Mini App Telegram
+                    seen = approvals.get(m.group(1))
+                    if seen is not None and _decide_on_computer(seen.tool_name, seen.arguments):
+                        self._json(403, {"error": {"code": "decide_on_computer",
+                                                   "message": "commande trop longue pour ce téléphone : à décider sur l'ordinateur"}})
+                        return
                 try:
                     decided = approvals.decide(m.group(1), decision, proof, reason=reason)
                 except (ApprovalError, DeviceError) as e:
@@ -8735,7 +8756,7 @@ def setup_guard(kernel: Kernel, setup: Any, web_url: str, run_turn: Any, tier_ke
                 tok = code()
             except Exception:  # noqa: BLE001 — sans code, le lien reste valable (`nokker open /setup` plus tard)
                 tok = None
-        turn = Turn(thread_id=inp.thread_id, index=kernel.store.next_index(inp.thread_id),
+        turn = Turn(relayed=False, thread_id=inp.thread_id, index=kernel.store.next_index(inp.thread_id),
                     input=kernel.invariants.check_input(inp.user_text), channel=inp.channel, sender=inp.sender,
                     reply=base)
         turn.messages.append(Message(role="assistant", content=base))
@@ -9523,7 +9544,7 @@ def serve(config: NokkerConfig | None = None, kernel: Kernel | None = None,
 
             def desktop_launch(thread_id: str, sender: str, channel: str, text: str, attached: str) -> None:
                 try:
-                    inp = TurnInput(thread_id=thread_id, user_text=text, channel=channel, sender=sender,
+                    inp = TurnInput(relayed=False, thread_id=thread_id, user_text=text, channel=channel, sender=sender,
                                     attached=attached, control=DESKTOP_CONTINUE)
                     if hub is not None:
                         hub.ensure_thread_for_turn(thread_id, sender, text)

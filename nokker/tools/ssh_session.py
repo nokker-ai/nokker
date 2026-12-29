@@ -134,6 +134,7 @@ class Window:
     max: int
     used: int = 0
     reason: str = ""
+    channel: str = ""  # canal du tour qui l'a ouverte : la dispense ne vaut que pour ce canal (vide = jamais de dispense)
     # Refus déjà donnés avec une forme admise dans CETTE fenêtre (hôte, commande normalisée) : le second essai à l'identique
     # suit le chemin normal (une carte). Borné ; ne compte pas dans `max`.
     refused: set = field(default_factory=set)
@@ -199,7 +200,7 @@ class DiagSessions:
         with self._lock:
             return self._fresh(self.thread_key(thread_id))
 
-    def open(self, thread_id: str, hosts: list[str], minutes: int, reason: str) -> Window:
+    def open(self, thread_id: str, hosts: list[str], minutes: int, reason: str, channel: str = "") -> Window:
         """Ouvre UNE fenêtre ; refuse (`ActiveWindow`) s'il y en a une valable : elle ne se prolonge pas, le modèle
         ne la remplace pas (il doit la fermer, puis obtenir une nouvelle carte)."""
         key = self.thread_key(thread_id)
@@ -214,7 +215,7 @@ class DiagSessions:
                 self._grants.pop(g, None)
             w = Window(thread_id=key, hosts=tuple(dict.fromkeys(hosts)), opened=now,
                        until=now + min(minutes, self.cfg.minutes_max) * 60.0, max=self.cfg.max_commands,
-                       reason=reason)
+                       reason=reason, channel=str(channel or ""))
             self._w[key] = w
             self._publish("opened", w)
             return w
@@ -226,11 +227,13 @@ class DiagSessions:
             return self._drop(key, "closed")
 
     # ── dispense de carte, commande par commande ──
-    def admits(self, thread_id: str, host: str) -> Window | None:
-        """La fenêtre qui couvre `host` pour ce fil, ou None (autre fil, autre hôte, échue, épuisée)."""
+    def admits(self, thread_id: str, host: str, channel: str = "") -> Window | None:
+        """La fenêtre qui couvre `host` pour ce fil ET ce canal, ou None (autre fil, autre hôte, échue, épuisée, canal différent de celui qui l'a ouverte, absent ou inconnu)."""
         with self._lock:
             w = self._fresh(self.thread_key(thread_id))
-            return w if w is not None and host in w.hosts else None
+            if w is None or host not in w.hosts or not channel or not w.channel or channel != w.channel:
+                return None
+            return w
 
     def first_refusal(self, thread_id: str, host: str, command: str) -> bool:
         """Vrai la PREMIÈRE fois que cette commande (même hôte, mêmes mots) est refusée avec une forme dans la fenêtre ouverte ;

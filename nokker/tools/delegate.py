@@ -92,6 +92,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from nokker.qa import origin
 from nokker.approvals.rule_labels import current_lang, norm_lang
 from nokker.core import model_texts as mt
 from nokker.core.ports import ToolContext, ToolSpec
@@ -1810,7 +1811,7 @@ class DelegateToolSource:
             ch.kernel = kernel
             if ch.cancelled:  # annulé pendant la construction : rien ne part
                 return dict(ch.result)
-            turn = kernel.run_turn(TurnInput(thread_id=ch.thread_id, user_text=self._prompt(ch),
+            turn = kernel.run_turn(TurnInput(relayed=origin.inherit(ctx), thread_id=ch.thread_id, user_text=self._prompt(ch),
                                              channel=CHILD_CHANNEL, sender=ctx.sender, lang=ch.lang))
             self._account(ch, turn)
             if getattr(turn, "calls", None):
@@ -1818,7 +1819,7 @@ class DelegateToolSource:
             if ch.schema is not None and not turn.error and not turn.pending_approvals:
                 ok, errors = validate_reply(turn.reply, ch.schema, ch.lang)
                 if not ok:
-                    turn = kernel.run_turn(TurnInput(thread_id=ch.thread_id, user_text=retry_message(errors, ch.lang),
+                    turn = kernel.run_turn(TurnInput(relayed=origin.inherit(ctx), thread_id=ch.thread_id, user_text=retry_message(errors, ch.lang),
                                                      channel=CHILD_CHANNEL, sender=ctx.sender, lang=ch.lang))
                     self._account(ch, turn)
                     ok, errors = validate_reply(turn.reply, ch.schema, ch.lang)

@@ -185,3 +185,60 @@ def test_base64_padding_inside_handle(text, pad):
         assert body not in out and "=" not in out.replace("api_key=", "").replace("token=", ""), out
         assert out.rstrip('"').endswith("]"), out
         assert redact(out).text == out
+
+
+# ───────── « mot de passe » en quatre langues, codes courts à mot de contexte ─────────
+#
+# Règle : `MOT-CLÉ [complément] (:|=) VALEUR` — la valeur est un seul jeton ; elle reste lisible quand c'est le début d'une
+# phrase (mot fait de lettres, tirets et apostrophes, SANS chiffre ni symbole, non guillemeté, suivi d'un autre mot).
+# Code court : 4 à 8 chiffres (3+3 groupés admis) juste derrière un mot de contexte (OTP, 2FA, vérification…) ; « code »
+# nu = séparateur direct et exactement 6 chiffres ; « PIN » = séparateur explicite.
+_PW_VALUE = "hunter2-factice"
+_PW_KEYS = ("password", "passwd", "pwd", "mot de passe", "mdp", "Passwort", "Kennwort", "parola d'ordine", "Password")
+_PW_MODES = (dict(weak=True), dict(weak=False, tool_keywords=True))
+
+
+@pytest.mark.parametrize("mode", _PW_MODES, ids=("weak", "tool"))
+@pytest.mark.parametrize("key", _PW_KEYS)
+@pytest.mark.parametrize("form", ("{k}: {v}", "{k} = {v}", "{k}={v}", '{k}: "{v}"', "{k}: '{v}'", '"{k}": "{v}"', "  {k}: {v}  # note"))
+def test_password_keyword_forms_are_masked(key, form, mode):
+    text = form.format(k=key, v=_PW_VALUE)
+    assert _PW_VALUE not in redact(text, None, **mode).text, text
+
+
+@pytest.mark.parametrize("mode", _PW_MODES, ids=("weak", "tool"))
+def test_password_env_variable_is_masked(mode):
+    for text in (f"PASSWORD={_PW_VALUE}", f"DB_PASSWORD={_PW_VALUE}", f"export PASSWORD='{_PW_VALUE}'"):
+        assert _PW_VALUE not in redact(text, None, **mode).text, text
+
+
+@pytest.mark.parametrize("mode", _PW_MODES, ids=("weak", "tool"))
+def test_password_sentences_and_placeholders_stay_readable(mode):
+    for text in ("password: voir le guide", "le mot de passe : demande-le à Paul", "Passwort: siehe Anleitung",
+                 "parola d'ordine: chiedilo a Paolo", "password: demande-le à Paul", "Pour changer le mot de passe, ouvrez les réglages",
+                 "Forgot your password? Click here.", "Das Passwort muss 12 Zeichen haben."):
+        assert redact(text, None, **mode).text == text, text
+
+
+def test_password_code_forms_stay_readable_in_a_tool_result():
+    for text in ("password: ${DB_PASSWORD}", "password = os.environ['DB_PASSWORD']", "db_password: compute-token-v2",
+                 "pwd: /home/user/project"):
+        assert redact(text, None, weak=False, tool_keywords=True).text == text, text
+
+
+@pytest.mark.parametrize("mode", _PW_MODES, ids=("weak", "tool"))
+@pytest.mark.parametrize("text", (
+    "Votre code de vérification est 482915", "Your verification code is 482915", "Ihr Bestätigungscode lautet 482915",
+    "Il tuo codice di verifica è 482915", "OTP: 482915", "2FA code: 482915", "code : 482915", "Code: 482 915",
+    "code de sécurité = 4829", "PIN : 4829", "the pin is 4829"))
+def test_short_code_with_context_word_is_masked(text, mode):
+    out = redact(text, None, **mode).text
+    assert not any(d in out for d in ("482915", "482 915", "4829")), out
+
+
+@pytest.mark.parametrize("mode", _PW_MODES, ids=("weak", "tool"))
+def test_numbers_without_context_word_are_not_masked(mode):
+    for text in ("Facture du 27.12.2026, montant 482915 CHF", "Commande n° 482915", "NPA 1204 Genève", "code postal : 1204",
+                 "code postal 123456", "code d'erreur : 500", "code 404", "code : 404", "le code source est 123456 lignes",
+                 "version 1.482915", "tel +41 22 482 915", "pin 483920 is not labelled", "ref: 482915"):
+        assert redact(text, None, **mode).text == text, text

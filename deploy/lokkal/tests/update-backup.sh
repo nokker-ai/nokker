@@ -97,7 +97,7 @@ if command -v openssl >/dev/null 2>&1; then
 fi
 
 # 5. update_backup (extraite de install.sh) ---------------------------------------------------------------------------------------
-sed -n '/^# UPDATE-BACKUP-BEGIN/,/^# UPDATE-BACKUP-END/p' "$HERE/install.sh" > "$T/ub.sh"
+sed -n '/^# SIG-BEGIN/,/^# SIG-END/p;/^# UPDATE-BACKUP-BEGIN/,/^# UPDATE-BACKUP-END/p' "$HERE/install.sh" > "$T/ub.sh"
 sed -n '/^FIRST_SAFE_VERSION=/,/^defect_notice() {/p;/^defect_notice() {/,/^}/p' "$HERE/install.sh" | awk '!seen[$0]++ || /^}/ || /^  /' >> "$T/ub.sh"
 [ -s "$T/ub.sh" ] && ok || fail "update_backup introuvable dans install.sh"
 grep -q '^\[ "\$MODE" = update \] && update_backup ' "$HERE/install.sh" && ok || fail "install.sh n'appelle pas update_backup en mode --update"
@@ -133,7 +133,9 @@ harness "$BK" 0
 verifie "update_backup réussie : code" "$RC" 0
 contient "update_backup réussie : suite" "$OUT" "FIN-NORMALE"
 contient "update_backup réussie : chemin" "$OUT" "backup kept: $T/home/nokker-backups/nokker-backup-"
-contient "update_backup réussie : commande de retour" "$OUT" "to go back: first sh \"$DIR/install.sh\" --update --version 0.1.0-rc.9.45 --dir \"$DIR\", then sh \"$DIR/backup.sh\" restore \"$T/home/nokker-backups/"
+contient "update_backup réussie : commande de retour" "$OUT" "to go back: first sh \"$DIR/install.sh\" --update --version 0.1.0-rc.9.45 --dir \"$DIR\", then sh \"$DIR/backup-for-return.sh\" restore \"$T/home/nokker-backups/"
+# le retour repose l'ancien backup.sh : la restauration se fait avec celui de la version cible, gardé à côté
+cmp -s "$DIR/backup-for-return.sh" "$BK" && ok || fail "backup-for-return.sh n'est pas le backup.sh de la version cible"
 # 5b. sauvegarde qui échoue : refus net, rien après
 ( export FAKE_EMPTY_DB=nokker; harness "$BK" 0; printf '%s\n%s\n' "$RC" "$OUT" > "$T/r" ); RC=$(sed -n 1p "$T/r"); OUT=$(sed 1d "$T/r")
 verifie "sauvegarde en échec : code" "$RC" 1
@@ -166,7 +168,7 @@ CMD1=${LINE%%, then sh *}; CMD2="sh ${LINE#*, then sh }"
 contient "commande 1 : --dir porte le dossier entre guillemets" "$CMD1" "--dir \"$DS\""
 contient "commande 2 : --dir porte le dossier entre guillemets" "$CMD2" "--dir \"$DS\""
 contient "commande 1 : script entre guillemets" "$CMD1" "sh \"$DS/install.sh\" "
-contient "commande 2 : script et archive entre guillemets" "$CMD2" "sh \"$DS/backup.sh\" restore \"$T/home2/nokker-backups/"
+contient "commande 2 : script et archive entre guillemets" "$CMD2" "sh \"$DS/backup-for-return.sh\" restore \"$T/home2/nokker-backups/"
 # commande 1 : un installeur factice écrit ses arguments, un par ligne : le dossier avec espace doit arriver en UN argument
 cp "$DS/install.sh" "$T/install.keep" 2>/dev/null || true
 printf '#!/bin/sh\nfor a; do printf "<%%s>\\n" "$a"; done\n' > "$DS/install.sh"

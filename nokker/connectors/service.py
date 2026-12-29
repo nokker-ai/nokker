@@ -537,7 +537,7 @@ class Connectors:
         from nokker.tenancy.context import scoped_thread_id
 
         fp = fingerprint(owner, st.id, grantee.account_id, level)
-        turn = Turn(thread_id=scoped_thread_id(self._current_tenant(), f"connector-grant-{owner}"), index=0,
+        turn = Turn(relayed=False, thread_id=scoped_thread_id(self._current_tenant(), f"connector-grant-{owner}"), index=0,
                     input=InputCheck(text=""), channel="kernel", sender=owner)
         call = ToolCall(id=f"grant-{fp[:12]}-{secrets.token_hex(3)}", name=GRANT_TOOL,
                         arguments={"owner": owner, "connector_id": st.id, "grantee": grantee.account_id,

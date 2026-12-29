@@ -626,9 +626,13 @@ function wireCardActions(approval, initData, onDecide = handleDecision) {
     } catch {
       /* ignore */
     }
-    mainButtonHandler = () => onDecide("approve", approval, initData);
-    tg.MainButton.setParams({ text: "Approuver", is_visible: true, is_active: true });
-    tg.MainButton.onClick(mainButtonHandler);
+    if (approval?.decide_on_computer) {
+      tg.MainButton.hide(); // commande trop longue pour ce téléphone : pas d'accord ici, seulement le refus
+    } else {
+      mainButtonHandler = () => onDecide("approve", approval, initData);
+      tg.MainButton.setParams({ text: "Approuver", is_visible: true, is_active: true });
+      tg.MainButton.onClick(mainButtonHandler);
+    }
   }
 
   if (hasSecondary) {

@@ -55,8 +55,9 @@ WORKDIR /opt/nokker
 # `COPY` (déjà clonée, `.git` déjà retiré par le workflow) : un install éditable importe
 # depuis cet arbre au runtime — ne jamais le supprimer après ce COPY.
 COPY --from=hermes-pruned /h ./hermes-src
+COPY pip-constraints.txt ./
 RUN pip install --no-cache-dir --upgrade pip; \
-    pip install --no-cache-dir -e "./hermes-src[messaging,stt-whisper]"
+    pip install --no-cache-dir -c pip-constraints.txt -e "./hermes-src[messaging,stt-whisper]"
 
 # --- le paquet nokker (noyau, F2+) --------------------------------------------------------
 # `--no-deps` sur l'install de `nokker` lui-même : on ne laisse PAS pip re-résoudre les dépendances
@@ -67,8 +68,8 @@ RUN pip install --no-cache-dir --upgrade pip; \
 # CI du 17.10.2026 (build job échoué), pas qu'une note en l'air.
 COPY pyproject.toml README.md ./
 COPY nokker ./nokker
-RUN pip install --no-cache-dir --no-deps -e .; \
-    pip install --no-cache-dir "mcp==2.0.0" "psycopg[binary]>=3.2" "httpx>=0.28" "pyyaml>=6.0" "cryptography>=42" "httpcore>=1.0" "trafilatura>=2.3"
+RUN pip install --no-cache-dir -c pip-constraints.txt --no-deps -e .; \
+    pip install --no-cache-dir -c pip-constraints.txt "mcp==2.0.0" "psycopg[binary]>=3.2" "httpx>=0.28" "pyyaml>=6.0" "cryptography>=42" "httpcore>=1.0" "trafilatura>=2.3"
 
 # --- moteur CortHeXis : mémoire longue directe de Lokkal (nokker/memory/corthexis.py, X1b), mémoire de session du
 # « never clear » (nokker/context/corthexis_index.py), mémoire de projet (X1) ---
@@ -82,8 +83,8 @@ ARG CORTHEXIS_SHA256=fb1c7772629bb8eb1667b84294bbacb5448d17afc392cd8a70878b4d147
 RUN set -eu; \
     curl -fsSL -o /tmp/corthexis.tar.gz "https://github.com/ninabot-ch/corthexis/archive/${CORTHEXIS_COMMIT}.tar.gz"; \
     echo "${CORTHEXIS_SHA256}  /tmp/corthexis.tar.gz" | sha256sum -c -; \
-    pip install --no-cache-dir --no-deps /tmp/corthexis.tar.gz; rm /tmp/corthexis.tar.gz; \
-    pip install --no-cache-dir "psycopg-pool>=3.2" "pgvector>=0.3" "numpy>=1.26"; \
+    pip install --no-cache-dir -c pip-constraints.txt --no-deps /tmp/corthexis.tar.gz; rm /tmp/corthexis.tar.gz; \
+    pip install --no-cache-dir -c pip-constraints.txt "psycopg-pool>=3.2" "pgvector>=0.3" "numpy>=1.26"; \
     python3 -c "import corthexis.service, corthexis.indexer, corthexis.embed, corthexis.store, pgvector.psycopg, \
 psycopg_pool, numpy; from importlib.metadata import version; assert version('corthexis') == '2.1.2', version('corthexis')"
 

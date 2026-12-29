@@ -403,7 +403,7 @@ def test_card_request_goes_through_the_kernel_gates_as_the_owner():
         def __init__(self, out):
             self.out = out
 
-        def direct_call(self, thread_id, name, arguments, sender=None):
+        def direct_call(self, thread_id, name, arguments, sender=None, relayed=False):
             calls.append((thread_id, name, arguments, sender))
             return self.out
 

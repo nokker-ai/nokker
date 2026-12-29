@@ -20,6 +20,13 @@ from nokker.core.ports import Approval
 logger = logging.getLogger("nokker.approvals.notify")
 
 
+_TELEGRAM_REASON_MAX = 3000  # sendMessage refuse au-delà de 4096 : un motif long est coupé AVEC le nombre de signes cachés
+
+
+def _shown(reason: str) -> str:
+    return reason if len(reason) <= _TELEGRAM_REASON_MAX else f"{reason[:_TELEGRAM_REASON_MAX]}… (+{len(reason) - _TELEGRAM_REASON_MAX})"
+
+
 class ApprovalNotifier(Protocol):
     def notify(self, approval: Approval) -> None: ...
 
@@ -71,7 +78,7 @@ class TelegramNotifier:
     def notify(self, approval: Approval) -> None:
         text = (f"Approbation demandée : {approval.tool_name}\n"
                 f"Effet : {approval.rule} ({approval.strength})\n"
-                f"Raison : {approval.reason}")
+                f"Raison : {_shown(approval.reason)}")
         if approval.advice:
             from nokker.qa.review import RISK_LABEL_FR, parse_advice
 

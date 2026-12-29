@@ -11,6 +11,7 @@ Calculée UNE fois, à la création de la carte (`BaseApprovals.request`), et st
 Étendre : ajouter une entrée à `EXTRACTORS` (nom d'outil → fonction `arguments -> texte brut | None`)."""
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Callable
 from typing import Any
@@ -23,6 +24,11 @@ TITLE_MAX = MAX_LEN  # UNE constante : la coupe de la cible, la limite du titre 
 # silence ni proposée. 8 000 caractères ≈ 5 pages de terminal ; le journal d'outils garde au moins autant (`ledger/audit.py`).
 LOCAL_COMMAND_MAX = 8000
 _SEP = " — "
+# Cibles JAMAIS coupées ni aplaties : ce qui part est lu en entier (une suite d'actions, une commande ou un chemin sur une machine distante).
+# Ce que la face d'une carte affiche d'une commande ou d'un chemin ssh avant le « … » ; au-delà, la carte ne se décide pas depuis le téléphone
+# (Mini App) : seulement sur l'ordinateur, où le texte entier se lit.
+FACE_MAX = 120
+NEVER_CUT = ("desktop_act", "desktop_do", "ssh_session_open", "ssh_run", "ssh_copy", "mail_send", "mail_draft")
 _ELLIPSIS = "…"
 
 
@@ -69,6 +75,37 @@ def _urls(a: dict[str, Any]) -> str | None:
 
 def _url(a: dict[str, Any]) -> str | None:
     return _s(a, "url") or None
+
+
+_SECRET_FIELD = ("password", "passwd", "pwd", "mot de passe", "passwort", "mdp", "passphrase", "secret", "token", "pin", "code")
+
+
+def _browser_upload(a: dict[str, Any]) -> str | None:
+    """Dépôt de fichier par le navigateur : le NOM COMPLET de chaque fichier (jamais coupé)."""
+    raw = a.get("paths") if isinstance(a.get("paths"), list) else [a.get("path")]
+    names = [p for p in raw if isinstance(p, str) and p.strip()]
+    return "\n".join(names) or None
+
+
+def _browser_code(a: dict[str, Any]) -> str | None:
+    """Script joué dans la page (`browser_evaluate`, `browser_run_code`) : le CODE complet."""
+    return _first(a, "function", "code", "script", "expression") or None
+
+
+def _browser_form(a: dict[str, Any]) -> str | None:
+    """Formulaire rempli d'un coup (`browser_fill_form`) : UNE carte qui montre TOUS les champs ; la valeur d'un champ de mot de passe n'est jamais montrée."""
+    fields = a.get("fields")
+    lines: list[str] = []
+    for f in fields if isinstance(fields, list) else []:
+        if not isinstance(f, dict):
+            continue
+        label = str(f.get("name") or f.get("element") or f.get("ref") or "?")
+        value = str(f.get("value", ""))
+        hidden = any(w in label.casefold() for w in _SECRET_FIELD) or str(f.get("type", "")).casefold() == "password"
+        lines.append(f"{label} : {'••••' if hidden else value}")
+    if a.get("submit") is True:
+        lines.append("(envoi du formulaire)")
+    return "\n".join(lines) or None
 
 
 # Terminal du Bureau (docs/DESKTOP-DIRECT.md §2.3) : la carte montre la saisie ou la touche COMPLÈTE ; un avertissement
@@ -158,14 +195,83 @@ def _ssh_session(a: dict[str, Any]) -> str | None:
     return card_target(a)
 
 
+def _people(a: dict[str, Any], key: str) -> list[str]:
+    """Les personnes d'un champ de destinataires (`to`, `cc`, `bcc`) : séparées par virgule ou point-virgule, ou liste ; telles qu'écrites."""
+    raw = a.get(key)
+    items = raw if isinstance(raw, list) else [raw] if isinstance(raw, str) else []
+    return [p.strip() for item in items if isinstance(item, str) for p in re.split(r"[;,]", item) if p.strip()]
+
+
+def _mail_head(a: dict[str, Any]) -> str:
+    """Toutes les personnes qui recevront le mail, `to` ET `cc` (et `bcc` s'il est passé : l'outil le refuse, la carte ne le cache pas), sans coupure et avec leur nombre dès qu'il y en a plus
+    d'une ou qu'une copie existe ; une seule personne sans copie : son adresse seule (forme d'avant)."""
+    groups = [(k, _people(a, k)) for k in ("to", "cc", "bcc")]
+    everyone = list(dict.fromkeys(p.lower() for _, ps in groups for p in ps))
+    if not everyone:
+        return ""
+    if len(everyone) == 1 and len(groups[0][1]) == 1 and not groups[1][1] and not groups[2][1]:
+        return visible(groups[0][1][0])
+    return f"{len(everyone)} destinataires : " + " ; ".join(f"{k}: " + ", ".join(visible(p) for p in ps) for k, ps in groups if ps)
+
+
 def _mail(a: dict[str, Any]) -> str | None:
-    """`mail_send` / `mail_draft` (nokker/connectors/mail.py) : `to` (obligatoire) et `subject`."""
-    return _join(_s(a, "to").strip(), _s(a, "subject"))
+    """`mail_send` / `mail_draft` (nokker/connectors/mail.py) : tous les destinataires (`to`, `cc`) entiers, puis le sujet."""
+    return _join(_mail_head(a), visible(_s(a, "subject")))
 
 
 def _message(a: dict[str, Any]) -> str | None:
     """`send_message` du runtime amont : `target` = « plateforme:identifiant » (action send|react|unreact ; pas de sujet)."""
     return _s(a, "target").strip() or None
+
+
+_NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def visible(text: str) -> str:
+    """Le texte d'une commande ou d'un chemin DISTANT, sans rien qui puisse tromper l'œil : saut de ligne, tabulation, caractère de contrôle,
+    de format (zéro-largeur, bidirectionnel RLO/LRI…), séparateur de ligne ou de paragraphe, caractère privé ou non attribué sont écrits
+    `⟨\\n⟩`, `⟨\\t⟩`, `⟨U+202E⟩`. Les autres caractères (espaces comprises) restent tels quels : la carte est la saisie."""
+    out = []
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if ch in _NAMED_ESCAPES:
+            out.append(f"⟨{_NAMED_ESCAPES[ch]}⟩")
+        elif cat in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn"):
+            out.append(f"⟨U+{ord(ch):04X}⟩")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def has_hidden_char(text: str) -> bool:
+    """Vrai si le texte porte un caractère qu'un œil ne distingue pas ou qui inverse la lecture : contrôle (hors retour à la ligne et tabulation,
+    qui sont écrits et permis), format (zéro-largeur, bidirectionnel), U+2028/2029, zone privée, non attribué, et tout espace autre que
+    l'espace ordinaire (insécable, fine, idéographique…) : un mot collé que le shell lit autrement. Les lettres accentuées et les
+    idéogrammes ne sont pas concernés."""
+    for ch in text:
+        if ch in "\n\t" or ch == " ":
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf", "Zl", "Zp", "Co", "Cs", "Cn", "Zs"):
+            return True
+    return False
+
+
+def _ssh_run(a: dict[str, Any]) -> str | None:
+    """`ssh_run` : l'HÔTE puis la commande ENTIÈRE (jamais coupée : la fin d'une commande ne doit pas se cacher), caractères trompeurs écrits."""
+    command = _s(a, "command")
+    if not command.strip():
+        return None
+    return f"{visible(_s(a, 'host').strip())} : {visible(command)}"
+
+
+def _ssh_copy(a: dict[str, Any]) -> str | None:
+    """`ssh_copy` : l'hôte, le chemin distant entier et, s'il y en a un, le chemin local (`→`), jamais coupés."""
+    remote = _s(a, "remote_path").strip()
+    if not remote:
+        return None
+    local = _s(a, "local_path").strip()
+    return f"{visible(_s(a, 'host').strip())} : {visible(remote)}" + (f" → {visible(local)}" if local else "")
 
 
 def _memory_note(a: dict[str, Any]) -> str | None:
@@ -199,6 +305,10 @@ EXTRACTORS: dict[str, Callable[[dict[str, Any]], str | None]] = {
     "read_file": _path,
     "web_fetch": _urls,
     "browser_navigate": _url,
+    "browser_file_upload": _browser_upload,
+    "browser_evaluate": _browser_code,
+    "browser_run_code": _browser_code,
+    "browser_fill_form": _browser_form,
     "mail_send": _mail,
     "mail_draft": _mail,
     "send_message": _message,
@@ -208,6 +318,8 @@ EXTRACTORS: dict[str, Callable[[dict[str, Any]], str | None]] = {
     # pas d'extracteur (cible absente) tant qu'un schéma réel n'existe pas.
     "maison_action_forte": _home,
     "ssh_session_open": _ssh_session,
+    "ssh_run": _ssh_run,
+    "ssh_copy": _ssh_copy,
 }
 
 
@@ -278,6 +390,13 @@ def full_text(tool_name: str, arguments: Any, known: Any = None) -> tuple[str, i
         raw = "\n".join(x for x in (s("path"), s("content")) if x)
     elif tool_name == "memory_note":
         raw = "\n".join(x for x in (s("title"), s("text"), s("quote")) if x)
+    elif tool_name in ("mail_send", "mail_draft"):
+        raw = "\n".join(x for x in (_mail_head(arguments), visible(s("subject")), s("body")) if x)
+    elif tool_name == "ssh_run":
+        raw = "\n".join(x for x in (visible(s("host").strip()), visible(s("command"))) if x) if s("command").strip() else ""
+    elif tool_name == "ssh_copy":
+        raw = "\n".join(x for x in (visible(s("host").strip()), visible(s("remote_path").strip()),
+                                    "→ " + visible(s("local_path").strip()) if s("local_path").strip() else "") if x) if s("remote_path").strip() else ""
     else:  # patch
         body = s("patch") or "\n".join(x for x in (s("old_string"), s("new_string")) if x)
         raw = "\n".join(x for x in (s("path"), body) if x)
@@ -298,7 +417,9 @@ def title_reaches_limit(title: str) -> bool:
 # Ce que l'écran local montre sous la carte, par outil : la commande (terminal) ou le contenu écrit (`write_file`, `patch`). Même plafond.
 SHOWN_TEXT_FIELDS: dict[str, tuple[str, ...]] = {"terminal": ("command",), "process_start": ("command",),
                                                  "write_file": ("content",), "patch": ("patch", "new_string"),
-                                                 "memory_note": ("text", "quote")}
+                                                 "memory_note": ("text", "quote"),
+                                                 "ssh_run": ("command",), "ssh_copy": ("remote_path", "local_path"),
+                                                 "mail_send": ("body",), "mail_draft": ("body",)}
 
 
 def command_too_long(tool_name: str, arguments: Any) -> bool:
@@ -307,6 +428,17 @@ def command_too_long(tool_name: str, arguments: Any) -> bool:
     if not isinstance(arguments, dict):
         return False
     return any(isinstance(arguments.get(f), str) and len(arguments[f]) > LOCAL_COMMAND_MAX for f in SHOWN_TEXT_FIELDS.get(tool_name, ()))
+
+
+def decide_on_computer(tool_name: str, arguments: Any) -> bool:
+    """Carte ssh dont la cible, ou mail dont la liste de destinataires, dépasse ce que la face affiche : pas d'accord depuis la Mini App,
+    seulement sur l'ordinateur (refuser reste possible)."""
+    if tool_name == "mail_send" and isinstance(arguments, dict):  # la liste des personnes qui reçoivent ne tient pas dans la face
+        return len(_mail_head(arguments)) > FACE_MAX
+    if tool_name not in ("ssh_run", "ssh_copy"):
+        return False
+    stats = target_stats(tool_name, arguments)
+    return stats is not None and stats[0] > FACE_MAX
 
 
 def target_stats(tool_name: str, arguments: Any) -> tuple[int, bool] | None:
@@ -320,12 +452,35 @@ def target_stats(tool_name: str, arguments: Any) -> tuple[int, bool] | None:
         raw = fn(arguments)
         if not raw:
             return None
-        if tool_name in ("desktop_act", "desktop_do", "ssh_session_open"):
+        if tool_name in NEVER_CUT:
             return len(_redact(raw, None)), False
         n = len(_clean(_redact(raw, None)))
         return n, (n > MAX_LEN and tool_name != "terminal_secret_env")
     except Exception:  # noqa: BLE001
         return None
+
+
+def redact_arguments(arguments: Any, known: Any = None, depth: int = 0) -> Any:
+    """Copie des arguments d'un appel pour ce que l'API RENDEL : chaque texte passe par le même caviardage que la cible de la carte (coffre, secrets, AVS,
+    cartes bancaires) et la valeur d'un champ de mot de passe est masquée. Le stockage garde les vraies valeurs (l'exécution après accord les tape)."""
+    known = known if known is not None else _REGISTERED_KNOWN
+    if depth > 8:
+        return "…"
+    if isinstance(arguments, str):
+        return _redact(arguments, known)
+    if isinstance(arguments, list):
+        return [redact_arguments(x, known, depth + 1) for x in arguments]
+    if isinstance(arguments, dict):
+        label = " ".join(str(arguments.get(k) or "") for k in ("name", "element", "label", "field", "type")).casefold()
+        hidden = any(w in label for w in _SECRET_FIELD)
+        out: dict[str, Any] = {}
+        for k, v in arguments.items():
+            if hidden and k in ("value", "text") and isinstance(v, str):
+                out[k] = "••••"
+            else:
+                out[k] = redact_arguments(v, known, depth + 1)
+        return out
+    return arguments
 
 
 def card_target(tool_name: str, arguments: Any, known: Any = None) -> str | None:
@@ -338,7 +493,9 @@ def card_target(tool_name: str, arguments: Any, known: Any = None) -> str | None
         raw = fn(arguments)
         if not raw:
             return None
-        if tool_name in ("desktop_act", "desktop_do", "ssh_session_open"):  # terminal, suite : jamais tronquée (la fin d'une commande longue ne doit pas se cacher)
+        if tool_name in ("browser_file_upload", "browser_evaluate", "browser_run_code", "browser_fill_form"):  # jamais coupée : ce qui part est lu en entier
+            return _redact(raw, known) or None
+        if tool_name in NEVER_CUT:  # terminal, suite, ssh : jamais tronquée (la fin d'une commande longue ne doit pas se cacher)
             return _redact(raw, known) or None  # ni _clean (il réduit les espaces) ni troncature : la carte = la saisie
         if tool_name == "terminal_secret_env":  # jamais tronquée : les liaisons et la fin des arguments restent à l'écran
             return _clean(_redact(raw, known)) or None
@@ -348,5 +505,5 @@ def card_target(tool_name: str, arguments: Any, known: Any = None) -> str | None
     return out or None
 
 
-__all__ = ["EXTRACTORS", "LOCAL_COMMAND_MAX", "MAX_LEN", "TITLE_MAX", "card_target", "command_too_long", "full_text", "register_known", "target_stats",
+__all__ = ["EXTRACTORS", "has_hidden_char", "FACE_MAX", "decide_on_computer", "NEVER_CUT", "visible", "redact_arguments", "LOCAL_COMMAND_MAX", "MAX_LEN", "TITLE_MAX", "card_target", "command_too_long", "full_text", "register_known", "target_stats",
            "title_reaches_limit"]

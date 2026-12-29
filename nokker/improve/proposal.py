@@ -104,7 +104,7 @@ def request_card(approvals: Any, p: Proposal, *, by: str | None = None) -> str:
     """Pose la carte (standard) par `Approvals.request` ; rend son identifiant."""
     from nokker.core.turn import Decision, Gate, InputCheck, ToolCall, Turn, Verdict
 
-    turn = Turn(thread_id=f"improve-{p.id}", index=0, input=InputCheck(text=""), channel=IMPROVE_CHANNEL, sender=by)
+    turn = Turn(relayed=False, thread_id=f"improve-{p.id}", index=0, input=InputCheck(text=""), channel=IMPROVE_CHANNEL, sender=by)
     call = ToolCall(id=f"improve-{p.id}", name=IMPROVE_TOOL, arguments=p.arguments())
     verdict = Verdict(gate=Gate.ACTION, decision=Decision.HITL, layer=1, rule=IMPROVE_RULE, reason=card_reason(p),
                       subject=call.id, strength="standard")

@@ -211,9 +211,9 @@ class RouteSimBench:
                                   deep_tool_failures=int(value["deep_tool_failures"]))
                 thread = f"improve-sim-{i}"
                 if e.get("before"):
-                    policy.choose(RouteState(turn=Turn(thread_id=thread, index=0, input=InputCheck(text=e["before"])),
+                    policy.choose(RouteState(turn=Turn(relayed=False, thread_id=thread, index=0, input=InputCheck(text=e["before"])),
                                              call_index=0))
-                turn = Turn(thread_id=thread, index=1, input=InputCheck(text=str(e["text"])))
+                turn = Turn(relayed=False, thread_id=thread, index=1, input=InputCheck(text=str(e["text"])))
                 failures, done, small_used = 0, False, False
                 for call in range(self.max_calls):
                     tier = policy.choose(RouteState(turn=turn, call_index=call, tool_failures=failures)).tier

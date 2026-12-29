@@ -67,6 +67,10 @@ fr_text() {
     'files') f="fichiers";;
     'databases (postgres volume recreated)') f="bases (volume postgres recréé)";;
     'OpenBao vault') f="coffre OpenBao";;
+    'diagnostic traces of model calls are never put in a backup: %s left out') f="traces de diagnostic des appels au modèle, jamais mises dans une sauvegarde : %s laissées de côté";;
+    'diagnostic traces of model calls (never in a backup): %s kept from this machine, %s removed because their conversation is not in this backup') f="traces de diagnostic des appels au modèle (jamais dans une sauvegarde) : %s gardées de cette machine, %s retirées car leur conversation n'est pas dans cette sauvegarde";;
+    'diagnostic traces of model calls: the current database cannot be read, so the traces it holds will not be kept') f="traces de diagnostic des appels au modèle : la base actuelle ne se lit pas, les traces qu'elle contient ne seront pas gardées";;
+    'diagnostic traces of model calls: %s could not be put back; they are in %s (delete this file if you do not need them)') f="traces de diagnostic des appels au modèle : %s n'ont pas pu être remises ; elles sont dans %s (supprimez ce fichier si vous n'en avez pas besoin)";;
     'restarting') f="redémarrage";;
     'restore done (%s, %s): check with nokker doctor') f="restauration terminée (%s, %s) — vérifiez avec : nokker doctor";;
     *) printf '%s' "$1"; return 1;;
@@ -189,6 +193,42 @@ backup_vault() { # backup_vault <archive>. Le dossier copié est lu sur le conte
 }
 # VAULT-BACKUP-END
 
+# TRACES-BEGIN (testé par deploy/lokkal/tests/restore-traces.sh)
+# trace_calls (docs/TRACES.md) : prompts et réponses gardés pour le diagnostic. Une sauvegarde n'en contient JAMAIS. Une restauration recrée
+# la base : sans soin, elle viderait donc la table sans le dire. Les lignes de CETTE machine sont mises de côté (dossier temporaire 0700, effacé
+# à la fin), puis remises si leur tour existe dans la base restaurée ; les autres partent avec leur conversation. Les deux nombres sont dits.
+TR_COLS="tenant_id, thread_id, turn_index, call_index, account_id, kernel_sha, target, prompt, tools, completion, meta, recorded_at"
+tr_psql() { dc exec -T postgres psql -X -q -v ON_ERROR_STOP=1 -U postgres -d nokker -At "$@"; }
+tr_count() { # nombre de lignes ; vide si la base ne répond pas ; 0 sans table
+  _n=$(tr_psql -c "select to_regclass('public.trace_calls') is not null" </dev/null 2>/dev/null | tr -d ' \r') || _n=""
+  case "$_n" in t) tr_psql -c 'select count(*) from trace_calls' </dev/null 2>/dev/null | tr -d ' \r';; f) echo 0;; esac
+}
+TR_N=0
+traces_aside() { # Lokkal arrêté : la base seule est rallumée et lue, avant d'être remplacée
+  dc up -d --wait postgres >/dev/null 2>&1 || true
+  TR_KO=0; TR_N=$(tr_count); case "$TR_N" in ''|*[!0-9]*) TR_N=0; TR_KO=1;; esac
+  if [ "$TR_N" -gt 0 ]; then
+    tr_psql -c "copy (select $TR_COLS from trace_calls order by id) to stdout" </dev/null > "$W/traces.copy" 2>/dev/null \
+      && [ "$(wc -l < "$W/traces.copy" | tr -d ' ')" = "$TR_N" ] || { TR_KO=1; TR_N=0; }
+  fi
+  [ "$TR_KO" = 0 ] || warn 'diagnostic traces of model calls: the current database cannot be read, so the traces it holds will not be kept'
+}
+traces_back() {
+  [ "$TR_N" -gt 0 ] || return 0
+  _in="where exists (select 1 from turns u where u.thread_id = t9.thread_id and u.turn_index = t9.turn_index)"
+  _k=$({ printf '%s\n' "begin; create temp table t9 as select $TR_COLS from trace_calls with no data;" "copy t9 ($TR_COLS) from stdin;"
+         cat "$W/traces.copy"; printf '%s\n' '\.' \
+           "insert into trace_calls ($TR_COLS) select $TR_COLS from t9 $_in order by recorded_at on conflict do nothing;" \
+           "select count(*) from t9 $_in;" 'commit;'
+       } | tr_psql 2>/dev/null | tr -d ' \r' | tail -1) || _k=""
+  case "$_k" in
+    ''|*[!0-9]*) _f="$DIR/trace_calls-$(date -u +%Y%m%dT%H%M%SZ).copy"; cp "$W/traces.copy" "$_f"; chmod 600 "$_f"
+      warn 'diagnostic traces of model calls: %s could not be put back; they are in %s (delete this file if you do not need them)' "$TR_N" "$_f";;
+    *) say 'diagnostic traces of model calls (never in a backup): %s kept from this machine, %s removed because their conversation is not in this backup' "$_k" "$((TR_N - _k))";;
+  esac
+}
+# TRACES-END
+
 # --- backup -----------------------------------------------------------------------------------------------------
 free_mb() { # place libre (Mo) du système de fichiers qui porte $1 (ou son plus proche dossier existant)
   _p=$1; while [ ! -d "$_p" ] && [ "$_p" != / ] && [ "$_p" != . ]; do _p=$(dirname "$_p"); done
@@ -226,8 +266,9 @@ do_backup() {
   printf '{"format": 1, "created": "%s", "version": "%s", "project": "%s", "profiles": "%s"}\n' \
     "$TS" "$ver" "$PROJECT" "$(getv COMPOSE_PROFILES)" > "$B/meta.json"
   say 'databases (pg_dump)'
-  # trace_calls (docs/TRACES.md) : prompts et réponses gardés pour le diagnostic. Jamais sauvegardés : la table revient vide.
+  # trace_calls : jamais sauvegardées (bloc TRACES ci-dessus).
   for db in nokker corthexis; do dc exec -T postgres pg_dump -U postgres -Fc --exclude-table-data=trace_calls "$db" > "$B/db/$db.dump"; done
+  _n=$(tr_count); case "$_n" in ''|0|*[!0-9]*) ;; *) say 'diagnostic traces of model calls are never put in a backup: %s left out' "$_n";; esac
   dc exec -T postgres pg_dumpall -U postgres --globals-only --no-role-passwords > "$B/db/globals.sql"
   say 'files (.env, config, state, vault)'
   tar -C "$DIR" -cf "$B/files.tar" .env config state vault $( [ -f "$DIR/backup.env" ] && echo backup.env ) $( [ -d "$DIR/home" ] && echo home )
@@ -285,6 +326,7 @@ do_restore() {
     case " desktop sites-chrome home-bridge local-llm payagent paychrome testshop " in *" $svc "*)
       case "$st" in exited|created|dead) printf '%s ' "$svc";; esac;; esac; done)
   say 'stopping Lokkal'; dc stop >/dev/null 2>&1 || true
+  traces_aside
   say 'files'; rm -rf "${DIR:?}/state" "${DIR:?}/config" "${DIR:?}/vault" "${DIR:?}/home"; tar -C "$DIR" -xpf "$B/files.tar"   # -p : droits d'origine (config/ lisible par les services, malgré umask 077)
   chmod 600 "$DIR/.env"; chmod 755 "$DIR/config"; chmod 644 "$DIR"/config/*
   say 'databases (postgres volume recreated)'
@@ -294,6 +336,7 @@ do_restore() {
   for db in nokker corthexis; do
     dc exec -T postgres pg_restore -U postgres -d "$db" --clean --if-exists --exit-on-error < "$B/db/$db.dump"
   done
+  traces_back
   _c=$(vault_cid); _s=""; [ -z "$_c" ] || _s=$(vault_src "$_c")
   if [ -f "$B/vault-volume.tar" ] && { [ "$(getv NOKKER_VAULT_EXTERNAL)" = 1 ] || case "$_s" in ''|"volume ${PROJECT}_vault") false;; esac; }; then
     # Coffre tenu ailleurs (dossier de l'hôte, compose séparé) : peut servir à d'autres et avoir sa propre clé. On ne l'écrase pas.

@@ -696,3 +696,27 @@ TOOL_CALL_NO_RESULT = _t(
     "[call interrupted: its result was not received, and it is unknown whether it took place. Do not present it as done; check before doing it again]",
     "[Aufruf unterbrochen: Sein Ergebnis kam nicht an, und es ist unbekannt, ob er stattgefunden hat. Stell ihn nicht als erledigt dar; prüfe, bevor du ihn wiederholst]",
     "[chiamata interrotta: il suo risultato non è arrivato e non si sa se sia avvenuta. Non presentarla come fatta; verifica prima di rifarla]")
+BROWSER_ACT_CARD = _t(
+    'gate.browser_act_card',
+    "geste dans une page avec ton navigateur branché : il peut agir en ton nom sur ce site (envoyer, valider, publier) ; vérifie ce que la carte montre avant d'accepter",
+    'action in a page with your connected browser: it can act on your behalf on this site (send, submit, publish); check what the card shows before accepting',
+    'Aktion auf einer Seite mit deinem verbundenen Browser: Die Aktion kann auf dieser Website in deinem Namen handeln (senden, bestätigen, veröffentlichen); prüfe, was die Karte zeigt, bevor du akzeptierst',
+    'azione in una pagina con il tuo browser collegato: può agire a tuo nome su questo sito (inviare, confermare, pubblicare); controlla ciò che mostra la scheda prima di accettare')
+CARD_LIKE_REFUSED = _t(
+    'gate.card_like_refused',
+    'ressemble à un numéro de carte bancaire : pas tapé ; saisis-le toi-même dans la page',
+    'looks like a bank card number: not typed; enter it yourself in the page',
+    'sieht aus wie eine Bankkartennummer: nicht eingegeben; gib sie selbst auf der Seite ein',
+    'sembra un numero di carta bancaria: non digitato; inseriscilo direttamente nella pagina')
+CARD_LIKE_CARD = _t(
+    'gate.card_like_card',
+    "ressemble à un numéro de carte bancaire (finissant par {last4}) : si tu acceptes, l'outil « {tool} » du serveur « {server} » recevra ce numéro",
+    'looks like a bank card number (ending in {last4}): if you accept, the tool "{tool}" from server "{server}" will receive this number',
+    'sieht aus wie eine Bankkartennummer (endet auf {last4}): wenn du akzeptierst, erhält das Werkzeug „{tool}“ vom Server „{server}“ diese Nummer',
+    'sembra un numero di carta bancaria (che termina con {last4}): se accetti, lo strumento «{tool}» del server «{server}» riceverà questo numero')
+BROWSER_TYPED_SECRET_REFUSED = _t(
+    'gate.browser_typed_secret_refused',
+    'ressemble à un IBAN, un identifiant bancaire ou un secret : pas tapé ; saisis-le toi-même dans la page',
+    'looks like an IBAN, a bank identifier or a secret: not typed; enter it yourself in the page',
+    'sieht aus wie eine IBAN, eine Bankkennung oder ein Geheimnis: nicht eingegeben; gib es selbst auf der Seite ein',
+    'sembra un IBAN, un identificativo bancario o un segreto: non digitato; inseriscilo direttamente nella pagina')

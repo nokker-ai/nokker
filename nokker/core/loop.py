@@ -96,6 +96,7 @@ from nokker.core.quota_error import QUOTA_STATUSES, quota_in_chain, quota_of
 from nokker.core.refusal import refused_text
 from nokker.core.stream import DEFAULT_HOLDBACK, ScrubbedDeltas, holdback_for
 from nokker.core.tool_loop_guard import ToolLoopGuard
+from nokker.qa import origin
 from nokker.core.turn import (
     APPROVAL_CONTINUE,
     Decision,
@@ -889,7 +890,7 @@ class Kernel:
         au fil (le message de la personne se renvoie), aucun coût de modèle."""
         names = [n for n, _w in missing]
         turn = Turn(thread_id=inp.thread_id, index=self.store.next_index(inp.thread_id), input=checked,
-                    channel=inp.channel, sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
+                    channel=inp.channel, relayed=origin.effective(self.store, inp.thread_id, inp.relayed, inp.channel), sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
                     lang_seen=(inp.lang or "") if inp.lang_recognized else "", surface=inp.surface,
                     at=float(self.turn_clock()))
         servers = [{"server": n, "reason": w} for n, w in missing]
@@ -975,16 +976,18 @@ class Kernel:
         with self._notes_lock:
             self._owner_notes.setdefault(thread_id, []).append(self.invariants.scrub_output(line))
 
-    def direct_call(self, thread_id: str, name: str, arguments: dict, sender: str | None = None) -> ToolResult | str:
+    def direct_call(self, thread_id: str, name: str, arguments: dict, sender: str | None = None,
+                    relayed: bool | None = None) -> ToolResult | str:
         """Un appel d'outil du propriétaire, sans tour modèle (docs/LOKKAL.md §7.4.4) : mêmes portes que la boucle
         (effet de CET appel, règles, invariants, caviardage). Rend le résultat, ou l'id de la carte si l'appel attend
         une approbation (le résultat arrive alors par l'exécuteur de cartes). Un refus est un résultat `is_error`."""
         from nokker.tools.scope import thread_scope
 
         with thread_scope(thread_id):
-            return self._direct_call(thread_id, name, arguments, sender)
+            return self._direct_call(thread_id, name, arguments, sender, relayed)
 
-    def _direct_call(self, thread_id: str, name: str, arguments: dict, sender: str | None = None) -> ToolResult | str:
+    def _direct_call(self, thread_id: str, name: str, arguments: dict, sender: str | None = None,
+                     relayed: bool | None = None) -> ToolResult | str:
         spec = self.tools.spec(name)
         tc = ToolCall(id=f"direct-{time.monotonic_ns()}", name=name, arguments=arguments)
         if spec is None:
@@ -999,12 +1002,12 @@ class Kernel:
         if spec is not None:
             arguments = tc.arguments = spec.normalized(thread_id, arguments)
         turn = Turn(thread_id=thread_id, index=self.store.next_index(thread_id), input=InputCheck(text=""),
-                    channel=DIRECT_CHANNEL, sender=sender)
+                    channel=DIRECT_CHANNEL, relayed=origin.effective(self.store, thread_id, relayed), sender=sender)
         verdicts = self.gates.action(tc, spec, turn)
         decision = worst(verdicts)
         rule = next((v for v in verdicts if v.decision is decision), None)
         if decision is Decision.ALLOW:
-            ctx = ToolContext(thread_id=thread_id, turn_index=turn.index, channel=DIRECT_CHANNEL, sender=sender)
+            ctx = ToolContext(thread_id=thread_id, turn_index=turn.index, channel=DIRECT_CHANNEL, relayed=turn.relayed, sender=sender)
             result = self.invariants.redact_result(self.tools.call(name, arguments, ctx), spec)
             if call_effect(spec, arguments) is not Effect.READ:
                 self.note_owner_call(thread_id, name, arguments, result)
@@ -1016,7 +1019,7 @@ class Kernel:
                           reason=rule.code if rule is not None and decision is Decision.DENY else None)
 
     def app_tool_call(self, thread_id: str, server: str, name: str, arguments: dict,
-                      sender: str | None = None) -> ToolResult | str:
+                      sender: str | None = None, relayed: bool | None = None) -> ToolResult | str:
         """Un `tools/call` demandé par une app MCP affichée (docs/MCP-NEXT.md §4) : mêmes portes que la boucle et que
         `direct_call` (effet de CET appel, règles, invariants, carte prouvée), même caviardage. Contrairement à
         `direct_call`, rien n'entre dans le contexte du modèle (ni note « hors tour », ni relance de tour après une
@@ -1032,12 +1035,12 @@ class Kernel:
         if masked is not None:
             return ToolResult(call_id=tc.id, name=name, is_error=True, content=masked, reason=MASKED_VALUE, refused=True)
         turn = Turn(thread_id=thread_id, index=self.store.next_index(thread_id), input=InputCheck(text=""),
-                    channel=APP_CHANNEL, sender=sender)
+                    channel=APP_CHANNEL, relayed=origin.effective(self.store, thread_id, relayed), sender=sender)
         verdicts = self.gates.action(tc, spec, turn)
         decision = worst(verdicts)
         rule = next((v for v in verdicts if v.decision is decision), None)
         if decision is Decision.ALLOW:
-            ctx = ToolContext(thread_id=thread_id, turn_index=turn.index, channel=APP_CHANNEL, sender=sender)
+            ctx = ToolContext(thread_id=thread_id, turn_index=turn.index, channel=APP_CHANNEL, relayed=turn.relayed, sender=sender)
             result = self.invariants.redact_result(reg.call(server, name, arguments, ctx), spec)
             result.app = None  # une app n'en ouvre pas une autre (v1)
             return result
@@ -1054,7 +1057,7 @@ class Kernel:
         if isinstance(ctx.turn, Turn):
             return ctx.turn
         return Turn(thread_id=ctx.thread_id, index=ctx.turn_index, input=InputCheck(text=""), channel=ctx.channel,
-                    sender=ctx.sender)
+                    relayed=origin.effective(self.store, ctx.thread_id, ctx.relayed, ctx.channel), sender=ctx.sender)
 
     def _secret_memory_verdicts(self, tc: ToolCall, turn: Turn) -> list[Verdict]:
         """Refus d'un appel qui recolle un secret vu dans le fil (ou du coffre) dans ce qu'il fait sortir ; [] sinon."""
@@ -1110,8 +1113,7 @@ class Kernel:
             raw = self.tools.call(name, arguments, inner)
             result = self.invariants.redact_result(raw, spec)
             self._learn_secrets(turn, tc, spec, raw, result)
-            if self.provenance is not None:
-                self.provenance.record(turn, tc, spec, result)
+            self._provenance_record(turn, tc, spec, result)
             return {"status": "error" if result.is_error else "ok", "content": result.content or ""}
         rule = next((v for v in verdicts if v.decision is decision), None)
         why = f"{rule.rule}: {rule.reason}" if rule else decision.value
@@ -1255,6 +1257,7 @@ class Kernel:
             raise
         result.call_id = tc.id
         redacted = self.invariants.redact_result(result, spec)
+        self._provenance_record(turn, tc, spec, redacted)  # lu après l'accord du relecteur automatique : même enregistrement que sans carte
         if result.is_error:
             self.approvals.mark_failed(approval.id, (redacted.content or "")[:500])
         else:
@@ -2083,7 +2086,7 @@ class Kernel:
                 if recall_for is not None else submit_in_context(_RECALL_POOL, self.memory.recall, checked.text,
                                                                  self.recall_k)
         turn = Turn(thread_id=inp.thread_id, index=self.store.next_index(inp.thread_id), input=checked,
-                    channel=inp.channel, sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
+                    channel=inp.channel, relayed=origin.effective(self.store, inp.thread_id, inp.relayed, inp.channel), sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
                     lang_seen=(inp.lang or "") if inp.lang_recognized else "", surface=inp.surface, origin=turn_origin,
                     at=float(self.turn_clock()))
         if self.questions is not None and not inp.control and checked.text.strip():
@@ -2143,7 +2146,7 @@ class Kernel:
                 return turn
         window = getattr(self.context, "history_window", None)
         history = window(inp.thread_id) if window is not None else self.store.history(inp.thread_id)
-        ctx = ToolContext(thread_id=inp.thread_id, turn_index=turn.index, channel=inp.channel, sender=inp.sender,
+        ctx = ToolContext(thread_id=inp.thread_id, turn_index=turn.index, channel=inp.channel, relayed=turn.relayed, sender=inp.sender,
                           kernel=self, turn=turn)
 
         # 2. Rappel du tour (bloc 5) : calculé une fois, par le noyau, sans attendre que le modèle y pense (A2).
@@ -2688,7 +2691,7 @@ class Kernel:
         """Tour refusé par un plafond (compte, ou budget du projet : `reply` donné) : gardé dans l'historique avec son
         verdict, sans appel modèle. `failure` : l'échec à annoncer (`turn.done.error`), ex. BYOK non configuré."""
         turn = Turn(thread_id=inp.thread_id, index=self.store.next_index(inp.thread_id), input=checked,
-                    channel=inp.channel, sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
+                    channel=inp.channel, relayed=origin.effective(self.store, inp.thread_id, inp.relayed, inp.channel), sender=inp.sender, lang=inp.lang or "", lang_signal=inp.lang_signal,
                     lang_seen=(inp.lang or "") if inp.lang_recognized else "", surface=inp.surface,
                     at=float(self.turn_clock()))
         if failure is not None:
@@ -3112,9 +3115,8 @@ class Kernel:
             with step_timer("learn_rate"):
                 self._learn_secrets(turn, tc, spec, result, redacted)
                 redacted.data_class = self._rate_result(tc, spec, result, redacted)  # classe relevée AU MOMENT du résultat
-            if self.provenance is not None:
-                with step_timer("provenance_record"):
-                    self.provenance.record(turn, tc, spec, redacted)
+            with step_timer("provenance_record"):
+                self._provenance_record(turn, tc, spec, redacted)
             # Producteurs de bulles : le résultat CAVIARDÉ mais complet — `admit_result` peut le ranger au
             # réservoir et n'en garder qu'un extrait (vu sur le canari 18.10 : web_search sans bulle).
             with step_timer("observe_executed"):
@@ -3178,6 +3180,23 @@ class Kernel:
         return ToolResult(call_id=tc.id, name=tc.name, content=refused_text(refusal_why(rule, decision)) + " "
                           + _refusal_advice(rule, decision), is_error=False, refused=True,
                           reason=(rule.code or rule.rule) if rule else None)
+
+    def _provenance_record(self, turn: Any, tc: Any, spec: Any, redacted: ToolResult) -> None:
+        """L'UNIQUE enregistrement d'un résultat d'outil (caviardé, complet, erreur et réponse partielle comprises) dans la provenance : ce que l'outil a lu rend le fil privé et
+        teinte ce qui suit. Tout chemin qui rend un résultat d'outil au modèle passe ici : sans carte, accord à temps ou tardif (exécuteur), relecteur automatique, script.
+        Appelé AVANT de rendre le résultat au modèle ou de rouvrir le tour."""
+        if self.provenance is not None:
+            self.provenance.record(turn, tc, spec, redacted)
+
+    def record_approved(self, approval: Any, spec: Any, redacted: ToolResult) -> None:
+        """Résultat d'un outil exécuté APRÈS un accord (à temps ou tardif) par l'exécuteur de cartes : même enregistrement unique que la boucle."""
+        if self.provenance is None:
+            return
+        import types
+
+        turn = types.SimpleNamespace(thread_id=approval.thread_id, index=int(getattr(approval, "turn_index", 0) or 0), channel=approval.channel)
+        tc = ToolCall(id=approval.id, name=approval.tool_name, arguments=approval.arguments)
+        self._provenance_record(turn, tc, spec, redacted)
 
     def _await_decision(self, turn: Turn, tc: ToolCall, spec: Any, approval: Any) -> ToolResult | None:
         """Carte qui vient d'être posée : le tour attend sa décision au plus `approval_wait_s` secondes. Décidée à temps, le

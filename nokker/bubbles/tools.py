@@ -9,6 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from nokker.qa import origin
 from nokker.bubbles.hub import SESSION_CHANNEL, BubbleHub
 from nokker.bubbles.types import BubbleError, BubbleNotFound
 from nokker.core import model_texts as mt
@@ -258,7 +259,8 @@ class BubbleToolSource:
             if name == "session_send":
                 out = self.hub.send_message(ctx.thread_id, str(arguments.get("to_thread", "")),
                                             str(arguments.get("text", "")), ask=bool(arguments.get("ask", False)),
-                                            sender=ctx.sender, allow_ask=ctx.channel != SESSION_CHANNEL)
+                                            sender=ctx.sender, allow_ask=ctx.channel != SESSION_CHANNEL,
+                                            relayed=origin.inherit(ctx))
                 return ToolResult(call_id="", name=name, content=json.dumps(out, ensure_ascii=False))
             if name == "agent_draft":
                 return propose_agent_draft(self.hub, ctx, arguments, scheduled=agents_engine(self.hub))
